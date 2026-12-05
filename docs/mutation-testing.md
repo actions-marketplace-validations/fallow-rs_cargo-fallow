@@ -261,7 +261,7 @@ Both modes run `rustc -vV` for the cache key, and with `--in-diff` they also run
 | Tier | Operators | How it runs |
 | --- | --- | --- |
 | `schema` | In a run of both tiers, each operator outside a constant context. Else, only the type-safe operators. | All mutants go into one build. At run time, a switch selects one mutant in each test process, so a mutant needs no compile of its own. If a mutant breaks the build, the removal loop removes it, and that mutant then runs as a rebuild. |
-| `rebuild` | A mutant in a constant context, a deleted arm with a `let` guard, and each mutant that the removal loop removed | Each mutant gets its own rebuild of one scratch copy that the command uses again for each mutant. The rebuild compiles only the test binaries of the selected tests. |
+| `rebuild` | A mutant in a constant context, a deleted arm with a `let` guard, a deleted struct field, a return value of an `impl Trait` type, and each mutant that the removal loop removed | Each mutant gets its own rebuild of one scratch copy that the command uses again for each mutant. The rebuild compiles only the test binaries of the selected tests. |
 
 `relational-operator`, `logical-operator` and `negate-condition` are type-safe by
 construction. `arithmetic-operator`, `unary-operator`, `return-value`,
@@ -284,9 +284,22 @@ A switch has one of these forms:
 - For a deleted arm, the switch is a new guard on the arm. The guard is false when
   the mutant is active, so the value goes to the next arm.
 
+A switch cannot remove a field of a struct expression. Also, an `impl Trait`
+return value can have no switch, because each arm has a different concrete type.
+For these reasons, a `deleted-struct-field` mutant and a `return-value` mutant
+of an `impl Trait` type are always rebuilds.
+
+`deleted-struct-field` deletes one field of a struct expression with a base,
+for example `b` in `S { a: 1, b, ..base }`. The field then gets the value of
+the base. A struct expression with no base gets no such mutant, because the
+expression does not compile without the field.
+
 A switch reads a value at run time, but code in a constant context cannot read a
 run-time value. For that reason, a mutant in a `const fn` or in a `const` item
-stays in the rebuild tier.
+stays in the rebuild tier. The body of a closure in a `const` or a `static` is
+not a constant context, because the compiler does not call the closure. Its
+mutants can go into the schema build. The body of a `const` closure is a
+constant context when the code around it is a constant context.
 
 ## Status
 

@@ -1467,6 +1467,105 @@ fn missing_llvm_tools_stop_the_run_with_a_clear_error() {
     assert_eq!(code, Some(0), "{report}");
 }
 
+#[test]
+fn new_mutant_kinds_compile_and_run() {
+    let source = r"
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Pair {
+    pub a: u8,
+    pub b: u8,
+    #[cfg(any())]
+    pub extra: u8,
+}
+
+pub fn slice_ref() -> &'static [u8] {
+    &[7, 8]
+}
+
+pub fn bool_ref(flag: &bool) -> &bool {
+    flag
+}
+
+pub fn pair_arr() -> [u8; 2] {
+    [3, 4]
+}
+
+pub fn iter_vals() -> impl Iterator<Item = u8> {
+    [5, 6].into_iter()
+}
+
+pub fn guarded(v: Option<u8>) -> u8 {
+    match v {
+        Some(x) if x > 2 => 10,
+        Some(_) => 20,
+        None => 30,
+    }
+}
+
+pub fn update_pair(base: Pair, b: u8) -> Pair {
+    Pair {
+        a: 9,
+        b,
+        #[cfg(any())]
+        extra: 1,
+        ..base
+    }
+}
+
+pub const CHECK: fn(bool, bool) -> bool = |a, b| a || b;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exercises_each_kind() {
+        assert_eq!(slice_ref(), &[7, 8]);
+        assert!(*bool_ref(&true));
+        assert!(!*bool_ref(&false));
+        assert_eq!(pair_arr(), [3, 4]);
+        assert_eq!(iter_vals().collect::<Vec<_>>(), vec![5, 6]);
+        assert_eq!(guarded(Some(3)), 10);
+        assert_eq!(guarded(Some(2)), 20);
+        assert_eq!(guarded(None), 30);
+        let updated = update_pair(Pair { a: 1, b: 2 }, 5);
+        assert_eq!(updated, Pair { a: 9, b: 5 });
+        assert!(CHECK(true, false));
+        assert!(CHECK(false, true));
+        assert!(!CHECK(false, false));
+    }
+}
+";
+    let run = run(&[("src/lib.rs", source)], &["--no-selection"]);
+    assert_eq!(run.code, Some(0), "{} {}", run.stdout, run.stderr);
+    assert_eq!(run.report["summary"]["survived"], 0, "{}", run.report);
+    assert_eq!(run.report["summary"]["compile_error"], 0, "{}", run.report);
+    assert_eq!(run.find("{ Vec::leak(Vec::new()) }")["tier"], "schema");
+    assert_eq!(run.find("{ Vec::leak(Vec::new()) }")["status"], "killed");
+    assert_eq!(run.find("{ Box::leak(Box::new(true)) }")["tier"], "schema");
+    assert_eq!(
+        run.find("{ Box::leak(Box::new(true)) }")["status"],
+        "killed"
+    );
+    assert_eq!(run.find("{ [0; 2] }")["tier"], "schema");
+    assert_eq!(run.find("{ [0; 2] }")["status"], "killed");
+    assert_eq!(run.find("{ ::std::iter::empty() }")["tier"], "rebuild");
+    assert_eq!(run.find("{ ::std::iter::empty() }")["status"], "killed");
+    assert_eq!(run.find("&&")["tier"], "schema");
+    assert_eq!(run.find("&&")["status"], "killed");
+    let guards = run.with_operator("match-guard");
+    assert_eq!(guards.len(), 2, "{}", run.report);
+    assert!(guards.iter().all(|m| m["status"] == "killed"));
+    let fields = run.with_operator("deleted-struct-field");
+    assert_eq!(fields.len(), 3, "{}", run.report);
+    let active_fields = fields.iter().filter(|m| m["status"] == "killed").count();
+    let cfg_fields = fields
+        .iter()
+        .filter(|m| m["status"] == "no_coverage" && m["under_cfg"] == true)
+        .count();
+    assert_eq!((active_fields, cfg_fields), (2, 1), "{}", run.report);
+}
+
 /// Returns the first test binary of the fixture crate below `dir`.
 fn find_fixture_binary(dir: &Path) -> Option<std::path::PathBuf> {
     for entry in fs::read_dir(dir).ok()?.filter_map(Result::ok) {

@@ -12,7 +12,7 @@ use std::fmt::Write;
 use std::ops::Range;
 
 use ra_ap_syntax::ast::{self, HasName};
-use ra_ap_syntax::{AstNode, SourceFile, SyntaxKind, SyntaxNode, SyntaxToken};
+use ra_ap_syntax::{AstNode, Direction, SourceFile, SyntaxKind, SyntaxNode, SyntaxToken};
 
 use crate::mutation::id::{IdInput, mutant_id};
 use crate::mutation::schema::PROBE_PREFIX;
@@ -27,6 +27,8 @@ use crate::parse::{Edition, ParseOutcome, with_parsed};
 pub enum ProbeSpot {
     /// Around an expression, as `({ name; expr })`.
     Wrap(Range<usize>),
+    /// Around a shorthand struct field `x`, as `x: ({ name; x })`.
+    ShorthandField(Range<usize>),
     /// At the start of a block, after this offset.
     AfterBrace(usize),
 }
@@ -126,8 +128,10 @@ impl Walk<'_> {
                 self.prefix(&prefix, under_cfg);
             } else if let Some(function) = ast::Fn::cast(node.clone()) {
                 self.function(&function, under_cfg);
-            } else if let Some(matched) = ast::MatchExpr::cast(node) {
+            } else if let Some(matched) = ast::MatchExpr::cast(node.clone()) {
                 self.match_arms(&matched, under_cfg);
+            } else if let Some(record) = ast::RecordExpr::cast(node) {
+                self.struct_fields(&record);
             }
         }
     }
@@ -186,23 +190,21 @@ impl Walk<'_> {
         let Some(body) = function.body() else {
             return;
         };
-        let return_type =
-            function
-                .ret_type()
-                .and_then(|ret| ret.ty())
-                .map_or_else(String::new, |ty| {
-                    ty.syntax()
-                        .text()
-                        .to_string()
-                        .chars()
-                        .filter(|c| !c.is_whitespace())
-                        .collect()
-                });
+        let ret_ty = function.ret_type().and_then(|ret| ret.ty());
+        let return_type = ret_ty.as_ref().map_or_else(String::new, type_text);
         let Some(values) = return_values(&return_type) else {
             self.found.unknown_return_types += 1;
             return;
         };
         let range = range_of(body.syntax());
+        // An opaque type is one concrete type, and the arms of a switch have two
+        // types, so such a mutant is only a rebuild.
+        let has_impl_trait = ret_ty.as_ref().is_some_and(|ty| {
+            ty.syntax()
+                .descendants()
+                .any(|node| node.kind() == SyntaxKind::IMPL_TRAIT_TYPE)
+        });
+        let schema = (!has_impl_trait).then(|| (range.clone(), Shape::Block));
         let body_text = self.text.get(range.clone()).unwrap_or_default();
         let inner = body_text
             .trim_start_matches('{')
@@ -220,23 +222,25 @@ impl Walk<'_> {
                 replacement: format!("{{ {value} }}"),
                 under_cfg,
                 probe: ProbeSpot::AfterBrace(range.start + 1),
-                schema: Some((range.clone(), Shape::Block)),
+                schema: schema.clone(),
             });
         }
     }
 
-    /// Deletes each arm of a match that has a catch-all arm. Without that arm
-    /// a deleted arm does not compile, so the rebuild would only cost time.
+    /// Replaces each guard, in each match: the compiler does not count a guard
+    /// for exhaustiveness, so a constant guard compiles in each match. Deletes
+    /// each arm of a match that has a catch-all arm. Without that arm a deleted
+    /// arm does not compile, so the rebuild would only cost time.
     fn match_arms(&mut self, matched: &ast::MatchExpr, under_cfg: bool) {
         let Some(list) = matched.match_arm_list() else {
             return;
         };
         let arms: Vec<ast::MatchArm> = list.arms().collect();
-        if !arms.iter().any(is_catch_all) {
-            return;
-        }
         for arm in &arms {
             self.match_guard(arm, under_cfg);
+        }
+        if !arms.iter().any(is_catch_all) {
+            return;
         }
         for arm in arms.iter().filter(|arm| !is_catch_all(arm)) {
             let Some(expr) = arm.expr() else {
@@ -282,6 +286,50 @@ impl Walk<'_> {
         }
     }
 
+    /// Deletes each field of a struct expression with a base, as in
+    /// `S { a: 1, ..base }`: the field then takes the value of the base. Without a
+    /// base a deleted field does not compile. A switch cannot remove a field, so
+    /// the mutant is only a rebuild, and its probe stays inside the field.
+    fn struct_fields(&mut self, record: &ast::RecordExpr) {
+        let Some(list) = record.record_expr_field_list() else {
+            return;
+        };
+        if list.spread().is_none() {
+            return;
+        }
+        for field in list.fields() {
+            let Some(field_cfg) = attr_context(field.syntax()) else {
+                continue;
+            };
+            let Some(expr) = field.expr() else {
+                continue;
+            };
+            let expr_range = range_of(expr.syntax());
+            let probe = if field.colon_token().is_some() {
+                ProbeSpot::Wrap(expr_range)
+            } else {
+                ProbeSpot::ShorthandField(expr_range)
+            };
+            let range = range_of(field.syntax());
+            let end = field
+                .syntax()
+                .siblings_with_tokens(Direction::Next)
+                .skip(1)
+                .find(|element| !element.kind().is_trivia())
+                .filter(|element| element.kind() == SyntaxKind::COMMA)
+                .map_or(range.end, |comma| usize::from(comma.text_range().end()));
+            self.push(Part {
+                site: field.syntax(),
+                operator: "deleted-struct-field",
+                range: range.start..end,
+                replacement: String::new(),
+                under_cfg: field_cfg,
+                probe,
+                schema: None,
+            });
+        }
+    }
+
     fn push(&mut self, part: Part<'_>) {
         let site_text = self
             .text
@@ -310,6 +358,7 @@ impl Walk<'_> {
         };
         let probe = match part.probe {
             ProbeSpot::Wrap(range) => ProbeSpot::Wrap(map(range)),
+            ProbeSpot::ShorthandField(range) => ProbeSpot::ShorthandField(map(range)),
             ProbeSpot::AfterBrace(offset) => ProbeSpot::AfterBrace(self.offsets.original(offset)),
         };
         // A switch reads a runtime value, and a constant context cannot.
@@ -425,12 +474,15 @@ const fn arithmetic_swaps(kind: SyntaxKind) -> Option<&'static [&'static str]> {
 /// The most replacement bodies of one return type.
 const MAX_RETURN_VALUES: usize = 8;
 
-/// The replacement bodies of a return type without whitespace, or `None` when
-/// the type has no known value. The text `` is a function with no return type.
+/// The replacement bodies of a normalized return type from `type_text`, or
+/// `None` when the type has no known value. The text `` is a function with no
+/// return type.
 ///
 /// A type with no entry gets `Default::default()`. That does not compile for each
-/// type, and a mutant that does not compile only costs one failed compile. A type
-/// with a reference, a raw pointer or a trait has no such value, so it stays out.
+/// type, and a mutant that does not compile only costs one failed compile. A raw
+/// pointer or a trait object has no such value, so it stays out. A reference uses
+/// a leaked `Vec` or `Box`, an array repeats each element value, and
+/// `impl Iterator` uses an empty or one-item iterator.
 fn return_values(ty: &str) -> Option<Vec<String>> {
     let plain = |values: &[&str]| Some(values.iter().map(|&value| value.to_owned()).collect());
     match ty {
@@ -440,18 +492,117 @@ fn return_values(ty: &str) -> Option<Vec<String>> {
         "i8" | "i16" | "i32" | "i64" | "i128" | "isize" => plain(&["0", "1", "-1"]),
         "f32" | "f64" => plain(&["0.0", "1.0", "-1.0"]),
         "String" => plain(&["String::new()", "\"xyzzy\".into()"]),
-        _ if ty.starts_with('&') && ty.ends_with("str") && !ty.contains("mut") => {
-            plain(&["\"\"", "\"xyzzy\""])
-        }
+        _ if ty.starts_with('&') => reference_values(ty),
         _ if ty.starts_with('(') => tuple_values(ty),
+        _ if ty.starts_with('[') => array_values(ty),
+        _ if strip_keyword(ty, "impl").is_some() => iterator_values(ty),
         _ => generic_return_values(ty),
     }
+}
+
+/// The text of a type with no whitespace, but with one space between two words,
+/// so that `&'a mut T` and `impl Iterator` keep their words apart.
+fn type_text(ty: &ast::Type) -> String {
+    let mut text = String::new();
+    for token in ty
+        .syntax()
+        .descendants_with_tokens()
+        .filter_map(|element| element.into_token())
+        .filter(|token| !token.kind().is_trivia())
+    {
+        if text.ends_with(is_word) && token.text().starts_with(is_word) {
+            text.push(' ');
+        }
+        text.push_str(token.text());
+    }
+    text
+}
+
+/// True for a character of a word: of a keyword, a name or a lifetime.
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Strips a leading keyword when a word character does not follow it.
+fn strip_keyword<'a>(text: &'a str, keyword: &str) -> Option<&'a str> {
+    let after = text.strip_prefix(keyword)?;
+    (!after.starts_with(is_word)).then(|| after.trim_start())
+}
+
+/// The values of a reference, which a function can return only when they live
+/// long enough: a leaked `Vec` for a slice and a leaked `Box` for each other type.
+fn reference_values(ty: &str) -> Option<Vec<String>> {
+    let rest = ty.strip_prefix('&')?;
+    let rest = rest.strip_prefix('\'').map_or(rest, |lifetime| {
+        lifetime.trim_start_matches(is_word).trim_start()
+    });
+    let (mutable, referent) = match strip_keyword(rest, "mut") {
+        Some(after) => (true, after),
+        None => (false, rest),
+    };
+    if referent == "str" {
+        return (!mutable).then(|| vec!["\"\"".to_owned(), "\"xyzzy\"".to_owned()]);
+    }
+    let slice = referent
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .filter(|inner| split_top(inner, ';').is_some_and(|parts| parts.len() == 1));
+    if let Some(element) = slice {
+        let values = return_values(element).unwrap_or_default();
+        return Some(wrapped(
+            "Vec::leak(Vec::new())",
+            &values,
+            "Vec::leak(vec![",
+            "])",
+        ));
+    }
+    let values = return_values(referent)?;
+    Some(wrapped("", &values, "Box::leak(Box::new(", "))"))
+}
+
+/// The values of an array: each value of its element, repeated.
+fn array_values(ty: &str) -> Option<Vec<String>> {
+    let inner = ty.strip_prefix('[')?.strip_suffix(']')?;
+    let [element, length] = split_top(inner, ';')?[..] else {
+        return None;
+    };
+    let values = return_values(element)?;
+    Some(wrapped("", &values, "[", &format!("; {length}]")))
+}
+
+/// The values of `impl Iterator<Item = T>`: an empty iterator, and one with each
+/// value of `T`. Another opaque type has no value.
+fn iterator_values(ty: &str) -> Option<Vec<String>> {
+    let bounds = split_top(strip_keyword(ty, "impl")?, '+')?;
+    let item = bounds.iter().find_map(|bound| {
+        let bound = bound
+            .strip_prefix('(')
+            .and_then(|inner| inner.strip_suffix(')'))
+            .unwrap_or(bound);
+        let (head, args) = bound.split_once('<')?;
+        if head.rsplit("::").next() != Some("Iterator") {
+            return None;
+        }
+        let args = split_type_list(args.strip_suffix('>')?)?;
+        args.first()?.strip_prefix("Item=")
+    })?;
+    let values = return_values(item).unwrap_or_default();
+    Some(wrapped(
+        "::std::iter::empty()",
+        &values,
+        "::std::iter::once(",
+        ")",
+    ))
 }
 
 /// The values of a tuple: each mix of the values of its parts.
 fn tuple_values(ty: &str) -> Option<Vec<String>> {
     let inner = ty.strip_prefix('(')?.strip_suffix(')')?;
     let parts = split_type_list(inner)?;
+    // A parenthesized type `(T)` has no trailing comma; a 1-tuple `(T,)` does.
+    if parts.len() == 1 && !inner.ends_with(',') {
+        return return_values(parts[0]);
+    }
     let mut mixes = vec![Vec::new()];
     for part in &parts {
         let values = return_values(part)?;
@@ -492,16 +643,7 @@ fn generic_return_values(ty: &str) -> Option<Vec<String>> {
     let wrap = |open: &str, close: &str, first: &str| -> Option<Vec<String>> {
         let inner = split_type_list(args)?;
         let values = return_values(inner.first()?)?;
-        Some(
-            first
-                .is_empty()
-                .then(Vec::new)
-                .unwrap_or_else(|| vec![first.to_owned()])
-                .into_iter()
-                .chain(values.iter().map(|value| format!("{open}{value}{close}")))
-                .take(MAX_RETURN_VALUES)
-                .collect(),
-        )
+        Some(wrapped(first, &values, open, close))
     };
     match head.rsplit("::").next().unwrap_or(head) {
         "Option" => wrap("Some(", ")", "None").or_else(|| Some(vec!["None".to_owned()])),
@@ -513,21 +655,38 @@ fn generic_return_values(ty: &str) -> Option<Vec<String>> {
     }
 }
 
+/// `first` unless it is empty, then each value between `open` and `close`, at most
+/// `MAX_RETURN_VALUES` of them.
+fn wrapped(first: &str, values: &[String], open: &str, close: &str) -> Vec<String> {
+    (!first.is_empty())
+        .then(|| first.to_owned())
+        .into_iter()
+        .chain(values.iter().map(|value| format!("{open}{value}{close}")))
+        .take(MAX_RETURN_VALUES)
+        .collect()
+}
+
 /// True for a type that `Default::default()` cannot give.
 fn has_no_default(ty: &str) -> bool {
     ty.starts_with('&')
         || ty.starts_with('*')
         || ty.starts_with('!')
-        || ty.starts_with("impl")
-        || ty.starts_with("dyn")
+        || strip_keyword(ty, "impl").is_some()
+        || strip_keyword(ty, "dyn").is_some()
         || ty.starts_with("fn(")
-        || ty.starts_with("unsafefn")
+        || strip_keyword(ty, "unsafe").is_some()
+        || strip_keyword(ty, "extern").is_some()
         || ty.starts_with('[')
 }
 
-/// Splits a list of types at the top level. A function type has a `->`, and that `>`
-/// has no match, so such a list gets `None`.
+/// Splits a list of types at the top level.
 fn split_type_list(text: &str) -> Option<Vec<&str>> {
+    split_top(text, ',')
+}
+
+/// Splits a type text at each `separator` at the top level. A function type has a
+/// `->`, and that `>` has no match, so such a text gets `None`.
+fn split_top(text: &str, separator: char) -> Option<Vec<&str>> {
     if text.contains("->") {
         return None;
     }
@@ -536,7 +695,7 @@ fn split_type_list(text: &str) -> Option<Vec<&str>> {
         match c {
             '<' | '(' | '[' => depth += 1,
             '>' | ')' | ']' => depth -= 1,
-            ',' if depth == 0 => {
+            _ if c == separator && depth == 0 => {
                 parts.push(&text[start..at]);
                 start = at + 1;
             }
@@ -549,15 +708,23 @@ fn split_type_list(text: &str) -> Option<Vec<&str>> {
     Some(parts)
 }
 
+/// True for `_` and a lone binding, also `x @ _`. A binding with another
+/// subpattern, `x @ (1 | 2)`, matches only what its subpattern matches, so it is
+/// no catch-all.
 fn is_catch_all(arm: &ast::MatchArm) -> bool {
     if arm.guard().is_some() {
         return false;
     }
     match arm.pat() {
         Some(ast::Pat::WildcardPat(_)) => true,
-        Some(ast::Pat::IdentPat(ident)) => ident
-            .name()
-            .is_some_and(|name| name.text().chars().next().is_some_and(char::is_lowercase)),
+        Some(ast::Pat::IdentPat(ident)) => {
+            ident
+                .pat()
+                .is_none_or(|sub| matches!(sub, ast::Pat::WildcardPat(_)))
+                && ident
+                    .name()
+                    .is_some_and(|name| name.text().chars().next().is_some_and(char::is_lowercase))
+        }
         _ => false,
     }
 }
@@ -618,6 +785,14 @@ pub fn render_probe(original: &str, rewrites: &[&Rewrite]) -> String {
                 let mut text = String::new();
                 // A write to a `String` cannot fail.
                 let _ = write!(text, "({{ {name}; ");
+                opens.push((range.start, usize::MAX - range.end, text));
+                closes.push((range.end, range.start, " })"));
+            }
+            ProbeSpot::ShorthandField(range) => {
+                let field_name = &original[range.clone()];
+                let mut text = String::new();
+                // A write to a `String` cannot fail.
+                let _ = write!(text, "{field_name}: ({{ {name}; ");
                 opens.push((range.start, usize::MAX - range.end, text));
                 closes.push((range.end, range.start, " })"));
             }
@@ -693,17 +868,138 @@ mod tests {
         assert_eq!(values("Result<Foo,E>"), ["Ok(Default::default())"]);
         assert_eq!(values("Option<Foo>"), ["None", "Some(Default::default())"]);
         for ty in [
-            "&mutFoo",
-            "&Foo",
-            "*constu8",
-            "implIterator",
-            "dynFoo",
+            "&mut str",
+            "&dyn Foo",
+            "*const u8",
+            "impl Display",
+            "dyn Foo",
             "!",
             "fn(u8)->u8",
+            "unsafe fn()",
+            "extern\"C\"fn(u8)",
+            "[u8]",
         ] {
             assert_eq!(return_values(ty), None, "{ty}");
         }
-        assert_eq!(values("Option<&Foo>"), ["None"]);
+        assert_eq!(values("Option<&dyn Foo>"), ["None"]);
+    }
+
+    #[test]
+    fn borrowed_array_and_iterator_types_get_return_values() {
+        let leaked = [
+            "Vec::leak(Vec::new())",
+            "Vec::leak(vec![0])",
+            "Vec::leak(vec![1])",
+        ];
+        let boxed_default = ["Box::leak(Box::new(Default::default()))"];
+        let iter_u8 = [
+            "::std::iter::empty()",
+            "::std::iter::once(0)",
+            "::std::iter::once(1)",
+        ];
+        for (ty, values) in [
+            ("&[u8]", &leaked[..]),
+            ("&'a mut [u8]", &leaked),
+            ("&mut[u8]", &leaked),
+            (
+                "&[Foo]",
+                &[
+                    "Vec::leak(Vec::new())",
+                    "Vec::leak(vec![Default::default()])",
+                ],
+            ),
+            (
+                "Option<&'a [u8]>",
+                &[
+                    "None",
+                    "Some(Vec::leak(Vec::new()))",
+                    "Some(Vec::leak(vec![0]))",
+                    "Some(Vec::leak(vec![1]))",
+                ],
+            ),
+            (
+                "&bool",
+                &["Box::leak(Box::new(true))", "Box::leak(Box::new(false))"],
+            ),
+            ("&mut Foo", &boxed_default),
+            ("&'a mutex::Guard", &boxed_default),
+            (
+                "anyhow::Result<&Value>",
+                &["Ok(Box::leak(Box::new(Default::default())))"],
+            ),
+            ("[&'a str; 6]", &["[\"\"; 6]", "[\"xyzzy\"; 6]"]),
+            ("[u8; N]", &["[0; N]", "[1; N]"]),
+            ("Option<[u8; 4]>", &["None", "Some([0; 4])", "Some([1; 4])"]),
+            ("Result<[u8; 4], E>", &["Ok([0; 4])", "Ok([1; 4])"]),
+            (
+                "impl Iterator<Item = &str> + '_",
+                &[
+                    "::std::iter::empty()",
+                    "::std::iter::once(\"\")",
+                    "::std::iter::once(\"xyzzy\")",
+                ],
+            ),
+            ("impl std::iter::Iterator<Item = u8>", &iter_u8),
+            ("impl ::std::iter::Iterator<Item = u8>", &iter_u8),
+            ("impl 'a + Iterator<Item = u8>", &iter_u8),
+            ("impl (Iterator<Item = u8>) + 'a", &iter_u8),
+            (
+                "Option<impl Iterator<Item = u8>>",
+                &[
+                    "None",
+                    "Some(::std::iter::empty())",
+                    "Some(::std::iter::once(0))",
+                    "Some(::std::iter::once(1))",
+                ],
+            ),
+            (
+                "Result<impl Iterator<Item = u8>, E>",
+                &[
+                    "Ok(::std::iter::empty())",
+                    "Ok(::std::iter::once(0))",
+                    "Ok(::std::iter::once(1))",
+                ],
+            ),
+            (
+                "&'a (impl Iterator<Item = u8> + 'a)",
+                &[
+                    "Box::leak(Box::new(::std::iter::empty()))",
+                    "Box::leak(Box::new(::std::iter::once(0)))",
+                    "Box::leak(Box::new(::std::iter::once(1)))",
+                ],
+            ),
+            ("(bool)", &["true", "false"]),
+            ("impl Iterator<Item = dyn Foo>", &["::std::iter::empty()"]),
+        ] {
+            let source = format!("fn f() -> {ty} {{ todo!() }}");
+            let expected: Vec<String> = values
+                .iter()
+                .map(|value| format!("fn f() -> {ty} {{ {value} }}"))
+                .collect();
+            assert_eq!(only_operator(&source, "return-value"), expected, "{ty}");
+        }
+    }
+
+    #[test]
+    fn an_opaque_return_value_is_only_a_rebuild() {
+        let found = found(
+            "fn f() -> impl Iterator<Item = u8> { x() }\n\
+             fn g() -> &'static [u8] { x() }\n\
+             fn h<'a>() -> Option<impl 'a + Iterator<Item = u8>> { x() }\n\
+             fn k() -> Result<impl ::std::iter::Iterator<Item = u8>, E> { x() }\n\
+             fn m() -> [u8; my_impl as usize] { x() }",
+        );
+        let forms: Vec<bool> = found.rewrites.iter().map(|r| r.schema.is_some()).collect();
+        assert_eq!(
+            forms,
+            [
+                false, false, false, // impl Iterator<Item = u8>
+                true, true, true, // &'static [u8]
+                false, false, false, false, // Option<impl 'a + Iterator<Item = u8>>
+                false, false, false, // Result<impl ::std::iter::Iterator<Item = u8>, E>
+                true, true, // [u8; my_impl as usize]
+            ]
+        );
     }
 
     #[test]
@@ -713,6 +1009,22 @@ mod tests {
         assert_eq!(found.len(), 2);
         assert!(found[0].contains("x if true =>"), "{}", found[0]);
         assert!(found[1].contains("x if false =>"), "{}", found[1]);
+    }
+
+    #[test]
+    fn a_match_guard_gets_each_constant_without_a_catch_all_arm_too() {
+        let source = "fn f(a: Option<u8>) -> u8 { match a { Some(x) if x.is_power_of_two() => 1, Some(_) => 2, None => 3 } }";
+        assert_eq!(
+            only_operator(source, "match-guard"),
+            [
+                source.replace("x.is_power_of_two()", "true"),
+                source.replace("x.is_power_of_two()", "false"),
+            ]
+        );
+        assert!(only_operator(source, "deleted-match-arm").is_empty());
+        let exhaustive =
+            "fn f(a: bool) -> u8 { match a { true if g() => 1, true => 2, false => 3 } }";
+        assert_eq!(only_operator(exhaustive, "match-guard").len(), 2);
     }
 
     fn found(source: &str) -> FileRewrites {
@@ -862,7 +1174,7 @@ mod tests {
     #[test]
     fn unknown_return_types_are_counted() {
         for source in [
-            "fn f() -> impl Iterator<Item = u8> { x() }",
+            "fn f() -> impl Display { x() }",
             "fn f() -> *const u8 { x() }",
             "fn f() -> &'static mut str { x() }",
         ] {
@@ -896,6 +1208,78 @@ mod tests {
         assert_eq!(only_operator(guarded, "deleted-match-arm").len(), 1);
         let upper = "fn f(x: Option<u8>) -> u8 { match x { Some(_) => 2, None => 3 } }";
         assert!(only_operator(upper, "deleted-match-arm").is_empty());
+        let bound = "fn f(x: u8) -> u8 { match x { 0 => 1, y @ (2 | 3) => y, _ => 4 } }";
+        assert_eq!(
+            only_operator(bound, "deleted-match-arm"),
+            [
+                "fn f(x: u8) -> u8 { match x {  y @ (2 | 3) => y, _ => 4 } }",
+                "fn f(x: u8) -> u8 { match x { 0 => 1,  _ => 4 } }",
+            ]
+        );
+        let only_bound = "fn f(x: u8) -> u8 { match x { 0 => 1, y @ 1..=255 => y } }";
+        assert!(only_operator(only_bound, "deleted-match-arm").is_empty());
+        let bound_wildcard = "fn f(x: u8) -> u8 { match x { 0 => 1, y @ _ => y } }";
+        assert_eq!(
+            only_operator(bound_wildcard, "deleted-match-arm"),
+            ["fn f(x: u8) -> u8 { match x {  y @ _ => y } }"]
+        );
+    }
+
+    #[test]
+    fn a_struct_field_is_deleted_only_with_a_base() {
+        let source = "fn f(b: S) -> S { S { a: 1, c, ..b } }";
+        assert_eq!(
+            only_operator(source, "deleted-struct-field"),
+            [
+                "fn f(b: S) -> S { S {  c, ..b } }",
+                "fn f(b: S) -> S { S { a: 1,  ..b } }",
+            ]
+        );
+        let last = "const X: S = S {\n    a: 1,\n    c: g(),\n    ..S::DEFAULT\n};";
+        assert_eq!(
+            only_operator(last, "deleted-struct-field")[1],
+            "const X: S = S {\n    a: 1,\n    \n    ..S::DEFAULT\n};"
+        );
+        assert!(
+            only_operator("fn f() -> S { S { a: 1, c: 2 } }", "deleted-struct-field").is_empty()
+        );
+        assert!(
+            only_operator(
+                "fn f(s: S) { let S { a, .. } = s; }",
+                "deleted-struct-field"
+            )
+            .is_empty()
+        );
+        let rewrites = found(source);
+        let mut fields = rewrites
+            .rewrites
+            .iter()
+            .filter(|r| r.operator == "deleted-struct-field");
+        assert!(fields.all(|r| r.schema.is_none()));
+        assert_eq!(
+            all_probes(source),
+            "fn f(b: S) -> S { P;  S { a: ({ P; 1 }), c: ({ P; c }), ..b } }"
+        );
+        let with_cfg = "fn f(b: S, d: u8) -> S { S { #[cfg(test)] a: 1, #[cfg(feature = \"extra\")] c: 2, #[cfg(feature = \"extra\")] d, e: 3, ..b } }";
+        let cfg_found = found(with_cfg);
+        let cfg_fields: Vec<(bool, String)> = cfg_found
+            .rewrites
+            .iter()
+            .filter(|r| r.operator == "deleted-struct-field")
+            .map(|r| (r.under_cfg, with_cfg[r.range.clone()].to_owned()))
+            .collect();
+        assert_eq!(
+            cfg_fields,
+            [
+                (true, "#[cfg(feature = \"extra\")] c: 2,".to_owned()),
+                (true, "#[cfg(feature = \"extra\")] d,".to_owned()),
+                (false, "e: 3,".to_owned()),
+            ]
+        );
+        assert_eq!(
+            all_probes(with_cfg),
+            "fn f(b: S, d: u8) -> S { P;  S { #[cfg(test)] a: 1, #[cfg(feature = \"extra\")] c: ({ P; 2 }), #[cfg(feature = \"extra\")] d: ({ P; d }), e: ({ P; 3 }), ..b } }"
+        );
     }
 
     #[test]
@@ -929,6 +1313,15 @@ mod tests {
             let in_g = start > line_two && start < line_three;
             assert_eq!(constant, !in_g, "{start}");
         }
+    }
+
+    #[test]
+    fn a_closure_body_in_a_constant_gets_a_schema_form() {
+        let source = "const F: fn(u8) -> u8 = |a| a + 1;";
+        let found = found(source);
+        assert_eq!(found.rewrites.len(), 1);
+        assert!(!found.rewrites[0].constant);
+        assert!(found.rewrites[0].schema.is_some());
     }
 
     #[test]
