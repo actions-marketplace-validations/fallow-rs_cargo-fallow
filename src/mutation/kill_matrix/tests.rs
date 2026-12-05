@@ -1,0 +1,221 @@
+use super::*;
+use crate::mutation::status::Tier;
+
+const WHOLE: Scope = Scope {
+    files: false,
+    in_diff: false,
+    tier: TierChoice::All,
+    stopped_by: None,
+    retry: true,
+    test_workspace: false,
+};
+
+fn with(id: &str, status: Status) -> MutantRow {
+    MutantRow {
+        id: id.to_owned(),
+        tier: Tier::Schema,
+        operator: "return-value",
+        file: "a.rs".to_owned(),
+        line: 1,
+        column: 1,
+        original: String::new(),
+        replacement: String::new(),
+        status,
+        reason: None,
+        killed_by: None,
+        killers: Vec::new(),
+        retried: false,
+        removed_from_schema: false,
+        under_cfg: false,
+        duration_ms: 0,
+        tests_run: 0,
+        doctests_run: 0,
+        no_line_data: false,
+        actions: Vec::new(),
+    }
+}
+
+fn killed(id: &str, killers: &[&str]) -> MutantRow {
+    let mut r = with(id, Status::Killed);
+    r.killers = killers.iter().map(|k| (*k).to_owned()).collect();
+    r.killed_by = r.killers.first().cloned();
+    r
+}
+
+#[test]
+fn a_kill_with_one_killer_is_unique_and_shared_kills_make_a_candidate() {
+    let rows = [
+        killed("m1", &["p::b one", "p::b two"]),
+        killed("m2", &["p::b one"]),
+        killed("m3", &["p::b two", "p::b one"]),
+        with("m4", Status::Survived),
+    ];
+    let matrix = of(
+        &rows,
+        &["p::b$one".into(), "p::b$two".into(), "p::b$idle".into()],
+        WHOLE,
+    );
+    assert_eq!(matrix.status, MatrixStatus::Complete);
+    assert!(matrix.reasons.is_empty());
+    assert_eq!(
+        matrix.tests,
+        [
+            MatrixTest {
+                test: "p::b one".into(),
+                kills: vec!["m1".into(), "m2".into(), "m3".into()],
+                unique_kills: vec!["m2".into()],
+            },
+            MatrixTest {
+                test: "p::b two".into(),
+                kills: vec!["m1".into(), "m3".into()],
+                unique_kills: vec![],
+            },
+        ]
+    );
+    assert_eq!(matrix.candidates, ["p::b two"]);
+    assert_eq!(matrix.coverage_without_kills, ["p::b idle"]);
+}
+
+#[test]
+fn equal_kill_sets_make_both_tests_candidates() {
+    let rows = [killed("m1", &["a", "b"]), killed("m2", &["b", "a"])];
+    assert_eq!(of(&rows, &[], WHOLE).candidates, ["a", "b"]);
+}
+
+#[test]
+fn an_undecided_mutant_or_an_unnamed_kill_withholds_the_candidates() {
+    for (status, singular, plural) in UNDECIDED {
+        let one = [killed("m1", &["a", "b"]), with("m2", status)];
+        let matrix = of(&one, &[], WHOLE);
+        assert_eq!(matrix.status, MatrixStatus::Incomplete, "{status:?}");
+        assert_eq!(matrix.reasons, [format!("1 mutant {singular}")]);
+        assert!(matrix.candidates.is_empty());
+        // The kills stay readable.
+        assert_eq!(matrix.tests.len(), 2);
+
+        let two = [
+            killed("m1", &["a", "b"]),
+            with("m2", status),
+            with("m3", status),
+        ];
+        let matrix = of(&two, &[], WHOLE);
+        assert_eq!(matrix.status, MatrixStatus::Incomplete, "{status:?}");
+        assert_eq!(matrix.reasons, [format!("2 mutants {plural}")]);
+        assert!(matrix.candidates.is_empty());
+    }
+    let rows = [
+        killed("m1", &["a", "b"]),
+        killed("m2", &[]),
+        killed("m3", &[]),
+    ];
+    let matrix = of(&rows, &[], WHOLE);
+    assert_eq!(matrix.reasons, ["2 mutants killed with no test named"]);
+    assert!(matrix.candidates.is_empty());
+}
+
+#[test]
+fn an_excluded_mutant_makes_the_matrix_incomplete_and_withholds_candidates() {
+    let one = [
+        killed("m1", &["a", "b"]),
+        killed("m2", &["a"]),
+        with("m3", Status::Excluded),
+    ];
+    let matrix = of(&one, &[], WHOLE);
+    assert_eq!(matrix.status, MatrixStatus::Incomplete);
+    assert_eq!(matrix.reasons, ["1 mutant was excluded"]);
+    assert!(matrix.candidates.is_empty());
+    assert_eq!(matrix.tests.len(), 2);
+
+    let two = [
+        killed("m1", &["a", "b"]),
+        with("m2", Status::Excluded),
+        with("m3", Status::Excluded),
+    ];
+    let matrix = of(&two, &[], WHOLE);
+    assert_eq!(matrix.status, MatrixStatus::Incomplete);
+    assert_eq!(matrix.reasons, ["2 mutants were excluded"]);
+    assert!(matrix.candidates.is_empty());
+}
+
+#[test]
+fn a_compile_error_and_no_coverage_leave_the_matrix_complete() {
+    let rows = [
+        killed("m1", &["a"]),
+        with("m2", Status::CompileError),
+        with("m3", Status::NoCoverage),
+        with("m4", Status::Survived),
+    ];
+    let matrix = of(&rows, &[], WHOLE);
+    assert_eq!(matrix.status, MatrixStatus::Complete);
+    assert!(matrix.candidates.is_empty(), "a unique kill keeps its test");
+}
+
+#[test]
+fn a_run_of_part_of_the_package_or_with_no_second_look_withholds_the_candidates() {
+    let rows = [killed("m1", &["a", "b"]), killed("m2", &["a"])];
+    assert_eq!(of(&rows, &[], WHOLE).candidates, ["b"]);
+    let partial = [
+        (
+            Scope {
+                files: true,
+                ..WHOLE
+            },
+            "the run held only the mutants of `--file`",
+        ),
+        (
+            Scope {
+                in_diff: true,
+                ..WHOLE
+            },
+            "the run held only the mutants of `--in-diff`",
+        ),
+        (
+            Scope {
+                tier: TierChoice::Schema,
+                ..WHOLE
+            },
+            "the run held only the schema tier",
+        ),
+        (
+            Scope {
+                tier: TierChoice::Rebuild,
+                ..WHOLE
+            },
+            "the run held only the rebuild tier",
+        ),
+        (
+            Scope {
+                stopped_by: Some(StopReason::TimeBudget),
+                ..WHOLE
+            },
+            "the run stopped at its time budget",
+        ),
+        (
+            Scope {
+                stopped_by: Some(StopReason::LowMemory),
+                ..WHOLE
+            },
+            "the run stopped on low memory",
+        ),
+        (
+            Scope {
+                retry: false,
+                ..WHOLE
+            },
+            "the kills got no second look (`--no-retry`)",
+        ),
+        (
+            Scope {
+                test_workspace: true,
+                ..WHOLE
+            },
+            "the workspace tests ran only on mutants that survived the package tests",
+        ),
+    ];
+    for (scope, reason) in partial {
+        let matrix = of(&rows, &[], scope);
+        assert_eq!(matrix.status, MatrixStatus::Incomplete, "{reason}");
+        assert_eq!(matrix.reasons, [reason]);
+        assert!(matrix.candidates.is_empty());
+    }
+}

@@ -42,8 +42,8 @@ use crate::mutation::schema_build::{SchemaWriter, read_by_build};
 use crate::mutation::selection::{Picked, Selector, write_order};
 use crate::mutation::status::{OVERLAP, Status, Tier, Verdict, merge_retry};
 use crate::mutation::testrun::{
-    BuildMeta, KnownFailures, RunSpec, Suite, SuiteStatus, TestName, TestRun, TestTree,
-    build_targets, classify, compare, failures, known_failures, lost_passes, new_failure, prepare,
+    BuildMeta, KnownFailures, RunSpec, Suite, SuiteStatus, TestRun, TestTree, build_targets,
+    classify, compare, failures, filter_of_each, killers, known_failures, lost_passes, prepare,
     run_doctests, run_nextest,
 };
 use crate::mutation::workdir::WorkDirs;
@@ -356,7 +356,7 @@ impl Engine<'_> {
             &mut schema.info,
         );
         let has_test = clean.nextest.pass + clean.doc.pass > 0;
-        let journal = cached.as_ref().and_then(|cached| self.open_journal(cached));
+        let journal = Journal::open_for(cached.as_ref(), self.options);
         let tiers = (schema_setup.as_ref(), &clean_setup);
         let state = RunState {
             selector: selector.as_ref(),
@@ -777,33 +777,6 @@ impl Engine<'_> {
             cached.cache.write_map(cached.key, &built.map);
         }
         Ok(built.map)
-    }
-
-    /// Opens the journal of this source and these options. A journal that does not
-    /// open only costs time after a stop, so the run continues without it.
-    fn open_journal(&self, cached: &CachedTree) -> Option<Journal> {
-        let options = self.options;
-        let setup = format!(
-            "{}|{}|{:?}|{}|{}|{}|{}|{:?}|{}|{}",
-            cached.key,
-            options.test_workspace,
-            options.tier,
-            options.no_schema,
-            options.doctests,
-            options.retry,
-            options.selection,
-            options.timeout,
-            options.memory_limit_mib,
-            options.low_memory_percent,
-        );
-        let path = cached.cache.journal_path(parts_hash(&[&setup]));
-        match Journal::open(&path) {
-            Ok(journal) => Some(journal),
-            Err(err) => {
-                render::warn(&format!("cannot open the journal: {err}"));
-                None
-            }
-        }
     }
 
     /// Runs the schema jobs and then the rebuild jobs.
@@ -1616,6 +1589,9 @@ impl Engine<'_> {
     /// map says that this test passes alone with no mutant, so its failure comes from
     /// the mutant. Else the selected tests run again, in the plain order of the
     /// project and one at a time.
+    ///
+    /// With `--kill-matrix` each killer is a claim of the matrix, so each killer
+    /// runs alone, and only the killers that fail again stay.
     fn confirm_kill(
         &self,
         run: MutantRun<'_>,
@@ -1626,18 +1602,24 @@ impl Engine<'_> {
         let setup = run.setup;
         let _alone = self.alone.write().unwrap_or_else(PoisonError::into_inner);
         done.retried = true;
-        let filter = first
-            .killer
-            .as_deref()
-            .filter(|killer| state.selector.is_some_and(|map| map.passes_alone(killer)))
-            .and_then(TestName::parse)
-            .map(|name| name.filter());
+        let killers = if self.options.kill_matrix {
+            first.failed.as_slice()
+        } else {
+            first.failed.get(..1).unwrap_or_default()
+        };
+        let filter = filter_of_each(killers, |killer| {
+            state.selector.is_some_and(|map| map.passes_alone(killer))
+        });
         if let Some(only) = filter {
             let spec = self.second_look_spec(run, Some(only));
             let (exit, suite) = run_nextest(setup.tree, &setup.meta, &spec)?;
             done.tests_run += u64::from(suite.tests_run());
             let verdict = classify("nextest", &exit, &suite, &setup.nextest_known);
-            if verdict.as_ref().is_some_and(|v| v.status == Status::Killed) {
+            if let Some(verdict) = verdict.filter(|v| v.status == Status::Killed) {
+                if self.options.kill_matrix {
+                    done.verdict.killed_by = verdict.killed_by;
+                    done.verdict.killers = verdict.killers;
+                }
                 return Ok(());
             }
         }
@@ -1652,6 +1634,7 @@ impl Engine<'_> {
                 status: Status::Flaky,
                 reason: Some("the first run failed a test, and the second run passed".to_owned()),
                 killed_by: first.verdict.killed_by.clone(),
+                killers: first.verdict.killers.clone(),
             },
             _ => again.verdict,
         };
@@ -1665,7 +1648,8 @@ impl Engine<'_> {
             label: format!("mutant-{}", run.label),
             mutant: run.mutant,
             limit: self.nextest_limit(setup, run.picked),
-            fail_fast: true,
+            // A kill matrix needs each killer, so each selected test runs to its end.
+            fail_fast: !self.options.kill_matrix,
             jobs: 1,
             exclude: setup.nextest_exclude.clone(),
             only,
@@ -1710,13 +1694,16 @@ impl Engine<'_> {
             verdict: Verdict::new(Status::Survived),
             tests_run: 0,
             doctests_run: 0,
-            killer: None,
+            failed: Vec::new(),
         };
         if !picked.empty {
             let (exit, suite) = run_nextest(setup.tree, &setup.meta, &spec)?;
             pass.tests_run = u64::from(suite.tests_run());
             if let Some(verdict) = classify("nextest", &exit, &suite, &setup.nextest_known) {
-                pass.killer = new_failure(&suite, &setup.nextest_known).map(str::to_owned);
+                pass.failed = killers(&suite, &setup.nextest_known)
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect();
                 pass.verdict = verdict;
                 return Ok(pass);
             }
@@ -1748,6 +1735,11 @@ impl Engine<'_> {
         row.doctests_run = done.doctests_run;
         row.no_line_data = picked.no_line_data;
         apply_verdict(&mut row, done.verdict);
+        // A run without the flag stops at the first failure, so its list of
+        // killers is not complete.
+        if !self.options.kill_matrix {
+            row.killers.clear();
+        }
         if let Some(journal) = state.journal {
             journal.record(&row);
         }
@@ -1859,6 +1851,7 @@ pub(super) fn selection_info(
         tests_unmapped: selector.map_or_else(Vec::new, |selector| selector.map().unmapped.clone()),
         tests_fail_alone: selector
             .map_or_else(Vec::new, |selector| selector.map().fail_alone.clone()),
+        mapped_tests: selector.map_or_else(Vec::new, |selector| selector.map().tests.clone()),
         mutants_without_line_data: rows.iter().filter(|row| row.no_line_data).count(),
         resumed,
         tests_run: rows.iter().map(|row| row.tests_run).sum(),
@@ -1880,8 +1873,9 @@ struct Pass {
     verdict: Verdict,
     tests_run: u64,
     doctests_run: u64,
-    /// The full name of the nextest test that failed.
-    killer: Option<String>,
+    /// The full name of each killer: a nextest test that failed, did not fail
+    /// before, and did not reach its time limit.
+    failed: Vec<String>,
 }
 
 /// The result of the runs of one mutant.
@@ -1914,6 +1908,7 @@ fn apply_verdict(row: &mut MutantRow, verdict: Verdict) {
     row.status = verdict.status;
     row.reason = verdict.reason;
     row.killed_by = verdict.killed_by;
+    row.killers = verdict.killers;
 }
 
 /// The last lines of a long error text.

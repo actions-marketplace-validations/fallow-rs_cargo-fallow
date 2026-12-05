@@ -38,6 +38,7 @@ mod files;
 pub mod guard;
 mod id;
 mod journal;
+pub mod kill_matrix;
 mod list;
 mod plan;
 mod probe;

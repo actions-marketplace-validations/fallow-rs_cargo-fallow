@@ -12,10 +12,8 @@ use std::io;
 use std::path::Path;
 
 use crate::mutation::coverage::{CoverageMap, LineRange, LineTests};
-use crate::mutation::testrun::{TestName, escape_filter};
+use crate::mutation::testrun::{TestName, only_filter};
 
-/// A longer filter does not fit in one argument on Linux, which allows 128 KiB.
-const MAX_FILTER_BYTES: usize = 96 * 1024;
 /// nextest accepts priorities from -100 to 100.
 const PRIORITY_LEVELS: usize = 201;
 /// The highest priority of nextest.
@@ -101,41 +99,6 @@ impl Selector {
             no_line_data: hits.is_none(),
         }
     }
-}
-
-/// The filter that selects `names`, grouped by binary. It is `None` when the text
-/// is too long for one argument. Then the run has each test, which is safe.
-fn only_filter<'a>(names: impl Iterator<Item = &'a str>) -> Option<String> {
-    let mut by_binary: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
-    for name in names {
-        // A name with another shape cannot get a filter, so the run has each test.
-        let parsed = TestName::parse(name)?;
-        by_binary
-            .entry(parsed.binary_filter())
-            .or_default()
-            .insert(parsed.test);
-    }
-    let mut out = String::new();
-    for (binary, tests) in by_binary {
-        if !out.is_empty() {
-            out.push_str(" | ");
-        }
-        // A write to a `String` cannot fail.
-        let _ = write!(out, "({binary} & (");
-        let mut first = true;
-        for test in tests {
-            if !first {
-                out.push_str(" | ");
-            }
-            first = false;
-            let _ = write!(out, "test(={})", escape_filter(test));
-        }
-        out.push_str("))");
-        if out.len() > MAX_FILTER_BYTES {
-            return None;
-        }
-    }
-    Some(out)
 }
 
 /// Writes a nextest tool config that runs a fast test first. `tests` has the

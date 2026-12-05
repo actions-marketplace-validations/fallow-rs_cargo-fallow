@@ -3676,6 +3676,51 @@
       ],
       "description": "One place of a clone."
     },
+    "KillMatrix": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "$ref": "#/$defs/MatrixStatus",
+          "description": "Whether the matrix has the evidence for candidates."
+        },
+        "reasons": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Why the matrix is incomplete. Empty when it is complete."
+        },
+        "tests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MatrixTest"
+          },
+          "description": "Each test that kills a mutant, sorted by name."
+        },
+        "coverage_without_kills": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The tests with coverage data in the map and no kill, sorted by name. No kill\ndoes not prove that a test has no assert."
+        },
+        "candidates": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The tests with kills and no unique kill, sorted by name. Empty when the\nmatrix is incomplete."
+        }
+      },
+      "required": [
+        "status",
+        "reasons",
+        "tests",
+        "coverage_without_kills",
+        "candidates"
+      ],
+      "description": "The kill matrix of a run."
+    },
     "LargeFile": {
       "type": "object",
       "properties": {
@@ -3805,6 +3850,50 @@
         }
       ],
       "description": "Where the coverage map of a run comes from."
+    },
+    "MatrixStatus": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "complete",
+          "description": "Each mutant that ran has a complete list of killers."
+        },
+        {
+          "type": "string",
+          "const": "incomplete",
+          "description": "Some mutant has no complete list of killers, so the matrix gives no\ncandidate."
+        }
+      ],
+      "description": "Whether the matrix has the evidence for candidates."
+    },
+    "MatrixTest": {
+      "type": "object",
+      "properties": {
+        "test": {
+          "type": "string",
+          "description": "The test, as `killed_by` names it."
+        },
+        "kills": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The ids of the mutants that the test kills."
+        },
+        "unique_kills": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The ids of the mutants that only this test kills."
+        }
+      },
+      "required": [
+        "test",
+        "kills",
+        "unique_kills"
+      ],
+      "description": "The kills of one test."
     },
     "Member": {
       "type": "object",
@@ -4026,6 +4115,13 @@
           ],
           "description": "The first test that failed."
         },
+        "killers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Each test that kills the mutant. Only a `--kill-matrix` run fills it: a run\nwithout the flag stops at the first failure."
+        },
         "retried": {
           "type": "boolean",
           "description": "True when the mutant got a second run."
@@ -4212,6 +4308,17 @@
         "guard": {
           "$ref": "#/$defs/GuardInfo",
           "description": "The memory guard."
+        },
+        "kill_matrix": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KillMatrix"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The kill matrix of a `--kill-matrix` run."
         },
         "mutants": {
           "type": "array",

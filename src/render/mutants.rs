@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use super::human::{gate_line, plural};
 use super::sarif::{document, level, rule_description};
 use crate::gates::RustGateName;
+use crate::mutation::kill_matrix::{KillMatrix, MatrixStatus};
 use crate::mutation::report::{
     CoverageState, InspectReport, MapSource, MutantRow, Report, StopReason, survivor_message,
 };
@@ -44,6 +45,9 @@ pub fn human(report: &Report) -> String {
     summary_lines(&mut out, report);
     for (status, title) in SECTIONS {
         section(&mut out, &report.mutants, status, title);
+    }
+    if let Some(matrix) = &report.kill_matrix {
+        kill_matrix_lines(&mut out, matrix);
     }
     out.push_str("\nGates:\n");
     for (name, outcome) in &report.gate_outcomes {
@@ -126,6 +130,37 @@ fn summary_lines(out: &mut String, report: &Report) {
             "resumed: {} mutants came from the journal",
             selection.resumed
         );
+    }
+}
+
+/// The kill matrix: its status, and the redundant test candidates.
+fn kill_matrix_lines(out: &mut String, matrix: &KillMatrix) {
+    let status = match matrix.status {
+        MatrixStatus::Complete => "complete".to_owned(),
+        MatrixStatus::Incomplete => format!("incomplete: {}", matrix.reasons.join(", ")),
+    };
+    let unique = matrix
+        .tests
+        .iter()
+        .filter(|test| !test.unique_kills.is_empty())
+        .count();
+    let _ = writeln!(
+        out,
+        "\nKill matrix ({status}): {} {} with kills, {unique} with a unique kill, {} with coverage and no kill",
+        matrix.tests.len(),
+        plural(matrix.tests.len(), "test", "tests"),
+        matrix.coverage_without_kills.len(),
+    );
+    if matrix.candidates.is_empty() {
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "Redundant test candidates ({}): other tests kill each of their mutants. Review each one; equal kill sets make both tests candidates.",
+        matrix.candidates.len()
+    );
+    for test in &matrix.candidates {
+        let _ = writeln!(out, "  {test}");
     }
 }
 

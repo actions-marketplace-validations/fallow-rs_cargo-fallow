@@ -34,6 +34,7 @@ cargo fallow mutants --package my-crate --list --format json
 | `--inspect <ID>` | Show one mutant and its tests. See [Inspect](#inspect). |
 | `--no-build` | With `--inspect`, read the coverage map only from the cache. The command compiles nothing and runs no test. |
 | `--list` | List the mutants, and do not run them. See [List](#list). |
+| `--kill-matrix` | Run each selected test of each mutant to its end, and add the kill matrix to the report. See [Kill matrix](#kill-matrix). |
 
 `cargo fallow mutants --help` lists the other flags.
 
@@ -66,7 +67,8 @@ cargo-fallow version), `kind` (`mutants`), `language` (`rust`), `package`,
 `gate_outcomes`, `in_diff` (only with `--in-diff`), `stopped_by` (why the run
 stopped early, else `null`), `elapsed_ms` and `mutants`. Each part of the run also
 has a field: `baseline`, `schema`, `rebuild`, `gaps`, `selection`,
-`workspace_tests` and `guard`.
+`workspace_tests` and `guard`. With `--kill-matrix`, the report also has
+`kill_matrix`. See [Kill matrix](#kill-matrix).
 
 `mutants` has one object for each mutant, sorted by tier, file, line and column.
 These fields describe a mutant:
@@ -79,6 +81,7 @@ These fields describe a mutant:
 | `original`, `replacement` | The start of the original text, and the replacement. |
 | `tier` | `schema` or `rebuild`. |
 | `status` | See [Status](#status). |
+| `killers` | Only with `--kill-matrix`: each test that kills the mutant. See [Kill matrix](#kill-matrix). |
 | `tests_run`, `doctests_run` | The number of tests that gave a result, over all runs. |
 | `duration_ms` | The wall time of the runs. |
 | `actions` | The next steps. |
@@ -327,6 +330,68 @@ also occurs with `--tier schema`. `schema.moved_to_rebuild` gives the number of
 moved mutants.
 
 With `--no-retry`, no mutant gets a second run, and no kill gets a second check.
+
+## Kill matrix
+
+A run stops the tests of a mutant at the first failure, so `killed_by` names
+one test. `--kill-matrix` runs each selected test of each mutant to its end.
+Each test that fails is a killer of the mutant. The `killers` member of the
+mutant lists them in the order of the results, and `killed_by` stays the first
+killer. With the matrix, you can find the tests that other tests make
+redundant.
+
+```bash
+cargo fallow mutants --package my-crate --kill-matrix
+cargo fallow mutants --package my-crate --kill-matrix --format json --quiet
+```
+
+A run with the flag is slower, because each selected test runs to its end. A
+test that the coverage map does not select for a mutant does not run. A test
+that the nextest config stopped at its time limit is not a killer. In the
+second check of a kill, each killer runs again alone. Only the killers that
+fail again stay in `killers`. When a killer cannot run alone, each selected
+test runs again, one at a time.
+
+The `kill_matrix` field of the report has these members:
+
+| Member | Meaning |
+| --- | --- |
+| `status` | `complete` or `incomplete`. |
+| `reasons` | Why the matrix is incomplete. Empty when it is complete. |
+| `tests` | Each test that kills a mutant, sorted by name. `kills` gives the ids of its mutants. `unique_kills` gives the ids of the mutants that no other test kills. |
+| `coverage_without_kills` | The tests with coverage data and no kill. A test with no kill can still have an assert. |
+| `candidates` | The redundant test candidates: the tests with kills and no unique kill. |
+
+Other tests kill each mutant of a candidate. But two tests with the same kills
+are both candidates. If you remove both tests, their mutants have no test.
+Therefore, a candidate is not a test that you can always remove. Examine each
+candidate before you remove it.
+
+The matrix is `incomplete` when it does not have all the killers of each
+mutant. An incomplete matrix gives no candidate, and `reasons` tells why. These
+conditions make the matrix incomplete:
+
+- A mutant has the status `timeout`, `runtime_error`, `flaky`, `pending` or
+  `excluded`.
+- A mutant is `killed`, with no test named.
+- The run held only some of the mutants of the package: `--file`, `--in-diff`
+  or one `--tier`.
+- The run stopped early, at `--time-budget` or because of low memory.
+- The run used `--no-retry`, so no kill got a second check.
+- The run used `--test-workspace`, so workspace tests ran only on mutants that
+  survived the package tests.
+
+The matrix can miss a killer, for example a test that the nextest config
+stopped at its time limit. Such a miss can only remove a candidate. It cannot
+make a test a candidate. A doctest has a name, and it can be a killer. But the
+doctests run only for a mutant that no nextest test kills, so a doctest kills
+only such mutants.
+
+The flag is part of the journal key. Therefore, a run with the flag and a run
+without the flag do not continue the stopped runs of the other.
+
+The human output gives the matrix after the lists of mutants: its status, the
+number of tests with kills, and each candidate.
 
 ## Safety
 

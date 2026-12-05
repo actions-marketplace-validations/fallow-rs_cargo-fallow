@@ -96,6 +96,9 @@ pub struct Options {
     pub max_mutants: Option<usize>,
     /// False when a survivor and a timeout get no second run.
     pub retry: bool,
+    /// True when each selected test of a mutant runs to its end, and the report has
+    /// the kill matrix.
+    pub kill_matrix: bool,
     /// False when the doctests stay out.
     pub doctests: bool,
     /// True when the schema operators run through rebuilds, with no schema build.
@@ -260,6 +263,17 @@ impl<'a> Run<'a> {
         let summary = Summary::of(&rows);
         let no_run = options.no_run || options.list;
         let gate = survivor_gate(&rows, no_run, options.fail_on_survivors);
+        let kill_matrix = options.kill_matrix.then(|| {
+            let scope = crate::mutation::kill_matrix::Scope {
+                files: !options.files.is_empty(),
+                in_diff: options.in_diff.is_some(),
+                tier: options.tier,
+                stopped_by: stages.stopped_by,
+                retry: options.retry,
+                test_workspace: options.test_workspace,
+            };
+            crate::mutation::kill_matrix::of(&rows, &stages.selection.mapped_tests, scope)
+        });
         Report {
             schema_version: SCHEMA_VERSION,
             version: TOOL_VERSION,
@@ -291,6 +305,7 @@ impl<'a> Run<'a> {
             },
             selection: stages.selection,
             workspace_tests: stages.workspace,
+            kill_matrix,
             guard: GuardInfo {
                 enabled: options.memory_guard && !options.list,
                 memory_limit_mib: options.memory_limit_mib,

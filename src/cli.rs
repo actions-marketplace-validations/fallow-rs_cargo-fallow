@@ -287,7 +287,7 @@ struct MutantsArgs {
     #[arg(long, value_name = "ID", conflicts_with_all = [
         "in_diff", "fail_on_survivors", "tier", "timeout", "time_budget", "max_mutants",
         "no_retry", "no_doctests", "no_schema", "no_selection", "no_cache", "no_run", "files",
-        "exclude", "list",
+        "exclude", "list", "kill_matrix",
     ])]
     inspect: Option<String>,
     /// With `--inspect`: read the coverage map only from the cache. The command then
@@ -299,7 +299,7 @@ struct MutantsArgs {
     /// when `--exclude` names it.
     #[arg(long, conflicts_with_all = [
         "fail_on_survivors", "timeout", "time_budget", "max_mutants", "no_retry",
-        "no_doctests", "no_run", "keep_work_dir", "test_workspace",
+        "no_doctests", "no_run", "keep_work_dir", "test_workspace", "kill_matrix",
     ])]
     list: bool,
     /// The mutants to run.
@@ -333,6 +333,12 @@ struct MutantsArgs {
     /// kill get a second run. A second run stops a flaky test from giving a verdict.
     #[arg(long)]
     no_retry: bool,
+    /// Run each selected test of each mutant to its end, and add the kill matrix to
+    /// the report. The matrix lists the killers of each mutant, the unique kills, and
+    /// the redundant test candidates. This mode is slower than stopping at the first
+    /// failure.
+    #[arg(long)]
+    kill_matrix: bool,
     /// Do not run the doctests for a survivor.
     #[arg(long)]
     no_doctests: bool,
@@ -394,6 +400,7 @@ impl From<MutantsArgs> for crate::mutation::run::Options {
             time_budget: args.time_budget.map(Duration::from_secs),
             max_mutants: args.max_mutants,
             retry: !args.no_retry,
+            kill_matrix: args.kill_matrix,
             doctests: !args.no_doctests,
             no_schema: args.no_schema,
             selection: !args.no_selection,
@@ -855,5 +862,22 @@ mod tests {
             ])),
             Parsed::Exit(EXIT_INVALID_INPUT)
         ));
+    }
+
+    #[test]
+    fn kill_matrix_sets_option_and_conflicts_with_list_and_inspect() {
+        let Parsed::Mutants(options) = parse(&os(&["cargo-fallow", "mutants", "--kill-matrix"]))
+        else {
+            panic!("the arguments are valid");
+        };
+        assert!(options.kill_matrix);
+        for conflict in [&["--list"][..], &["--inspect", "0123456789abcdef"]] {
+            let mut args = vec!["cargo-fallow", "mutants", "--kill-matrix"];
+            args.extend_from_slice(conflict);
+            assert!(
+                matches!(parse(&os(&args)), Parsed::Exit(EXIT_INVALID_INPUT)),
+                "{conflict:?}"
+            );
+        }
     }
 }

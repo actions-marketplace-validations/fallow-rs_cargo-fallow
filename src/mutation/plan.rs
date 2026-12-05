@@ -187,6 +187,7 @@ fn row(file: &CrateFile, input: &RowInput<'_>) -> MutantRow {
         status: Status::Pending,
         reason: None,
         killed_by: None,
+        killers: Vec::new(),
         retried: false,
         removed_from_schema: false,
         under_cfg: file.under_cfg || input.under_cfg,

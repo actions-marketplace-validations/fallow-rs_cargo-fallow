@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -541,6 +542,65 @@ impl<'a> TestName<'a> {
     }
 }
 
+/// A longer filter does not fit in one command-line argument. Linux allows
+/// 128 KiB per argument and Windows allows 32 KiB for the full command line.
+#[cfg(windows)]
+const MAX_FILTER_BYTES: usize = 24 * 1024;
+#[cfg(not(windows))]
+const MAX_FILTER_BYTES: usize = 96 * 1024;
+
+/// The filter that selects `names`, grouped by binary. Returns `None` when a
+/// name cannot form a filter or the filter exceeds the argument size limit.
+pub fn only_filter<'a>(names: impl Iterator<Item = &'a str>) -> Option<String> {
+    let mut by_binary: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
+    for name in names {
+        let parsed = TestName::parse(name)?;
+        by_binary
+            .entry(parsed.binary_filter())
+            .or_default()
+            .insert(parsed.test);
+    }
+    let mut out = String::new();
+    for (binary, tests) in by_binary {
+        if !out.is_empty() {
+            out.push_str(" | ");
+        }
+        // A write to a `String` cannot fail.
+        let _ = write!(out, "({binary} & (");
+        let mut first = true;
+        for test in tests {
+            if !first {
+                out.push_str(" | ");
+            }
+            first = false;
+            let _ = write!(out, "test(={})", escape_filter(test));
+            if out.len() > MAX_FILTER_BYTES {
+                return None;
+            }
+        }
+        out.push_str("))");
+        if out.len() > MAX_FILTER_BYTES {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// One nextest filter for `names`. Returns `None` when the list is empty, a
+/// name cannot form a filter, the filter exceeds the argument limit, or
+/// `alone` reports that a test does not pass alone with no mutant.
+pub fn filter_of_each(names: &[String], alone: impl Fn(&str) -> bool) -> Option<String> {
+    if names.is_empty() || !names.iter().all(|name| alone(name)) {
+        return None;
+    }
+    if let [one] = names {
+        return TestName::parse(one)
+            .map(|name| name.filter())
+            .filter(|filter| filter.len() <= MAX_FILTER_BYTES);
+    }
+    only_filter(names.iter().map(String::as_str))
+}
+
 /// Escapes a text for a filter of nextest.
 pub fn escape_filter(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -676,12 +736,30 @@ fn parse_doctests(stdout: &str) -> Suite {
 
 /// The first failure of a run that a run with no mutant does not have.
 pub fn new_failure<'a>(suite: &'a Suite, known: &KnownFailures) -> Option<&'a str> {
+    new_failures(suite, known).into_iter().next()
+}
+
+/// Each failure of a run that a run with no mutant does not have, in the order of
+/// the results, each name once.
+pub fn new_failures<'a>(suite: &'a Suite, known: &KnownFailures) -> Vec<&'a str> {
     let mut seen: BTreeMap<&str, u32> = BTreeMap::new();
-    suite.failed.iter().map(String::as_str).find(|name| {
+    let mut found: Vec<&str> = Vec::new();
+    for name in suite.failed.iter().map(String::as_str) {
         let count = seen.entry(name).or_default();
         *count += 1;
-        *count > known.get(*name).copied().unwrap_or(0)
-    })
+        if *count > known.get(name).copied().unwrap_or(0) && !found.contains(&name) {
+            found.push(name);
+        }
+    }
+    found
+}
+
+/// Each new failure of a run but a test that the config of the project ended at
+/// its time limit: such a test failed no assert, so it is no killer.
+pub fn killers<'a>(suite: &'a Suite, known: &KnownFailures) -> Vec<&'a str> {
+    let mut killers = new_failures(suite, known);
+    killers.retain(|name| !suite.timed_out.contains(*name));
+    killers
 }
 
 /// The verdict of one suite with an active mutant, or `None` when each test that
@@ -703,14 +781,19 @@ pub fn classify(
         Exit::Code(Some(0)) => return None,
         Exit::Code(code) => code,
     };
-    if let Some(test) = new_failure(suite, known) {
-        if suite.timed_out.contains(test) {
-            return Some(Verdict::with_reason(
-                Status::Timeout,
-                "the nextest config of the project ended the test at its time limit",
-            ));
-        }
-        return Some(Verdict::killed(test.replace('$', " ")));
+    let found = killers(suite, known);
+    if !found.is_empty() {
+        let names = found
+            .into_iter()
+            .map(|name| name.replace('$', " "))
+            .collect();
+        return Some(Verdict::killed_by_each(names));
+    }
+    if new_failure(suite, known).is_some() {
+        return Some(Verdict::with_reason(
+            Status::Timeout,
+            "the nextest config of the project ended the test at its time limit",
+        ));
     }
     if !suite.failed.is_empty() {
         return None;
@@ -1012,6 +1095,45 @@ mod tests {
     }
 
     #[test]
+    fn each_new_failure_is_a_killer_once_in_the_order_of_its_results() {
+        let suite = failed_suite(&["old", "p::p$a", "p::p$b", "p::p$a"]);
+        let result = verdict(&Exit::Code(Some(100)), &suite, &["old"]);
+        assert_eq!(
+            result,
+            Some(Verdict::killed_by_each(vec![
+                "p::p a".to_owned(),
+                "p::p b".to_owned()
+            ]))
+        );
+        assert_eq!(result.and_then(|v| v.killed_by), Some("p::p a".to_owned()));
+        // A known failure that fails more often than with no mutant is new too.
+        let twice = failed_suite(&["old", "old"]);
+        assert_eq!(
+            verdict(&Exit::Code(Some(100)), &twice, &["old"]),
+            Some(Verdict::killed("old"))
+        );
+    }
+
+    #[test]
+    fn a_timed_out_test_does_not_hide_a_killer_that_finishes_later() {
+        let stdout = concat!(
+            r#"{"type":"test","event":"started","name":"p::p$slow"}"#,
+            "\n",
+            r#"{"type":"test","event":"failed","name":"p::p$slow","reason":"time limit exceeded"}"#,
+            "\n",
+            r#"{"type":"test","event":"started","name":"p::p$fast"}"#,
+            "\n",
+            r#"{"type":"test","event":"failed","name":"p::p$fast"}"#,
+            "\n",
+        );
+        let suite = parse_nextest(stdout, SuiteStatus::Completed);
+        assert_eq!(
+            verdict(&Exit::Code(Some(100)), &suite, &[]),
+            Some(Verdict::killed("p::p fast"))
+        );
+    }
+
+    #[test]
     fn only_a_known_failure_decides_nothing() {
         let suite = failed_suite(&["old"]);
         assert_eq!(verdict(&Exit::Code(Some(100)), &suite, &["old"]), None);
@@ -1073,5 +1195,30 @@ mod tests {
         let result = compare(&clean, &schema);
         assert!(result.regressions.is_empty());
         assert!(!result.tests_pass_with_schema);
+    }
+
+    #[test]
+    fn a_filter_of_each_killer_needs_each_killer_to_pass_alone() {
+        let names = ["p::b$one".to_owned(), "p::b$two".to_owned()];
+        let each = filter_of_each(&names, |_| true);
+        assert_eq!(
+            each.as_deref(),
+            Some("(package(=p) & binary(=b) & (test(=one) | test(=two)))")
+        );
+        let one = |name: &str| TestName::parse(name).map_or_default(|n| n.filter());
+        let first = filter_of_each(&names[..1], |_| true);
+        assert_eq!(
+            first,
+            Some(one("p::b$one")),
+            "one killer uses its plain filter without outer parentheses"
+        );
+        assert_eq!(filter_of_each(&names, |name| name.ends_with("one")), None);
+        assert_eq!(filter_of_each(&["a doctest".to_owned()], |_| true), None);
+        assert_eq!(filter_of_each(&[], |_| true), None);
+
+        let many: Vec<String> = (0..20_000)
+            .map(|n| format!("p::b$test_number_{n}"))
+            .collect();
+        assert_eq!(filter_of_each(&many, |_| true), None);
     }
 }

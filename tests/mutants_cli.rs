@@ -1016,3 +1016,106 @@ fn excluding_each_survivor_passes_the_gate_and_keeps_order() {
     assert_eq!(rows[1]["status"], "excluded", "{no_schema}");
     assert_eq!(rows[1]["tier"], "rebuild", "{no_schema}");
 }
+
+const KILL_MATRIX_LIB: &str = "\
+pub fn flag(x: bool) -> bool {
+    !x
+}
+
+pub fn other(x: bool) -> bool {
+    !x
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn covers_both() {
+        assert!(!flag(true));
+        assert!(!other(true));
+    }
+
+    #[test]
+    fn covers_flag_only() {
+        assert!(!flag(true));
+    }
+}
+";
+
+#[test]
+fn kill_matrix_records_each_killer_finds_candidates_and_respects_exclude() {
+    let source = fixture(&[("src/lib.rs", KILL_MATRIX_LIB)]);
+    let json_run = mutants(source.path(), &["--kill-matrix", "--format", "json"]);
+    assert_eq!(
+        json_run.code,
+        Some(0),
+        "{}\n{}",
+        json_run.stdout,
+        json_run.stderr
+    );
+    let report = json_run.json();
+    assert_eq!(report["kill_matrix"]["status"], "complete", "{report}");
+    assert_eq!(report["kill_matrix"]["reasons"], Value::Array(Vec::new()));
+    assert_eq!(
+        report["kill_matrix"]["candidates"],
+        serde_json::json!(["fixture::fixture tests::covers_flag_only"])
+    );
+    let rows = report["mutants"].as_array().expect("the mutants");
+    let flag_row = rows
+        .iter()
+        .find(|row| row["line"] == 2)
+        .expect("flag mutant");
+    let mut killers: Vec<&str> = flag_row["killers"]
+        .as_array()
+        .expect("killers")
+        .iter()
+        .map(|k| k.as_str().expect("killer name"))
+        .collect();
+    killers.sort_unstable();
+    assert_eq!(
+        killers,
+        [
+            "fixture::fixture tests::covers_both",
+            "fixture::fixture tests::covers_flag_only",
+        ]
+    );
+
+    let human = mutants(source.path(), &["--kill-matrix", "--format", "human"]);
+    assert_eq!(human.code, Some(0), "{}\n{}", human.stdout, human.stderr);
+    for needle in [
+        "Kill matrix (complete): 2 tests with kills, 1 with a unique kill",
+        "Redundant test candidates (1):",
+        "  fixture::fixture tests::covers_flag_only\n",
+    ] {
+        assert!(
+            human.stdout.contains(needle),
+            "missing `{needle}`:\n{}",
+            human.stdout
+        );
+    }
+
+    let other_id = rows
+        .iter()
+        .find(|row| row["line"] == 6)
+        .and_then(|row| row["id"].as_str())
+        .expect("other mutant");
+    let excluded = mutants(
+        source.path(),
+        &["--kill-matrix", "--exclude", other_id, "--format", "json"],
+    );
+    assert_eq!(
+        excluded.code,
+        Some(0),
+        "{}\n{}",
+        excluded.stdout,
+        excluded.stderr
+    );
+    let excluded_matrix = &excluded.json()["kill_matrix"];
+    assert_eq!(excluded_matrix["status"], "incomplete");
+    assert_eq!(
+        excluded_matrix["reasons"],
+        serde_json::json!(["1 mutant was excluded"])
+    );
+    assert_eq!(excluded_matrix["candidates"], Value::Array(Vec::new()));
+}
