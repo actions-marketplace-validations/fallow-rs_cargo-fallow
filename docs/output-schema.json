@@ -4301,6 +4301,12 @@
           "minimum": 0,
           "description": "See [`Status::Pending`]."
         },
+        "excluded": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "description": "See [`Status::Excluded`]."
+        },
         "score": {
           "type": [
             "number",
@@ -4320,6 +4326,7 @@
         "compile_error",
         "runtime_error",
         "pending",
+        "excluded",
         "score"
       ],
       "description": "The count of each status."
@@ -5738,6 +5745,11 @@
           "type": "string",
           "const": "pending",
           "description": "The run stopped before this mutant, or the command ran no mutant."
+        },
+        {
+          "type": "string",
+          "const": "excluded",
+          "description": "`--exclude` names the id: the mutant does not run and counts for no gate."
         }
       ],
       "description": "The status of one mutant."

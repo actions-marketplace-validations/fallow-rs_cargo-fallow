@@ -21,6 +21,7 @@ cargo fallow mutants --package my-crate --list --format json
 | `--package <NAME>` | The package to mutate. In a workspace with one package, you can omit this flag. |
 | `--in-diff <REF>` | Run only the mutants on changed lines. See [Changed code](#changed-code). |
 | `--file <PATH>` | Mutate only the code in this file or folder. Give the path from the workspace root. You can repeat the flag. A value that matches no file is an error. |
+| `--exclude <ID>` | Run no mutant with this id, and give it the status `excluded`. You can repeat the flag. See [Exclude](#exclude). |
 | `--test-workspace` | Run each mutant that the package tests do not detect against the tests of each workspace member. |
 | `--format human\|json\|sarif\|codeclimate\|compact\|markdown\|github-annotations\|github-summary` | The output format. The default is `human`. `--inspect` supports only `human` and `json`. |
 | `--quiet` | Hide the progress lines on stderr. |
@@ -119,6 +120,40 @@ no pass or fail result. In each of these cases,
 the next run reads the finished results from the journal. See
 [Cache and journal](#cache-and-journal).
 
+## Exclude
+
+No test can detect some mutants. For example, a `<` and a `<=` that compare two
+`Instant` values give different results only when the two values are equal.
+Each run gives such a mutant the status `survived`, so `--fail-on-survivors`
+fails each run. A new survivor is then difficult to see. `--exclude <ID>` takes
+the id of such a mutant, and you can repeat the flag:
+
+```bash
+cargo fallow mutants --package my-crate --fail-on-survivors --exclude 3f6c1d2a9b804e57
+```
+
+- No test runs with the mutant, but the schema build still compiles it.
+- The mutant gets the status `excluded`, a `reason`, and no action.
+  `summary.excluded` gives the number of these mutants.
+- No gate counts an excluded mutant, and the score does not include it. Thus,
+  the `surviving-mutants` gate passes when `--exclude` names each survivor.
+- `--list` also takes the flag, so the list shows the status that a run gives.
+- An id that names no mutant of the run changes nothing. Uppercase hexadecimal
+  digits become lowercase. A value that is not 16 hexadecimal digits is a usage
+  error.
+
+The id does not include the line, so an edit in another part of the file
+usually does not change it. These edits give a new id:
+
+- An edit of the text of the mutant.
+- A new name of the file, or of an item around the mutant: a module, a trait,
+  an impl block or a function.
+- The same text added before the mutant in the same function.
+
+To find an id that names no mutant now, use `--list`. An edit in another part
+of the function can let a test detect the mutant, and the id stays the same.
+Therefore, examine each exclusion again when the code changes.
+
 ## Changed code
 
 `--in-diff <REF>` runs only the mutants on a changed line:
@@ -197,7 +232,8 @@ select the mutants in the same way as in a run.
 The report has the same shape as a run report, and `kind` is `mutants`. These
 values are specific to `--list`:
 
-- Each mutant has the status `pending`, and `actions` is empty.
+- Each mutant has the status `pending`, and `actions` is empty. With
+  `--exclude`, a mutant that the flag names has the status `excluded`.
 - The gate is `skipped`, so the exit code is 0.
 - `schema.candidates` and `rebuild.candidates` give the number of mutants in each
   tier.
@@ -263,7 +299,8 @@ stays in the rebuild tier.
 | `no_coverage` | No test executes the mutant, no build compiles it (for example, it is under a `cfg` that is off), or the package has no test that passes. `reason` says which. |
 | `compile_error` | The mutant does not compile, or its compile took longer than the limit. The limit is 3 times the clean build, with a minimum of 30 seconds. A mutant in a `const fn` can loop in the compiler. |
 | `runtime_error` | The run gave no test result. `reason` says why, for example a kill by the memory guard. |
-| `pending` | The run stopped before this mutant, because of `--time-budget`, `--max-mutants`, `--no-run` or low memory. `--list` gives each mutant this status. |
+| `pending` | The run stopped before this mutant, because of `--time-budget`, `--max-mutants`, `--no-run` or low memory. `--list` gives each non-excluded mutant this status. |
+| `excluded` | `--exclude` names the id of the mutant, so no test ran with it. No gate counts it. |
 
 The score is `killed + timeout` over `killed + timeout + survived`.
 

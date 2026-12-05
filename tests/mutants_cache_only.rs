@@ -485,3 +485,75 @@ fn inspect_without_a_build_reads_the_map_of_an_earlier_inspect() {
     assert_eq!(run.code, Some(2), "{}", run.stderr);
     assert_eq!(run.json()["code"], "CARGO_FALLOW_NO_CACHED_MAP");
 }
+
+#[test]
+fn list_excludes_the_named_mutant_and_rejects_a_bad_id() {
+    let dir = workspace();
+    let fake = FakeCargo::new();
+    let base = mutants(
+        dir.path(),
+        Some(&fake),
+        &["--list", "-p", "b", "--tier", "schema", "--format", "json"],
+    );
+    assert_eq!(base.code, Some(0), "{}", base.stderr);
+    let base = base.json();
+    let target = id_on_line(&base, 8);
+    let upper = target.to_ascii_uppercase();
+
+    let flags = [
+        "--list",
+        "-p",
+        "b",
+        "--tier",
+        "schema",
+        "--exclude",
+        &upper,
+        "--exclude",
+        "ffffffffffffffff",
+        "--format",
+        "json",
+    ];
+    let run = mutants(dir.path(), Some(&fake), &flags);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let report = run.json();
+    assert_eq!(report["summary"]["pending"], 1, "{report}");
+    assert_eq!(report["summary"]["excluded"], 1, "{report}");
+    let rows = report["mutants"].as_array().expect("the mutants");
+    assert_eq!(rows[0]["status"], "pending", "{report}");
+    assert_eq!(rows[1]["id"], target, "{report}");
+    assert_eq!(rows[1]["status"], "excluded", "{report}");
+    assert!(rows[1]["reason"].is_string(), "{report}");
+    assert_eq!(rows[1]["actions"], Value::Array(Vec::new()), "{report}");
+
+    let bad = mutants(
+        dir.path(),
+        Some(&fake),
+        &[
+            "--list",
+            "-p",
+            "b",
+            "--exclude",
+            "not-an-id",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(bad.code, Some(2), "{}", bad.stderr);
+    assert_eq!(bad.json()["code"], "CARGO_FALLOW_INVALID_ARGUMENT");
+
+    let conflict = mutants(
+        dir.path(),
+        Some(&fake),
+        &[
+            "--inspect",
+            &target,
+            "--exclude",
+            &target,
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(conflict.code, Some(2), "{}", conflict.stderr);
+    assert_eq!(conflict.json()["code"], "CARGO_FALLOW_INVALID_ARGUMENT");
+    assert_eq!(fake.calls(), "", "list or argument check ran cargo");
+}

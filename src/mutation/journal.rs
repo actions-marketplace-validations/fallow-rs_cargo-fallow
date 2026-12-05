@@ -49,9 +49,13 @@ impl Entry {
     }
 
     /// A `runtime_error` can come from the state of the machine, for example a
-    /// guard kill at low memory, so that mutant runs again.
+    /// guard kill at low memory, so that mutant runs again. `pending` and
+    /// `excluded` have no test result.
     const fn is_final(&self) -> bool {
-        !matches!(self.status, Status::RuntimeError | Status::Pending)
+        !matches!(
+            self.status,
+            Status::RuntimeError | Status::Pending | Status::Excluded
+        )
     }
 }
 
@@ -199,9 +203,13 @@ mod tests {
         let mut error = row("b", Tier::Schema);
         error.status = Status::RuntimeError;
         journal.record(&error);
+        let mut excluded = row("c", Tier::Schema);
+        excluded.status = Status::Excluded;
+        journal.record(&excluded);
         let journal = open(&path);
         assert!(!journal.restore(&mut row("a", Tier::Rebuild)));
         assert!(!journal.restore(&mut row("b", Tier::Schema)));
+        assert!(!journal.restore(&mut row("c", Tier::Schema)));
     }
 
     #[test]

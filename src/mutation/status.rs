@@ -26,6 +26,8 @@ pub enum Status {
     RuntimeError,
     /// The run stopped before this mutant, or the command ran no mutant.
     Pending,
+    /// `--exclude` names the id: the mutant does not run and counts for no gate.
+    Excluded,
 }
 
 impl Status {
@@ -40,6 +42,7 @@ impl Status {
             Self::CompileError => "compile_error",
             Self::RuntimeError => "runtime_error",
             Self::Pending => "pending",
+            Self::Excluded => "excluded",
         }
     }
 }
@@ -287,13 +290,14 @@ mod tests {
             Status::CompileError,
             Status::RuntimeError,
             Status::Pending,
+            Status::Excluded,
         ];
         let names = serde_json::to_string(&all).unwrap_or_default();
         let joined: Vec<String> = all.iter().map(|s| format!("\"{}\"", s.name())).collect();
         assert_eq!(names, format!("[{}]", joined.join(",")));
         assert_eq!(
             names,
-            r#"["killed","survived","timeout","flaky","no_coverage","compile_error","runtime_error","pending"]"#
+            r#"["killed","survived","timeout","flaky","no_coverage","compile_error","runtime_error","pending","excluded"]"#
         );
     }
 }

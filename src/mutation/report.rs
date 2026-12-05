@@ -105,7 +105,8 @@ pub fn actions_for(row: &MutantRow, inspect: &str) -> Vec<Action> {
         | Status::Timeout
         | Status::CompileError
         | Status::RuntimeError
-        | Status::Pending => return Vec::new(),
+        | Status::Pending
+        | Status::Excluded => return Vec::new(),
     };
     vec![Action {
         kind: INSPECT_ACTION,
@@ -113,6 +114,20 @@ pub fn actions_for(row: &MutantRow, inspect: &str) -> Vec<Action> {
         description,
         command: format!("{inspect} {}", row.id),
     }]
+}
+
+/// The reason of a row with the status `excluded`.
+pub const EXCLUDED_REASON: &str = "`--exclude` names this mutant";
+
+/// Gives the row the status `excluded`, with no test result, when `ids` holds its
+/// id. Returns whether it did.
+pub fn exclude(ids: &[String], row: &mut MutantRow) -> bool {
+    if !ids.contains(&row.id) {
+        return false;
+    }
+    row.status = Status::Excluded;
+    row.reason = Some(EXCLUDED_REASON.to_owned());
+    true
 }
 
 /// The SARIF message of a survivor.
@@ -185,6 +200,8 @@ pub struct Summary {
     pub runtime_error: usize,
     /// See [`Status::Pending`].
     pub pending: usize,
+    /// See [`Status::Excluded`].
+    pub excluded: usize,
     /// Detected mutants in percent, or `None` with no test result.
     pub score: Option<f64>,
 }
@@ -206,6 +223,7 @@ impl Summary {
                 Status::CompileError => &mut summary.compile_error,
                 Status::RuntimeError => &mut summary.runtime_error,
                 Status::Pending => &mut summary.pending,
+                Status::Excluded => &mut summary.excluded,
             };
             *count += 1;
         }
@@ -622,6 +640,27 @@ mod tests {
             no_line_data: false,
             actions: Vec::new(),
         }
+    }
+
+    #[test]
+    fn an_excluded_row_counts_for_no_gate_and_has_no_action() {
+        let mut excluded = row("a.rs", Status::Pending);
+        excluded.id = "00000000000000ab".to_owned();
+        let mut other = row("a.rs", Status::Survived);
+        let ids = ["00000000000000ab".to_owned()];
+        assert!(exclude(&ids, &mut excluded));
+        assert!(!exclude(&ids, &mut other));
+        assert_eq!(excluded.status, Status::Excluded);
+        assert_eq!(excluded.reason.as_deref(), Some(EXCLUDED_REASON));
+        assert_eq!(other.status, Status::Survived);
+        assert!(actions_for(&excluded, "inspect").is_empty());
+        let summary = Summary::of(&[excluded.clone(), other]);
+        assert_eq!(
+            (summary.total, summary.excluded, summary.survived),
+            (2, 1, 1)
+        );
+        let gate = survivor_gate(&[excluded], false, true);
+        assert_eq!(gate.status, GateStatus::Pass);
     }
 
     #[test]

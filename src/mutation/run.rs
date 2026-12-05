@@ -113,6 +113,8 @@ pub struct Options {
     pub test_workspace: bool,
     /// The files with mutants. An empty list means each file of the package.
     pub files: Vec<String>,
+    /// The ids of `--exclude`: no test runs with these mutants, and they get `excluded`.
+    pub exclude: Vec<String>,
     /// The ref of `--in-diff`.
     pub in_diff: Option<String>,
     /// True when a survivor fails the run.

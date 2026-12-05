@@ -70,6 +70,7 @@ fn summary_lines(out: &mut String, report: &Report) {
         (s.compile_error, "compile error"),
         (s.runtime_error, "runtime error"),
         (s.pending, "pending"),
+        (s.excluded, "excluded"),
     ]
     .iter()
     .filter(|(count, _)| *count > 0)

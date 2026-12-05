@@ -287,7 +287,7 @@ struct MutantsArgs {
     #[arg(long, value_name = "ID", conflicts_with_all = [
         "in_diff", "fail_on_survivors", "tier", "timeout", "time_budget", "max_mutants",
         "no_retry", "no_doctests", "no_schema", "no_selection", "no_cache", "no_run", "files",
-        "list",
+        "exclude", "list",
     ])]
     inspect: Option<String>,
     /// With `--inspect`: read the coverage map only from the cache. The command then
@@ -295,7 +295,8 @@ struct MutantsArgs {
     #[arg(long, requires = "inspect")]
     no_build: bool,
     /// List the mutants of the package, and run nothing. The command compiles
-    /// nothing and runs no test. Each mutant has the status `pending`.
+    /// nothing and runs no test. Each mutant has the status `pending`, or `excluded`
+    /// when `--exclude` names it.
     #[arg(long, conflicts_with_all = [
         "fail_on_survivors", "timeout", "time_budget", "max_mutants", "no_retry",
         "no_doctests", "no_run", "keep_work_dir", "test_workspace",
@@ -357,6 +358,11 @@ struct MutantsArgs {
     /// and the report names the other members that depend on it.
     #[arg(long)]
     test_workspace: bool,
+    /// Run no mutant with this id, and give it the status `excluded`. Use this
+    /// for a mutant that no test can detect. The flag can repeat. An id that
+    /// names no mutant of the run changes nothing.
+    #[arg(long = "exclude", value_name = "ID", value_parser = mutant_id_arg)]
+    exclude: Vec<String>,
     /// Put mutants only in this file or folder, by the path from the workspace root.
     /// The flag can repeat. A value that matches no file of the package is an error.
     #[arg(long = "file", short = 'f', value_name = "PATH")]
@@ -396,6 +402,7 @@ impl From<MutantsArgs> for crate::mutation::run::Options {
             keep_work_dir: args.keep_work_dir,
             test_workspace: args.test_workspace,
             files: args.files,
+            exclude: args.exclude,
             in_diff: args.in_diff,
             fail_on_survivors: args.fail_on_survivors,
             inspect: args.inspect,
@@ -480,6 +487,18 @@ enum VisibilityKindArg {
     /// A `pub(crate)`, `pub(super)` or `pub(in path)` item that only its own module
     /// uses.
     UnnecessaryRestrictedVisibility,
+}
+
+/// An id of `--exclude`: 16 hexadecimal digits, as a report gives them. Upper case
+/// is taken and kept as lower case.
+pub fn mutant_id_arg(value: &str) -> Result<String, String> {
+    if value.len() == 16 && value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(value.to_ascii_lowercase())
+    } else {
+        Err(format!(
+            "`{value}` is no mutant id: an id is 16 hexadecimal digits"
+        ))
+    }
 }
 
 pub fn parse_production(value: &str) -> Result<(String, String), String> {
@@ -806,5 +825,35 @@ mod tests {
                 "{conflict:?}"
             );
         }
+    }
+
+    #[test]
+    fn exclude_takes_mutant_ids_and_repeats() {
+        let Parsed::Mutants(options) = parse(&os(&[
+            "cargo-fallow",
+            "mutants",
+            "--exclude",
+            "00000000000000AB",
+            "--exclude",
+            "0123456789abcdef",
+            "--list",
+        ])) else {
+            panic!("the arguments are valid");
+        };
+        assert_eq!(options.exclude, ["00000000000000ab", "0123456789abcdef"]);
+        for bad in ["ab", "0123456789abcdefg", "000000000000000x"] {
+            assert!(mutant_id_arg(bad).is_err(), "{bad}");
+        }
+        assert!(matches!(
+            parse(&os(&[
+                "cargo-fallow",
+                "mutants",
+                "--inspect",
+                "0123456789abcdef",
+                "--exclude",
+                "0123456789abcdef",
+            ])),
+            Parsed::Exit(EXIT_INVALID_INPUT)
+        ));
     }
 }

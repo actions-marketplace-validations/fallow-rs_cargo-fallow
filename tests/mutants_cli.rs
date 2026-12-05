@@ -916,3 +916,103 @@ fn a_cargo_flag_reaches_each_cargo_call_in_the_copies() {
         }
     }
 }
+
+#[test]
+fn excluding_each_survivor_passes_the_gate_and_keeps_order() {
+    let source = fixture(&[("src/lib.rs", KNOWN)]);
+    let survivor = id_on_line(source.path(), 8);
+
+    let json_run = mutants(
+        source.path(),
+        &[
+            "--tier",
+            "schema",
+            "--fail-on-survivors",
+            "--exclude",
+            &survivor,
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(json_run.code, Some(0), "{}", json_run.stderr);
+    let report = json_run.json();
+    assert_eq!(report["total_issues"], 0, "{report}");
+    assert_eq!(report["summary"]["killed"], 1, "{report}");
+    assert_eq!(report["summary"]["survived"], 0, "{report}");
+    assert_eq!(report["summary"]["excluded"], 1, "{report}");
+    assert_eq!(report["summary"]["score"], 100.0, "{report}");
+    assert_eq!(
+        report["gate_outcomes"]["surviving-mutants"]["status"], "pass",
+        "{report}"
+    );
+    let excluded = by_status(&report, "excluded");
+    assert_eq!(excluded.len(), 1, "{report}");
+    assert_eq!(excluded[0]["id"], survivor, "{report}");
+    assert_eq!(excluded[0]["tests_run"], 0, "{report}");
+    assert_eq!(excluded[0]["actions"], Value::Array(Vec::new()), "{report}");
+
+    let human = mutants(
+        source.path(),
+        &[
+            "--tier",
+            "schema",
+            "--fail-on-survivors",
+            "--exclude",
+            &survivor,
+            "--format",
+            "human",
+        ],
+    );
+    assert_eq!(human.code, Some(0), "{}", human.stderr);
+    assert!(
+        human
+            .stdout
+            .contains("3 mutants, score 100.0%: 1 killed, 1 no coverage, 1 excluded"),
+        "{}",
+        human.stdout
+    );
+    assert!(!human.stdout.contains("Survived ("), "{}", human.stdout);
+
+    // Excluding a later mutant at one site keeps the planned order and uses
+    // the rebuild tier under `--no-schema`.
+    let colocated = fixture(&[(
+        "src/lib.rs",
+        "pub fn less(a: u8) -> bool {\n    a < 2\n}\n#[cfg(test)]\nmod t {\n    #[test]\n    fn ok() { assert!(super::less(1)); }\n}\n",
+    )]);
+    let listed = mutants(
+        colocated.path(),
+        &["--list", "--tier", "schema", "--format", "json"],
+    )
+    .json();
+    let list_ids: Vec<&str> = listed["mutants"]
+        .as_array()
+        .expect("the mutants")
+        .iter()
+        .map(|row| row["id"].as_str().expect("id"))
+        .collect();
+    assert!(list_ids.len() >= 2, "{listed}");
+    let second = list_ids[1];
+    let no_schema = mutants(
+        colocated.path(),
+        &[
+            "--tier",
+            "schema",
+            "--no-schema",
+            "--no-run",
+            "--exclude",
+            second,
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(no_schema.code, Some(0), "{}", no_schema.stderr);
+    let no_schema = no_schema.json();
+    let rows = no_schema["mutants"].as_array().expect("the mutants");
+    let run_ids: Vec<&str> = rows
+        .iter()
+        .map(|row| row["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(run_ids, list_ids, "{no_schema}");
+    assert_eq!(rows[1]["status"], "excluded", "{no_schema}");
+    assert_eq!(rows[1]["tier"], "rebuild", "{no_schema}");
+}
