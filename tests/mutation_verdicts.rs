@@ -251,6 +251,79 @@ fn prints() {
     run(&files, &["--tier", "schema", "-j", "1"]).assert_all("killed");
 }
 
+/// A parallel test that steals a default-name profile does not hide the binary test.
+#[test]
+fn a_parallel_child_with_an_empty_environment_runs_the_mutant() {
+    let main = r#"
+fn main() {
+    let a: u8 = std::env::args().nth(1).unwrap().parse().unwrap();
+    if a == 1 { println!("one"); } else { println!("other"); }
+}
+"#;
+    let test = r#"
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use std::thread;
+use std::time::{Duration, Instant};
+
+fn has_default_profile() -> bool {
+    fs::read_dir(".")
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("default") && name.ends_with(".profraw")
+        })
+}
+
+#[test]
+fn prints() {
+    let o = Command::new(env!("CARGO_BIN_EXE_fixture"))
+        .arg("1")
+        .env_clear()
+        .output()
+        .unwrap();
+    assert_eq!(o.stdout, b"one\n");
+    if std::env::var_os("LLVM_PROFILE_FILE").is_some() && !Path::new("parallel_done").exists() {
+        fs::write("wrote_profile", b"").unwrap();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(10) {
+            if Path::new("parallel_done").exists() && !has_default_profile() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+#[test]
+fn other() {
+    if std::env::var_os("LLVM_PROFILE_FILE").is_some() && !Path::new("parallel_done").exists() {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(10) && !Path::new("wrote_profile").exists() {
+            thread::sleep(Duration::from_millis(20));
+        }
+        fs::write("parallel_done", b"").unwrap();
+    }
+    assert_eq!(1 + 1, 2);
+}
+"#;
+    let files = [("src/main.rs", main), ("tests/cli.rs", test)];
+    let got = run(&files, &["--tier", "schema", "-j", "2"]);
+    got.assert_all("killed");
+    assert_eq!(got.report["selection"]["tests_mapped"], 1, "{}", got.report);
+    assert_eq!(
+        got.report["selection"]["tests_unmapped"],
+        serde_json::json!(["fixture::cli$prints"]),
+        "{}",
+        got.report
+    );
+}
+
 /// A test that removes each environment variable still runs the mutant.
 #[test]
 fn a_test_that_clears_the_environment_runs_the_mutant() {

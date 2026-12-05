@@ -250,10 +250,47 @@ enum OneTest {
     Failed,
 }
 
+/// The coverage runs that go at the same time, for the profiles with the default name.
+///
+/// A child with an empty environment writes its profile under the default name, in
+/// its working folder: the package folder, unless the test sets another. Each run has
+/// the same package folder. A run that finds such a file is not always the run that
+/// wrote it. The writer is that run or a run that has not ended yet. Each of them is
+/// a suspect, and runs again alone.
+///
+/// Two limits stay. A grandchild that outlives its test and writes its file after the
+/// run looked makes a later run the suspect. A child with another working folder
+/// writes its file where no run looks, so its test stays mapped without those lines.
+#[derive(Debug, Default)]
+struct Flight {
+    /// The runs that started and have not looked for the files yet.
+    running: BTreeSet<usize>,
+    /// The runs that can have written a file with the default name.
+    suspects: BTreeSet<usize>,
+}
+
+impl Flight {
+    fn start(&mut self, index: usize) {
+        self.running.insert(index);
+    }
+
+    /// Ends the run `index`. `found` is true when the run found a file with the
+    /// default name. The caller looks for the files with the lock held, so a run
+    /// that ended before looked for its own file first.
+    fn finish(&mut self, index: usize, found: bool) {
+        self.running.remove(&index);
+        if found {
+            self.suspects.insert(index);
+            self.suspects.extend(self.running.iter().copied());
+        }
+    }
+}
+
 /// Runs each test alone and builds the map.
 pub fn build_map(input: &MapInput<'_>) -> io::Result<Built> {
     let objects = input.meta.read_objects()?;
     let next = AtomicUsize::new(0);
+    let flight = Mutex::new(Flight::default());
     let results: Mutex<Vec<(usize, io::Result<OneTest>)>> = Mutex::new(Vec::new());
     thread::scope(|scope| {
         for _ in 0..input.jobs {
@@ -263,7 +300,7 @@ pub fn build_map(input: &MapInput<'_>) -> io::Result<Built> {
                     let Some((name, baseline_ms)) = input.tests.get(index) else {
                         return;
                     };
-                    let one = run_one(input, &objects, index, name, *baseline_ms);
+                    let one = run_one(input, &objects, &flight, index, name, *baseline_ms);
                     results
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
@@ -274,17 +311,30 @@ pub fn build_map(input: &MapInput<'_>) -> io::Result<Built> {
     });
     let mut results = results.into_inner().unwrap_or_else(PoisonError::into_inner);
     results.sort_by_key(|(index, _)| *index);
+    let suspects = std::mem::take(
+        &mut flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .suspects,
+    );
     let mut collector = Collector::default();
     for (index, one) in results {
         let (name, baseline_ms) = &input.tests[index];
         let mut one = one?;
-        // No other test runs now, so a second failure is the result of the test.
-        if matches!(one, OneTest::Failed) && input.jobs > 1 {
-            one = run_one(input, &objects, index, name, *baseline_ms)?;
+        // No other test runs now. A second failure is the result of the test, and
+        // a file with the default name is the file of the test.
+        if run_again(&one, suspects.contains(&index), input.jobs) {
+            one = run_one(input, &objects, &flight, index, name, *baseline_ms)?;
         }
         collector.add(name, one);
     }
     Ok(collector.finish())
+}
+
+/// True when a test runs again alone after the parallel pass: it failed, or it can
+/// have written a profile with the default name. With one job each run was alone.
+fn run_again(one: &OneTest, suspect: bool, jobs: usize) -> bool {
+    (matches!(one, OneTest::Failed) || suspect) && jobs > 1
 }
 
 /// Adds the results of each test, in the order of the tests.
@@ -340,6 +390,7 @@ impl Collector {
 fn run_one(
     input: &MapInput<'_>,
     objects: &Objects,
+    flight: &Mutex<Flight>,
     index: usize,
     name: &str,
     baseline_ms: u64,
@@ -358,12 +409,22 @@ fn run_one(
         remove_logs: true,
         ..RunSpec::new(1)
     };
-    let (exit, suite) = run_nextest(input.tree, input.meta, &spec)?;
-    let lost_profile = take_default_profiles(input.tree.dir);
+    let lock = || flight.lock().unwrap_or_else(PoisonError::into_inner);
+    lock().start(index);
+    let ran = run_nextest(input.tree, input.meta, &spec);
+    let lost_profile = {
+        let mut flight = lock();
+        let found = take_default_profiles(input.tree.dir);
+        flight.finish(index, found);
+        found
+    };
+    let (exit, suite) = ran?;
     let one = match exit {
         Exit::Killed(_) => OneTest::Killed,
         // A child with an empty environment writes its profile under the default
         // name. Its lines are not in the data of the test, so that data is too small.
+        // With other runs at the same time, the file can be the file of another run:
+        // `Flight` makes each suspect run again alone.
         Exit::Code(Some(0)) if lost_profile => OneTest::Unmapped,
         Exit::Code(Some(0)) if suite.pass >= 1 => convert(input, objects, &parsed, &folder)?,
         Exit::Code(Some(NEXTEST_TESTS_FAILED)) if suite.fail >= 1 => OneTest::Failed,
@@ -375,8 +436,8 @@ fn run_one(
 }
 
 /// Removes the profiles with the default name from the working folder of the tests,
-/// and returns true when one exists. The other test process can also take such a file.
-/// That process then runs for each mutant, and that only costs time.
+/// and returns true when one exists. Another run can have written the file, so the
+/// caller holds the lock of [`Flight`].
 fn take_default_profiles(dir: &Path) -> bool {
     let Ok(entries) = fs::read_dir(dir) else {
         return false;
@@ -580,6 +641,55 @@ mod tests {
     fn a_test_with_no_data_is_not_in_the_map() {
         let map = sample();
         assert_eq!(map.unmapped, ["b$none", "b$gone"]);
+    }
+
+    #[test]
+    fn a_run_alone_that_finds_a_default_profile_is_the_only_suspect() {
+        let mut flight = Flight::default();
+        flight.start(0);
+        flight.finish(0, true);
+        flight.start(1);
+        flight.finish(1, false);
+        assert_eq!(flight.suspects, [0].into());
+    }
+
+    #[test]
+    fn a_default_profile_makes_each_run_in_flight_a_suspect() {
+        // Run 1 writes the file, and run 2 ends first and finds it: run 1 then finds
+        // nothing, and must still run again alone.
+        let mut flight = Flight::default();
+        flight.start(0);
+        flight.finish(0, false);
+        flight.start(1);
+        flight.start(2);
+        flight.finish(2, true);
+        flight.finish(1, false);
+        flight.start(3);
+        flight.finish(3, false);
+        assert_eq!(flight.suspects, [1, 2].into());
+        assert!(flight.running.is_empty());
+    }
+
+    #[test]
+    fn a_failed_or_suspect_test_runs_again_only_beside_other_jobs() {
+        assert!(run_again(&OneTest::Failed, false, 2));
+        assert!(run_again(&OneTest::Unmapped, true, 2));
+        assert!(run_again(&OneTest::Mapped(TestLines::default()), true, 2));
+        assert!(!run_again(&OneTest::Unmapped, false, 2));
+        assert!(!run_again(&OneTest::Mapped(TestLines::default()), false, 2));
+        assert!(!run_again(&OneTest::Failed, true, 1));
+    }
+
+    #[test]
+    fn a_run_that_ended_before_the_find_is_no_suspect() {
+        let mut flight = Flight::default();
+        flight.start(0);
+        flight.start(1);
+        flight.finish(0, false);
+        flight.start(2);
+        flight.finish(1, true);
+        flight.finish(2, false);
+        assert_eq!(flight.suspects, [1, 2].into());
     }
 
     #[test]
