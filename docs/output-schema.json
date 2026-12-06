@@ -3710,6 +3710,15 @@
             "type": "string"
           },
           "description": "The tests with kills and no unique kill, sorted by name. Empty when the\nmatrix is incomplete."
+        },
+        "own_lines": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "description": "The own lines of each mapped test, named as in `killed_by`. Each count is\nthe lines that only this test executes, outside test code. Empty when the\nrun has no coverage map. A run with `--file` or `--in-diff` counts only\nits files."
         }
       },
       "required": [
@@ -3717,7 +3726,8 @@
         "reasons",
         "tests",
         "coverage_without_kills",
-        "candidates"
+        "candidates",
+        "own_lines"
       ],
       "description": "The kill matrix of a run."
     },

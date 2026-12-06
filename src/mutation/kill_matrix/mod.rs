@@ -19,11 +19,19 @@
 //!
 //! Doctests run only for a mutant that no nextest test kills. Their kills
 //! include only those mutants.
+//!
+//! The own lines of a test are the lines that it executes and no other test of the
+//! coverage map executes. A candidate with own lines executes code that no other
+//! test executes, so its removal leaves that code with no test. Test code does not
+//! count: a test in an inline `#[cfg(test)]` module executes its own body.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
+use crate::mutation::coverage::CoverageMap;
+use crate::mutation::files::CrateFile;
+use crate::mutation::plan::lines_of;
 use crate::mutation::report::{MutantRow, StopReason};
 use crate::mutation::run::TierChoice;
 use crate::mutation::status::Status;
@@ -65,6 +73,11 @@ pub struct KillMatrix {
     /// The tests with kills and no unique kill, sorted by name. Empty when the
     /// matrix is incomplete.
     pub candidates: Vec<String>,
+    /// The own lines of each mapped test, named as in `killed_by`. Each count is
+    /// the lines that only this test executes, outside test code. Empty when the
+    /// run has no coverage map. A run with `--file` or `--in-diff` counts only
+    /// its files.
+    pub own_lines: BTreeMap<String, u32>,
 }
 
 /// The statuses with no complete list of killers, with singular and plural
@@ -202,7 +215,33 @@ pub fn of(rows: &[MutantRow], mapped: &[String], scope: Scope) -> KillMatrix {
         tests,
         coverage_without_kills: coverage_without_kills.into_iter().collect(),
         candidates,
+        own_lines: BTreeMap::new(),
     }
+}
+
+/// The own lines of each test of `map`, by the name that `killed_by` gives. Only
+/// the passed `files` count, and their test code does not count.
+pub fn own_lines<'a>(
+    map: &CoverageMap,
+    files: impl IntoIterator<Item = &'a CrateFile>,
+) -> BTreeMap<String, u32> {
+    let test_code = files
+        .into_iter()
+        .map(|file| {
+            let ranges = file
+                .found
+                .test_code
+                .iter()
+                .map(|range| lines_of(&file.original, range))
+                .collect();
+            (file.path.clone(), ranges)
+        })
+        .collect();
+    map.tests
+        .iter()
+        .zip(map.own_lines(&test_code))
+        .map(|(name, count)| (name.replace('$', " "), count))
+        .collect()
 }
 
 const fn noun(count: usize) -> &'static str {
