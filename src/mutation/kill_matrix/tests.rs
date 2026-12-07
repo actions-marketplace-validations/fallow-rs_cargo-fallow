@@ -1,3 +1,8 @@
+#![expect(
+    clippy::expect_used,
+    reason = "a test fails loudly when its setup does not work"
+)]
+
 use super::*;
 use crate::mutation::status::Tier;
 
@@ -64,11 +69,13 @@ fn a_kill_with_one_killer_is_unique_and_shared_kills_make_a_candidate() {
                 test: "p::b one".into(),
                 kills: vec!["m1".into(), "m2".into(), "m3".into()],
                 unique_kills: vec!["m2".into()],
+                time_ms: None,
             },
             MatrixTest {
                 test: "p::b two".into(),
                 kills: vec!["m1".into(), "m3".into()],
                 unique_kills: vec![],
+                time_ms: None,
             },
         ]
     );
@@ -80,6 +87,24 @@ fn a_kill_with_one_killer_is_unique_and_shared_kills_make_a_candidate() {
 fn equal_kill_sets_make_both_tests_candidates() {
     let rows = [killed("m1", &["a", "b"]), killed("m2", &["b", "a"])];
     assert_eq!(of(&rows, &[], WHOLE).candidates, ["a", "b"]);
+}
+
+/// The baseline names a test `binary$test`; a doctest has no time there.
+#[test]
+fn each_test_gets_its_baseline_time() {
+    let rows = [killed("m1", &["p::b one", "src/lib.rs - f (line 3)"])];
+    let times = BTreeMap::from([("p::b$one".to_owned(), 12), ("p::b$idle".to_owned(), 5)]);
+    let matrix = of(&rows, &[], WHOLE).with_times(&times);
+    let time = |name: &str| {
+        matrix
+            .tests
+            .iter()
+            .find(|test| test.test == name)
+            .expect("the test is in the matrix")
+            .time_ms
+    };
+    assert_eq!(time("p::b one"), Some(12));
+    assert_eq!(time("src/lib.rs - f (line 3)"), None);
 }
 
 #[test]

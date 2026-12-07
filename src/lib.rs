@@ -45,6 +45,7 @@ mod workspace;
 
 use std::ffi::OsString;
 use std::io;
+use std::path::Path;
 use std::process::ExitCode;
 
 use fallow_report_protocol::exit_code::{EXIT_INVALID_INPUT, EXIT_OK};
@@ -245,9 +246,10 @@ fn deps_report(options: &deps::Options) -> Result<u8, CliError> {
 
 /// Runs the `mutants` command and returns the process exit code.
 fn run_mutants(options: &mutation::run::Options) -> u8 {
-    let result = match &options.inspect {
-        Some(id) => inspect_report(options, id),
-        None => mutants_report(options),
+    let result = match (&options.from_report, &options.inspect) {
+        (Some(path), _) => replay_report(options, path),
+        (None, Some(id)) => inspect_report(options, id),
+        (None, None) => mutants_report(options),
     };
     result.unwrap_or_else(|err| {
         err.emit(options.format);
@@ -268,9 +270,47 @@ fn mutants_report(options: &mutation::run::Options) -> Result<u8, CliError> {
     render::mutants::report_section(&report)?.write(options.format)
 }
 
+/// Gives the kill matrix of a saved report the proposal of `--keep`, and prints
+/// the report. This compiles nothing and runs no test.
+fn replay_report(options: &mutation::run::Options, path: &Path) -> Result<u8, CliError> {
+    human_or_json(options.format, "--from-report")?;
+    let invalid = |err: String| {
+        CliError::new(
+            error::ErrorCode::InvalidArgument,
+            format!("{}: {err}", path.display()),
+        )
+    };
+    let text = mutation::kill_matrix::replay::read_report(path).map_err(invalid)?;
+    let replay = mutation::kill_matrix::replay::replay(&text, &options.keep, options.weight)
+        .map_err(|err| {
+            invalid(err).with_help(
+                "Give the report of `cargo fallow mutants --kill-matrix --format json`; \
+                 `--weight time` needs the report of a run that records each test's time.",
+            )
+        })?;
+    let text = match options.format {
+        cli::Format::Json => to_json(&replay.report)?,
+        _ => render::mutants::replay_human(&replay),
+    };
+    render::write_stdout(text.trim_end()).map_err(|err| CliError::output(&err))?;
+    Ok(EXIT_OK)
+}
+
 fn inspect_report(options: &mutation::run::Options, id: &str) -> Result<u8, CliError> {
+    human_or_json(options.format, "--inspect")?;
+    let report = mutation::run::inspect(options, id)?;
+    let text = match options.format {
+        cli::Format::Json => to_json(&report)?,
+        _ => render::mutants::inspect_human(&report),
+    };
+    render::write_stdout(text.trim_end()).map_err(|err| CliError::output(&err))?;
+    Ok(EXIT_OK)
+}
+
+/// Refuses each format but the human one and JSON for the `flag` of `mutants`.
+fn human_or_json(format: cli::Format, flag: &str) -> Result<(), CliError> {
     if matches!(
-        options.format,
+        format,
         cli::Format::Sarif
             | cli::Format::Codeclimate
             | cli::Format::Compact
@@ -281,17 +321,13 @@ fn inspect_report(options: &mutation::run::Options, id: &str) -> Result<u8, CliE
     ) {
         return Err(CliError::new(
             error::ErrorCode::InvalidArgument,
-            "`--inspect` has no SARIF, CodeClimate, compact, markdown, GitHub or badge output",
+            format!(
+                "`{flag}` has no SARIF, CodeClimate, compact, markdown, GitHub or badge output"
+            ),
         )
         .with_help("Use `--format human` or `--format json`."));
     }
-    let report = mutation::run::inspect(options, id)?;
-    let text = match options.format {
-        cli::Format::Json => to_json(&report)?,
-        _ => render::mutants::inspect_human(&report),
-    };
-    render::write_stdout(text.trim_end()).map_err(|err| CliError::output(&err))?;
-    Ok(EXIT_OK)
+    Ok(())
 }
 
 fn to_json(value: &impl serde::Serialize) -> Result<String, CliError> {

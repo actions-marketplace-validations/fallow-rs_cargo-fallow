@@ -1119,3 +1119,99 @@ fn kill_matrix_records_each_killer_finds_candidates_and_respects_exclude() {
     );
     assert_eq!(excluded_matrix["candidates"], Value::Array(Vec::new()));
 }
+
+#[test]
+fn from_report_runs_outside_workspace_and_enforces_format_and_json_errors() {
+    let outside = tempfile::tempdir().expect("create a temporary directory");
+    let report_path = outside.path().join("report.json");
+    let saved = serde_json::json!({
+        "kind": "mutants",
+        "package": "demo",
+        "package_version": "0.1.0",
+        "extra_field": "kept",
+        "kill_matrix": {
+            "status": "complete",
+            "reasons": [],
+            "tests": [
+                { "test": "demo::lib slow", "kills": ["m1", "m2"], "unique_kills": [], "time_ms": 500 },
+                { "test": "demo::lib fast_a", "kills": ["m1"], "unique_kills": [], "time_ms": 2 },
+                { "test": "demo::lib fast_b", "kills": ["m2"], "unique_kills": [], "time_ms": 3 }
+            ],
+            "coverage_without_kills": [],
+            "candidates": ["demo::lib fast_a", "demo::lib fast_b", "demo::lib slow"],
+            "own_lines": { "demo::lib slow": 0 }
+        }
+    });
+    fs::write(&report_path, saved.to_string()).expect("write the saved report");
+
+    let run_outside = |args: &[&str]| {
+        let output = Command::cargo_bin("cargo-fallow")
+            .expect("the binary exists")
+            .current_dir(outside.path())
+            .arg("fallow")
+            .arg("mutants")
+            .args(args)
+            .output()
+            .expect("run cargo-fallow");
+        Output {
+            code: output.status.code(),
+            stdout: String::from_utf8(output.stdout).expect("UTF-8 stdout"),
+            stderr: String::from_utf8(output.stderr).expect("UTF-8 stderr"),
+        }
+    };
+
+    let path_str = report_path.to_str().expect("UTF-8 path");
+    let by_time = run_outside(&[
+        "--from-report",
+        path_str,
+        "--weight",
+        "time",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(
+        by_time.code,
+        Some(0),
+        "{}\n{}",
+        by_time.stdout,
+        by_time.stderr
+    );
+    let doc = by_time.json();
+    assert_eq!(doc["extra_field"], "kept");
+    assert_eq!(
+        doc["kill_matrix"]["proposal"]["keep"],
+        serde_json::json!(["demo::lib fast_a", "demo::lib fast_b"])
+    );
+    assert_eq!(doc["kill_matrix"]["proposal"]["weight"], "time");
+
+    for format in [
+        "sarif",
+        "codeclimate",
+        "compact",
+        "markdown",
+        "github-annotations",
+        "github-summary",
+        "badge",
+    ] {
+        let bad_fmt = run_outside(&["--from-report", path_str, "--format", format]);
+        assert_eq!(bad_fmt.code, Some(2), "{format}: {}", bad_fmt.stderr);
+    }
+
+    let missing = outside.path().join("missing.json");
+    let missing_err = run_outside(&[
+        "--from-report",
+        missing.to_str().expect("UTF-8 path"),
+        "--format",
+        "json",
+    ]);
+    assert_eq!(missing_err.code, Some(2));
+    let err_doc = missing_err.json();
+    assert_eq!(err_doc["exit_code"], 2);
+    assert_eq!(err_doc["code"], "CARGO_FALLOW_INVALID_ARGUMENT");
+
+    let empty_keep = run_outside(&["--from-report", path_str, "--keep", "", "--format", "json"]);
+    assert_eq!(empty_keep.code, Some(2));
+    let empty_keep_doc = empty_keep.json();
+    assert_eq!(empty_keep_doc["exit_code"], 2);
+    assert_eq!(empty_keep_doc["code"], "CARGO_FALLOW_INVALID_ARGUMENT");
+}

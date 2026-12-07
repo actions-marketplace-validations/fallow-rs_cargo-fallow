@@ -13,6 +13,9 @@
 //! with `--no-retry` skips the second check of each kill. In all these cases,
 //! the matrix is `incomplete` and gives no candidate.
 //!
+//! The removal proposal picks one set of tests to remove together (`proposal/`),
+//! by kills or by kills per millisecond of each test's baseline time.
+//!
 //! A missed killer (a test at its time limit, or a test that the baseline
 //! excluded) can only remove a candidate, never add one. Equal kill sets make
 //! both tests candidates, so examine each candidate before removal.
@@ -27,7 +30,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::mutation::coverage::CoverageMap;
 use crate::mutation::files::CrateFile;
@@ -36,8 +39,13 @@ use crate::mutation::report::{MutantRow, StopReason};
 use crate::mutation::run::TierChoice;
 use crate::mutation::status::Status;
 
+pub mod proposal;
+pub mod replay;
+
+use proposal::{Proposal, Weight};
+
 /// Whether the matrix has the evidence for candidates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MatrixStatus {
     /// Each mutant that ran has a complete list of killers.
@@ -48,7 +56,7 @@ pub enum MatrixStatus {
 }
 
 /// The kills of one test.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MatrixTest {
     /// The test, as `killed_by` names it.
     pub test: String,
@@ -56,10 +64,14 @@ pub struct MatrixTest {
     pub kills: Vec<String>,
     /// The ids of the mutants that only this test kills.
     pub unique_kills: Vec<String>,
+    /// The time of the test in the nextest run with no mutant, in milliseconds.
+    /// Absent for a doctest, and in a report of a run before the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_ms: Option<u64>,
 }
 
 /// The kill matrix of a run.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct KillMatrix {
     /// Whether the matrix has the evidence for candidates.
     pub status: MatrixStatus,
@@ -77,7 +89,45 @@ pub struct KillMatrix {
     /// the lines that only this test executes, outside test code. Empty when the
     /// run has no coverage map. A run with `--file` or `--in-diff` counts only
     /// its files.
+    #[serde(default)]
     pub own_lines: BTreeMap<String, u32>,
+    /// The tests to keep and the tests to remove together. Absent when the matrix is
+    /// incomplete, or when `--weight time` refuses a weighed test with no time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proposal: Option<Proposal>,
+}
+
+impl KillMatrix {
+    /// The matrix with its removal proposal by `weight`, the tests that `pins`
+    /// names kept. An incomplete matrix gets no proposal.
+    ///
+    /// # Errors
+    ///
+    /// The words of the problem when `weight` is `time` and a weighed test has no
+    /// time.
+    pub fn with_proposal(self, pins: &[String], weight: Weight) -> Result<Self, String> {
+        let proposal = if self.status == MatrixStatus::Complete {
+            Some(proposal::of(&self.tests, pins, weight)?)
+        } else {
+            None
+        };
+        Ok(Self { proposal, ..self })
+    }
+
+    /// The matrix with the baseline time of each test, from the times of the
+    /// nextest run with no mutant, which names a test `binary$test`. A doctest has
+    /// no time there.
+    #[must_use]
+    pub fn with_times(mut self, times: &BTreeMap<String, u64>) -> Self {
+        let times: BTreeMap<String, u64> = times
+            .iter()
+            .map(|(name, ms)| (name.replace('$', " "), *ms))
+            .collect();
+        for test in &mut self.tests {
+            test.time_ms = times.get(&test.test).copied();
+        }
+        self
+    }
 }
 
 /// The statuses with no complete list of killers, with singular and plural
@@ -188,6 +238,7 @@ pub fn of(rows: &[MutantRow], mapped: &[String], scope: Scope) -> KillMatrix {
                 .filter(|id| killers_of.get(**id) == Some(&1))
                 .map(|id| (*id).to_owned())
                 .collect(),
+            time_ms: None,
         })
         .collect();
     let coverage_without_kills: BTreeSet<String> = mapped
@@ -216,6 +267,7 @@ pub fn of(rows: &[MutantRow], mapped: &[String], scope: Scope) -> KillMatrix {
         coverage_without_kills: coverage_without_kills.into_iter().collect(),
         candidates,
         own_lines: BTreeMap::new(),
+        proposal: None,
     }
 }
 

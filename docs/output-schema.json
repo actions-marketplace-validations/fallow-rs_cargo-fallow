@@ -3718,7 +3718,19 @@
             "format": "uint32",
             "minimum": 0
           },
-          "description": "The own lines of each mapped test, named as in `killed_by`. Each count is\nthe lines that only this test executes, outside test code. Empty when the\nrun has no coverage map. A run with `--file` or `--in-diff` counts only\nits files."
+          "description": "The own lines of each mapped test, named as in `killed_by`. Each count is\nthe lines that only this test executes, outside test code. Empty when the\nrun has no coverage map. A run with `--file` or `--in-diff` counts only\nits files.",
+          "default": {}
+        },
+        "proposal": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Proposal"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The tests to keep and the tests to remove together. Absent when the matrix is\nincomplete, or when `--weight time` refuses a weighed test with no time."
         }
       },
       "required": [
@@ -3896,6 +3908,15 @@
             "type": "string"
           },
           "description": "The ids of the mutants that only this test kills."
+        },
+        "time_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "description": "The time of the test in the nextest run with no mutant, in milliseconds.\nAbsent for a doctest, and in a report of a run before the field."
         }
       },
       "required": [
@@ -4641,6 +4662,60 @@
       ],
       "description": "The result of the mode in the report."
     },
+    "Proposal": {
+      "type": "object",
+      "properties": {
+        "weight": {
+          "$ref": "#/$defs/Weight",
+          "description": "What the cover weighs. Absent for `count`."
+        },
+        "keep": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The tests with kills that the proposal keeps, sorted by name."
+        },
+        "remove": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Removal"
+          },
+          "description": "The tests with kills that the proposal removes, sorted by name."
+        },
+        "unmatched_pins": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The `--keep` values that match no test with kills."
+        },
+        "keep_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "description": "The baseline time of the kept tests together, in milliseconds. Absent when\na kept test has no time, or none is kept."
+        },
+        "remove_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "description": "The baseline time of the tests to remove together, in milliseconds. Absent\nwhen a test to remove has no time, or none is removed."
+        }
+      },
+      "required": [
+        "keep",
+        "remove",
+        "unmatched_pins"
+      ],
+      "description": "The tests to keep and the tests to remove together."
+    },
     "Range": {
       "type": "object",
       "properties": {
@@ -4703,6 +4778,27 @@
         "probe_verified"
       ],
       "description": "The rebuild part of the report."
+    },
+    "Removal": {
+      "type": "object",
+      "properties": {
+        "test": {
+          "type": "string",
+          "description": "The test, as `killed_by` names it."
+        },
+        "covered_by": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The kept tests that kill the mutants of this test, sorted by name."
+        }
+      },
+      "required": [
+        "test",
+        "covered_by"
+      ],
+      "description": "One test that the proposal removes."
     },
     "RemovedMutant": {
       "type": "object",
@@ -6707,6 +6803,21 @@
         "items"
       ],
       "description": "The trace of one item path. The field order is the wire order."
+    },
+    "Weight": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "count",
+          "description": "The mutants that a test kills and no kept test kills."
+        },
+        {
+          "type": "string",
+          "const": "time",
+          "description": "Those mutants per millisecond of the baseline time of the test."
+        }
+      ],
+      "description": "What the cover of the proposal weighs."
     },
     "WorkspaceSummary": {
       "type": "object",

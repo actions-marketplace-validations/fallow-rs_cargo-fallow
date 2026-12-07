@@ -35,6 +35,9 @@ cargo fallow mutants --package my-crate --list --format json
 | `--no-build` | With `--inspect`, read the coverage map only from the cache. The command compiles nothing and runs no test. |
 | `--list` | List the mutants, and do not run them. See [List](#list). |
 | `--kill-matrix` | Run each selected test of each mutant to its end, and add the kill matrix to the report. See [Kill matrix](#kill-matrix). |
+| `--keep <TEST>` | With `--kill-matrix` or `--from-report`: keep each test whose name contains this value in the removal proposal. You can repeat the flag. See [Removal proposal](#removal-proposal). |
+| `--weight count\|time` | With `--kill-matrix` or `--from-report`: what the removal proposal weighs. See [Removal proposal](#removal-proposal). |
+| `--from-report <PATH>` | Read the JSON report of a `--kill-matrix` run, and make its removal proposal again. The command runs no test. See [Saved report](#saved-report). |
 
 `cargo fallow mutants --help` lists the other flags.
 
@@ -362,6 +365,11 @@ The `kill_matrix` field of the report has these members:
 | `coverage_without_kills` | The tests with coverage data and no kill. A test with no kill can still have an assert. |
 | `candidates` | The redundant test candidates: the tests with kills and no unique kill. |
 | `own_lines` | For each test with coverage data, the number of lines that only this test executes. |
+| `proposal` | The tests to keep and the tests to remove together. See [Removal proposal](#removal-proposal). |
+
+Each test of `tests` also has `time_ms`: its time in the nextest run with no
+mutant, in milliseconds. A doctest has no time, because libtest gives none on
+stable Rust.
 
 Other tests kill each mutant of a candidate. But two tests with the same kills
 are both candidates. If you remove both tests, their mutants have no test.
@@ -406,6 +414,83 @@ without the flag do not continue the stopped runs of the other.
 The human output gives the matrix after the lists of mutants: its status, the
 number of tests with kills, and each candidate. A candidate with coverage data
 shows its own lines, for example `(no own line)` or `(3 own lines)`.
+
+### Removal proposal
+
+The candidates are not a set of tests that you can remove together. The
+`proposal` member of the matrix is such a set:
+
+| Member | Meaning |
+| --- | --- |
+| `keep` | The tests with kills that stay. Together, they kill each mutant that a test kills. |
+| `remove` | The tests to remove together, sorted by name. `covered_by` gives the kept tests that kill the mutants of each test. |
+| `unmatched_pins` | The `--keep` values that match no test with kills. |
+| `weight` | `time` with `--weight time`. Absent for `count`. |
+| `keep_ms`, `remove_ms` | The time of the tests on each side, in milliseconds. Absent when a test on that side has no time, or when the side is empty. |
+
+The command makes the proposal in three steps:
+
+1. Each test whose name contains a `--keep` value stays. Use `--keep` for a
+   test that you keep for what it specifies, for example a negative case.
+2. The command adds the test that kills the most mutants that no kept test
+   kills. It does this again until the kept tests kill each mutant.
+3. A later pick can make an earlier pick redundant. Thus, the command removes
+   each picked test whose kills the other kept tests have.
+
+The proposal is small, but it is not always the smallest set. The order of the
+names decides a tie, so a second run gives the same proposal. Each test to
+remove has no unique kill, so it is also a candidate. An incomplete matrix
+gives no proposal.
+
+`--weight` sets what step 2 weighs:
+
+- `count`, the default: the number of mutants that no kept test kills. A broad
+  test that kills many mutants is the first pick, so the small tests are the
+  tests to remove.
+- `time`: the number of these mutants for each millisecond of the time of the
+  test (0 ms counts as 1 ms). Step 3 tries the slowest test first. The fast
+  tests are then the cover, and a slow test is a test to remove when the fast
+  tests kill its mutants.
+
+`--weight time` needs the time of each test that it weighs. A `--keep` test is
+not weighed. When a weighed test has no time, for example a doctest, the run
+gives a warning, and the report keeps the matrix with no proposal. Then use
+`--from-report` with `--weight time` and `--keep` on that test, or with
+`--weight count`.
+
+`--keep` and `--weight` need `--kill-matrix` or `--from-report`. A `--keep`
+value that matches no test does not stop the run, and `unmatched_pins` gives
+it. The two flags change only the report, so they are not part of the journal
+key. The human output gives the proposal after the candidates. It gives each
+test to remove, its own lines, and the kept tests that kill its mutants. It
+also gives the time of each side.
+
+### Saved report
+
+`--from-report <PATH>` reads the JSON report of a `--kill-matrix` run. It makes
+the proposal again with the `--keep` and `--weight` values that you give. The
+command reads no workspace, compiles nothing and runs no test, so a new
+`--keep` value needs no new run.
+
+```bash
+cargo fallow mutants --package my-crate --kill-matrix --format json --quiet > report.json
+cargo fallow mutants --from-report report.json --keep rejects_empty_input
+cargo fallow mutants --from-report report.json --weight time --format json
+```
+
+- With `--format json`, the command writes the saved report with the new
+  `proposal`. The human output gives the package and the kill matrix, as a run
+  does. The other formats are not available.
+- Without `--weight`, the command uses the weight of the saved proposal, or
+  `count` when the report has no proposal. Therefore, the same `--keep` values as in
+  the run give the proposal of the run.
+- The candidates, the unique kills and the status of the matrix stay as the run
+  gave them, because a `--keep` value does not change them.
+- A report with no kill matrix gives the exit code 2. With `--weight time`, a
+  weighed test with no time also gives the exit code 2.
+- You cannot use `--from-report` with a flag that selects or runs mutants, or
+  with a flag that reads the workspace, for example `--package`, `--jobs` or
+  `--locked`.
 
 ## Safety
 

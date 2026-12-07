@@ -9,6 +9,8 @@ use serde_json::{Value, json};
 use super::human::{gate_line, plural};
 use super::sarif::{document, level, rule_description};
 use crate::gates::RustGateName;
+use crate::mutation::kill_matrix::proposal::{Proposal, Weight};
+use crate::mutation::kill_matrix::replay::Replay;
 use crate::mutation::kill_matrix::{KillMatrix, MatrixStatus};
 use crate::mutation::report::{
     CoverageState, InspectReport, MapSource, MutantRow, Report, StopReason, survivor_message,
@@ -151,36 +153,88 @@ fn kill_matrix_lines(out: &mut String, matrix: &KillMatrix) {
         plural(matrix.tests.len(), "test", "tests"),
         matrix.coverage_without_kills.len(),
     );
-    if matrix.candidates.is_empty() {
-        return;
-    }
-    let _ = writeln!(
-        out,
-        "Redundant test candidates ({}): other tests kill each of their mutants. Review each one; equal kill sets make both tests candidates.",
-        matrix.candidates.len()
-    );
-    if !matrix.own_lines.is_empty() {
+    if !matrix.candidates.is_empty() {
         let _ = writeln!(
             out,
-            "A candidate with own lines executes lines that no other test executes."
+            "Redundant test candidates ({}): other tests kill each of their mutants. Review each one; equal kill sets make both tests candidates.",
+            matrix.candidates.len()
         );
-    }
-    for test in &matrix.candidates {
-        match matrix.own_lines.get(test) {
-            Some(0) => {
-                let _ = writeln!(out, "  {test} (no own line)");
-            }
-            Some(count) => {
-                let _ = writeln!(
-                    out,
-                    "  {test} ({count} own {})",
-                    plural(*count as usize, "line", "lines")
-                );
-            }
-            None => {
-                let _ = writeln!(out, "  {test}");
-            }
+        if !matrix.own_lines.is_empty() {
+            let _ = writeln!(
+                out,
+                "A candidate with own lines executes lines that no other test executes."
+            );
         }
+        for test in &matrix.candidates {
+            let _ = writeln!(out, "  {test}{}", own_note(matrix, test));
+        }
+    }
+    if let Some(proposal) = &matrix.proposal {
+        proposal_lines(out, matrix, proposal);
+    }
+}
+
+/// The kill matrix of `--from-report`: the line of the package, and the matrix with
+/// the proposal of the pins, as a run gives them.
+pub fn replay_human(replay: &Replay) -> String {
+    let field = |key: &str| {
+        replay
+            .report
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or("?")
+    };
+    let mut out = format!(
+        "cargo fallow mutants: {} {}, the kill matrix of a saved report\n",
+        field("package"),
+        field("package_version")
+    );
+    kill_matrix_lines(&mut out, &replay.matrix);
+    out
+}
+
+/// The removal proposal: the tests to remove together, each with the kept tests
+/// that kill its mutants, and the `--keep` values that match no test.
+fn proposal_lines(out: &mut String, matrix: &KillMatrix, proposal: &Proposal) {
+    if !proposal.remove.is_empty() {
+        let weight = match proposal.weight {
+            Weight::Count => "",
+            Weight::Time => " by time",
+        };
+        let times = match (proposal.keep_ms, proposal.remove_ms) {
+            (Some(keep), Some(remove)) => format!("; {keep} ms kept, {remove} ms removed"),
+            _ => String::new(),
+        };
+        let _ = writeln!(
+            out,
+            "Removal proposal{weight} ({} to remove together, {} to keep{times}): the kept tests kill each mutant that the removed tests kill. Review each one.",
+            proposal.remove.len(),
+            proposal.keep.len()
+        );
+        for removal in &proposal.remove {
+            let _ = writeln!(
+                out,
+                "  {}{}, covered by {}",
+                removal.test,
+                own_note(matrix, &removal.test),
+                removal.covered_by.join(", ")
+            );
+        }
+    }
+    for pin in &proposal.unmatched_pins {
+        let _ = writeln!(out, "`--keep {pin}` matches no test with kills");
+    }
+}
+
+/// The own lines of `test`, when the run has a coverage map.
+fn own_note(matrix: &KillMatrix, test: &str) -> String {
+    match matrix.own_lines.get(test) {
+        Some(0) => " (no own line)".to_owned(),
+        Some(count) => format!(
+            " ({count} own {})",
+            plural(*count as usize, "line", "lines")
+        ),
+        None => String::new(),
     }
 }
 
@@ -401,6 +455,8 @@ fn coverage_lines(out: &mut String, report: &InspectReport) {
 mod tests {
     use std::collections::BTreeMap;
 
+    use crate::mutation::kill_matrix::proposal::Removal;
+
     use super::*;
 
     fn matrix(own_lines: BTreeMap<String, u32>) -> KillMatrix {
@@ -415,6 +471,7 @@ mod tests {
                 "p::b c".to_owned(),
             ],
             own_lines,
+            proposal: None,
         }
     }
 
@@ -440,10 +497,76 @@ mod tests {
     }
 
     #[test]
+    fn a_replay_names_the_package_and_gives_the_matrix() {
+        let replay = Replay {
+            report: json!({ "package": "p", "package_version": "0.1.0" }),
+            matrix: matrix(BTreeMap::new()),
+        };
+        let out = replay_human(&replay);
+        assert!(out.starts_with(
+            "cargo fallow mutants: p 0.1.0, the kill matrix of a saved report\n\nKill matrix (complete)"
+        ));
+        assert!(out.ends_with("  p::b a\n  p::b b\n  p::b c\n"));
+    }
+
+    #[test]
     fn with_no_map_the_candidates_have_no_count() {
         let mut out = String::new();
         kill_matrix_lines(&mut out, &matrix(BTreeMap::new()));
         assert!(!out.contains("own line"));
         assert!(out.ends_with("  p::b a\n  p::b b\n  p::b c\n"));
+    }
+
+    #[test]
+    fn the_proposal_shows_each_removal_and_its_cover() {
+        let own = [("p::b a".to_owned(), 0), ("p::b b".to_owned(), 2)];
+        let with_proposal = KillMatrix {
+            proposal: Some(Proposal {
+                keep: vec!["p::b c".to_owned()],
+                remove: vec![
+                    Removal {
+                        test: "p::b a".to_owned(),
+                        covered_by: vec!["p::b c".to_owned()],
+                    },
+                    Removal {
+                        test: "p::b b".to_owned(),
+                        covered_by: vec!["p::b c".to_owned()],
+                    },
+                ],
+                unmatched_pins: vec!["zz".to_owned()],
+                weight: Weight::Count,
+                keep_ms: None,
+                remove_ms: None,
+            }),
+            ..matrix(own.into())
+        };
+        let mut out = String::new();
+        kill_matrix_lines(&mut out, &with_proposal);
+        assert!(out.ends_with(
+            "Removal proposal (2 to remove together, 1 to keep): the kept tests kill each mutant that the removed tests kill. Review each one.\n  p::b a (no own line), covered by p::b c\n  p::b b (2 own lines), covered by p::b c\n`--keep zz` matches no test with kills\n"
+        ));
+    }
+
+    #[test]
+    fn a_proposal_with_times_names_them() {
+        let with_times = KillMatrix {
+            proposal: Some(Proposal {
+                weight: Weight::Time,
+                keep: vec!["p::b c".to_owned()],
+                remove: vec![Removal {
+                    test: "p::b a".to_owned(),
+                    covered_by: vec!["p::b c".to_owned()],
+                }],
+                unmatched_pins: Vec::new(),
+                keep_ms: Some(3),
+                remove_ms: Some(900),
+            }),
+            ..matrix(BTreeMap::new())
+        };
+        let mut out = String::new();
+        kill_matrix_lines(&mut out, &with_times);
+        assert!(out.contains(
+            "Removal proposal by time (1 to remove together, 1 to keep; 3 ms kept, 900 ms removed): "
+        ));
     }
 }

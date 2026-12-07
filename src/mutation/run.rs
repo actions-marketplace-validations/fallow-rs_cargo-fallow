@@ -99,6 +99,14 @@ pub struct Options {
     /// True when each selected test of a mutant runs to its end, and the report has
     /// the kill matrix.
     pub kill_matrix: bool,
+    /// With `kill_matrix`: the tests that the removal proposal keeps, by a part of
+    /// their name.
+    pub keep: Vec<String>,
+    /// With `kill_matrix` or `from_report`: what the removal proposal weighs. A run
+    /// weighs by `count` without it, a replay by the saved proposal's weight.
+    pub weight: Option<crate::mutation::kill_matrix::proposal::Weight>,
+    /// The saved report of `--from-report`: its proposal again, with no run.
+    pub from_report: Option<PathBuf>,
     /// False when the doctests stay out.
     pub doctests: bool,
     /// True when the schema operators run through rebuilds, with no schema build.
@@ -272,10 +280,31 @@ impl<'a> Run<'a> {
                 retry: options.retry,
                 test_workspace: options.test_workspace,
             };
-            crate::mutation::kill_matrix::KillMatrix {
+            // The run with no mutant of the unmodified copy, else of the schema build.
+            let baseline = stages
+                .baseline
+                .clean
+                .as_ref()
+                .or(stages.baseline.schema.as_ref());
+            let no_times = BTreeMap::new();
+            let matrix = crate::mutation::kill_matrix::KillMatrix {
                 own_lines: stages.selection.own_lines.clone(),
                 ..crate::mutation::kill_matrix::of(&rows, &stages.selection.mapped_tests, scope)
             }
+            .with_times(baseline.map_or(&no_times, |run| &run.nextest.times));
+            // The run is done and its journal goes, so a refused weight keeps the
+            // report: its replay with a pin, or by count, gives the proposal.
+            matrix
+                .clone()
+                .with_proposal(&options.keep, options.weight.unwrap_or_default())
+                .unwrap_or_else(|err| {
+                    crate::render::warn(&format!(
+                        "no removal proposal: {err}. The report keeps the kill matrix. \
+                         Run `--from-report` with `--weight time` and `--keep`, or with \
+                         `--weight count`."
+                    ));
+                    matrix
+                })
         });
         Report {
             schema_version: SCHEMA_VERSION,
