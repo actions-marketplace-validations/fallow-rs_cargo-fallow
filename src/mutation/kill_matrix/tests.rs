@@ -36,6 +36,7 @@ fn with(id: &str, status: Status) -> MutantRow {
         tests_run: 0,
         doctests_run: 0,
         no_line_data: false,
+        covering: None,
         actions: Vec::new(),
     }
 }
@@ -107,14 +108,130 @@ fn each_test_gets_its_baseline_time() {
     assert_eq!(time("src/lib.rs - f (line 3)"), None);
 }
 
+/// The tests that ran with an undecided mutant are inconclusive; the others stay
+/// candidates, and the proposal keeps the inconclusive ones.
 #[test]
-fn an_undecided_mutant_or_an_unnamed_kill_withholds_the_candidates() {
+fn an_undecided_mutant_withholds_only_the_tests_that_ran_with_it() {
+    for (status, singular, _) in UNDECIDED
+        .into_iter()
+        .filter(|(s, _, _)| PER_TEST.contains(s))
+    {
+        let mut undecided = with("m3", status);
+        undecided.covering = Some(vec!["c".to_owned()]);
+        let rows = [
+            killed("m1", &["a", "b"]),
+            killed("m2", &["b", "c"]),
+            undecided,
+        ];
+        let matrix = of(&rows, &[], WHOLE)
+            .with_proposal(&[], Weight::Count)
+            .expect("the matrix gets a proposal");
+        assert_eq!(matrix.status, MatrixStatus::Complete, "{status:?}");
+        assert!(matrix.reasons.is_empty());
+        assert_eq!(matrix.undecided, [format!("1 mutant {singular}")]);
+        assert_eq!(matrix.inconclusive, ["c"]);
+        assert_eq!(matrix.candidates, ["a", "b"]);
+        let Some(proposal) = matrix.proposal else {
+            panic!("a complete matrix has a proposal");
+        };
+        assert_eq!(proposal.keep, ["a", "c"]);
+        // A reason of the whole run voids the bound doubt with the candidates.
+        let files = Scope {
+            files: true,
+            ..WHOLE
+        };
+        let matrix = of(&rows, &[], files);
+        assert_eq!(matrix.status, MatrixStatus::Incomplete);
+        assert!(matrix.undecided.is_empty() && matrix.inconclusive.is_empty());
+    }
+}
+
+/// An inconclusive doctest with `$` in its file path matches its killer name,
+/// stays out of `candidates`, stays in `proposal.keep`, and skips `--weight time`.
+/// A zero-kill inconclusive test stays in `inconclusive`, stays out of
+/// `proposal.keep`, and does not erase `keep_ms`.
+#[test]
+fn dollar_doctest_and_zero_kill_inconclusive_tests_stay_consistent_with_the_proposal() {
+    let mut timeout = with("m3", Status::Timeout);
+    timeout.covering = covering(
+        Some(&["p::b$zero".to_owned()]),
+        &[
+            "src/bill$usd.rs - price".to_owned(),
+            "src/lib.rs - idle_doc".to_owned(),
+        ],
+    );
+    let rows = [
+        killed("m1", &["p::b a", "p::b b"]),
+        killed("m2", &["p::b a", "src/bill usd.rs - price"]),
+        timeout,
+    ];
+    let mapped = [
+        "p::b$a".to_owned(),
+        "p::b$b".to_owned(),
+        "p::b$zero".to_owned(),
+    ];
+    let times = BTreeMap::from([
+        ("p::b$a".to_owned(), 40),
+        ("p::b$b".to_owned(), 10),
+        ("p::b$zero".to_owned(), 5),
+    ]);
+    let matrix = of(&rows, &mapped, WHOLE)
+        .with_times(&times)
+        .with_proposal(&[], Weight::Time)
+        .expect("inconclusive untimed doctest is not weighed");
+    assert_eq!(matrix.status, MatrixStatus::Complete);
+    assert_eq!(matrix.coverage_without_kills, ["p::b zero"]);
+    assert_eq!(
+        matrix.inconclusive,
+        [
+            "p::b zero",
+            "src/bill usd.rs - price",
+            "src/lib.rs - idle_doc",
+        ]
+    );
+    assert_eq!(matrix.candidates, ["p::b a", "p::b b"]);
+    let proposal = matrix.proposal.expect("a complete matrix has a proposal");
+    assert_eq!(proposal.keep, ["p::b b", "src/bill usd.rs - price"]);
+    assert_eq!(proposal.remove.len(), 1);
+    assert_eq!(proposal.remove[0].test, "p::b a");
+    assert!(proposal.unmatched_pins.is_empty());
+
+    // When only zero-kill tests are inconclusive, timed `keep_ms` stays intact.
+    let mut zero_only = with("m4", Status::Timeout);
+    zero_only.covering = covering(
+        Some(&["p::b$zero".to_owned()]),
+        &["src/lib.rs - idle_doc".to_owned()],
+    );
+    let timed_rows = [killed("m1", &["p::b a", "p::b b"]), zero_only];
+    let timed_matrix = of(&timed_rows, &mapped, WHOLE)
+        .with_times(&times)
+        .with_proposal(&[], Weight::Time)
+        .expect("zero-kill inconclusive tests are not weighed");
+    let timed_proposal = timed_matrix
+        .proposal
+        .expect("a complete matrix has a proposal");
+    assert_eq!(timed_proposal.keep, ["p::b b"]);
+    assert_eq!(
+        (timed_proposal.keep_ms, timed_proposal.remove_ms),
+        (Some(10), Some(40))
+    );
+}
+
+/// With no tests of its own (each test ran, or it came from the journal), or not
+/// run at all, an undecided mutant leaves the whole matrix incomplete.
+#[test]
+fn an_undecided_mutant_with_unknown_tests_or_an_unnamed_kill_withholds_the_candidates() {
     for (status, singular, plural) in UNDECIDED {
-        let one = [killed("m1", &["a", "b"]), with("m2", status)];
-        let matrix = of(&one, &[], WHOLE);
+        let mut undecided = with("m2", status);
+        if status == Status::Pending {
+            undecided.covering = Some(vec!["a".to_owned()]);
+        }
+        let rows = [killed("m1", &["a", "b"]), undecided];
+        let matrix = of(&rows, &[], WHOLE);
         assert_eq!(matrix.status, MatrixStatus::Incomplete, "{status:?}");
         assert_eq!(matrix.reasons, [format!("1 mutant {singular}")]);
         assert!(matrix.candidates.is_empty());
+        assert!(matrix.undecided.is_empty() && matrix.inconclusive.is_empty());
         // The kills stay readable.
         assert_eq!(matrix.tests.len(), 2);
 

@@ -221,6 +221,8 @@ struct TierRun<'a> {
     nextest_baseline_ms: u64,
     doc_limit: Duration,
     doctests: bool,
+    /// The doctests of the baseline, as the kill matrix names them.
+    doctest_names: Vec<String>,
     /// The tests that can run, fastest first, with their baseline time.
     tests: Vec<(String, u64)>,
     /// The nextest tool config with the order of `tests`.
@@ -630,6 +632,7 @@ impl Engine<'_> {
             doctests: self.options.doctests
                 && clean.doc.status == SuiteStatus::Completed
                 && clean.doc.pass > 0,
+            doctest_names: crate::mutation::kill_matrix::passing_doctests(&clean.doc),
         })
     }
 
@@ -841,7 +844,7 @@ impl Engine<'_> {
     }
 
     /// True when the flags of a narrow run keep a mutant in this file.
-    fn in_narrow_scope(&self, path: &str) -> bool {
+    pub(super) fn in_narrow_scope(&self, path: &str) -> bool {
         file_selected(&self.options.files, path)
             && self.changed.is_none_or(|changed| changed.has_file(path))
     }
@@ -1138,6 +1141,7 @@ impl Engine<'_> {
             doctests: self.options.doctests
                 && run.doc.status == SuiteStatus::Completed
                 && run.doc.pass > 0,
+            doctest_names: crate::mutation::kill_matrix::passing_doctests(&run.doc),
         })
     }
 
@@ -1387,7 +1391,9 @@ impl Engine<'_> {
             let picked = self.pick(state, setup, job);
             let label = id_text(job.planned.id);
             self.evaluate(setup, state, Some(job.planned.id), &label, &picked)
-                .map(|done| Some(self.finished_row(&start_rows[job.row], done, &picked, state)))
+                .map(|done| {
+                    Some(self.finished_row(&start_rows[job.row], done, &picked, setup, state))
+                })
         })?;
         for (index, row) in results {
             rows[jobs[index].row] = row;
@@ -1420,7 +1426,7 @@ impl Engine<'_> {
                 fs::write(&path, &file.original)?;
                 done?
             };
-            rows[job.row] = self.finished_row(&rows[job.row], done, &picked, state);
+            rows[job.row] = self.finished_row(&rows[job.row], done, &picked, setup, state);
         }
         Ok(None)
     }
@@ -1434,6 +1440,7 @@ impl Engine<'_> {
                 empty: false,
                 baseline_ms: setup.nextest_baseline_ms,
                 no_line_data: false,
+                tests: None,
             };
         };
         if job.planned.constant {
@@ -1443,6 +1450,7 @@ impl Engine<'_> {
                 empty: false,
                 baseline_ms: setup.nextest_baseline_ms,
                 no_line_data: true,
+                tests: None,
             };
         }
         let file = &self.files[job.planned.file];
@@ -1726,6 +1734,7 @@ impl Engine<'_> {
         row: &MutantRow,
         done: Done,
         picked: &Picked,
+        setup: &TierRun<'_>,
         state: RunState<'_>,
     ) -> MutantRow {
         let mut row = row.clone();
@@ -1739,6 +1748,14 @@ impl Engine<'_> {
         // killers is not complete.
         if !self.options.kill_matrix {
             row.killers.clear();
+        } else if crate::mutation::kill_matrix::PER_TEST.contains(&row.status) {
+            let doctests: &[String] = if setup.doctests {
+                &setup.doctest_names
+            } else {
+                &[]
+            };
+            row.covering =
+                crate::mutation::kill_matrix::covering(picked.tests.as_deref(), doctests);
         }
         if let Some(journal) = state.journal {
             journal.record(&row);
@@ -1834,42 +1851,6 @@ fn restore_jobs(
             .collect()
     };
     (keep(schema), keep(rebuild))
-}
-
-impl Engine<'_> {
-    /// The selection part of the report. With `--kill-matrix` it holds the own
-    /// lines of each test of the map.
-    pub(super) fn selection_info(
-        &self,
-        source: MapSource,
-        map_ms: u64,
-        selector: Option<&Selector>,
-        resumed: usize,
-        rows: &[MutantRow],
-    ) -> SelectionInfo {
-        SelectionInfo {
-            enabled: selector.is_some(),
-            map: source,
-            map_ms,
-            tests_mapped: selector.map_or(0, |selector| selector.map().tests.len()),
-            tests_unmapped: selector
-                .map_or_else(Vec::new, |selector| selector.map().unmapped.clone()),
-            tests_fail_alone: selector
-                .map_or_else(Vec::new, |selector| selector.map().fail_alone.clone()),
-            mapped_tests: selector.map_or_else(Vec::new, |selector| selector.map().tests.clone()),
-            mutants_without_line_data: rows.iter().filter(|row| row.no_line_data).count(),
-            resumed,
-            tests_run: rows.iter().map(|row| row.tests_run).sum(),
-            doctests_run: rows.iter().map(|row| row.doctests_run).sum(),
-            own_lines: match selector {
-                Some(selector) if self.options.kill_matrix => {
-                    let files = self.files.iter().filter(|f| self.in_narrow_scope(&f.path));
-                    crate::mutation::kill_matrix::own_lines(selector.map(), files)
-                }
-                _ => BTreeMap::new(),
-            },
-        }
-    }
 }
 
 /// One mutant in one tier.

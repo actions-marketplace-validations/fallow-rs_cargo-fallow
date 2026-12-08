@@ -200,6 +200,7 @@ mod tests {
             tests_run: 0,
             doctests_run: 0,
             no_line_data: false,
+            covering: None,
             actions: Vec::new(),
         }
     }
@@ -236,6 +237,18 @@ mod tests {
         assert_eq!(restored.killers, ["t", "u"]);
         assert_eq!(restored.tests_run, 3);
         assert!(!journal.restore(&mut row("b", Tier::Schema)));
+
+        // A resumed undecided mutant has no covering list, so the matrix falls
+        // back to incomplete rather than dropping doubt.
+        let mut timed_out = row("c", Tier::Schema);
+        timed_out.status = Status::Timeout;
+        timed_out.covering = Some(vec!["t".to_owned()]);
+        open(&path).record(&timed_out);
+        let journal = open(&path);
+        let mut restored_timeout = row("c", Tier::Schema);
+        assert!(journal.restore(&mut restored_timeout));
+        assert_eq!(restored_timeout.status, Status::Timeout);
+        assert_eq!(restored_timeout.covering, None);
     }
 
     #[test]

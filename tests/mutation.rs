@@ -574,6 +574,88 @@ mod tests {
 }
 
 #[test]
+fn kill_matrix_with_timeout_withholds_only_selected_tests() {
+    let lib = r"
+pub fn flag(x: bool) -> bool {
+    !x
+}
+
+pub fn other(x: bool) -> bool {
+    !x
+}
+
+pub fn spin(mut left: u32) {
+    let step = true;
+    loop {
+        if left == 0 {
+            break;
+        }
+        if step {
+            left = left.saturating_sub(1);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn covers_both() {
+        assert!(!flag(true));
+        assert!(!other(true));
+    }
+
+    #[test]
+    fn covers_flag_only() {
+        assert!(!flag(true));
+    }
+
+    #[test]
+    fn spin_and_flag() {
+        assert!(!flag(true));
+        spin(3);
+    }
+}
+";
+    let run = run(&[("src/lib.rs", lib)], &["--kill-matrix", "--timeout", "2"]);
+    let report = &run.report;
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(run.find("!")["status"], "timeout", "{report}");
+    let matrix = &report["kill_matrix"];
+    assert_eq!(matrix["status"], "complete", "{report}");
+    assert_eq!(matrix["reasons"], serde_json::json!([]), "{report}");
+    assert_eq!(
+        matrix["undecided"],
+        serde_json::json!(["1 mutant timed out"]),
+        "{report}"
+    );
+    assert_eq!(
+        matrix["inconclusive"],
+        serde_json::json!(["fixture::fixture tests::spin_and_flag"]),
+        "{report}"
+    );
+    assert_eq!(
+        matrix["candidates"],
+        serde_json::json!(["fixture::fixture tests::covers_flag_only"]),
+        "{report}"
+    );
+    assert_eq!(
+        matrix["proposal"]["keep"],
+        serde_json::json!([
+            "fixture::fixture tests::covers_both",
+            "fixture::fixture tests::spin_and_flag",
+        ]),
+        "{report}"
+    );
+    assert_eq!(
+        matrix["proposal"]["remove"][0]["test"], "fixture::fixture tests::covers_flag_only",
+        "{report}"
+    );
+}
+
+#[test]
 fn a_mutant_that_no_build_reads_has_no_coverage() {
     let lib = r"
 /// Built.

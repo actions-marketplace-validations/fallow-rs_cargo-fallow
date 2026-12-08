@@ -8,10 +8,13 @@
 //!
 //! A candidate requires complete evidence. A mutant has no complete list of
 //! killers when it times out, hits a runtime error, is flaky, stays pending, or
-//! is excluded by `--exclude`. A partial run (`--file`, `--in-diff`, one tier,
-//! or `--test-workspace`) or an early stop can also miss a unique kill. A run
-//! with `--no-retry` skips the second check of each kill. In all these cases,
-//! the matrix is `incomplete` and gives no candidate.
+//! is excluded by `--exclude`. When the run knows the tests of a mutant that ran
+//! (a timeout, a runtime error, a flaky result), only those tests are in doubt:
+//! they are `inconclusive` and give no candidate (`undecided.rs`). Otherwise the
+//! matrix is `incomplete` and gives no candidate, as after a partial run
+//! (`--file`, `--in-diff`, one tier, or `--test-workspace`) or an early stop,
+//! which can also miss a unique kill, and a run with `--no-retry`, which skips
+//! the second check of each kill.
 //!
 //! The removal proposal picks one set of tests to remove together (`proposal/`),
 //! by kills or by kills per millisecond of each test's baseline time.
@@ -41,17 +44,22 @@ use crate::mutation::status::Status;
 
 pub mod proposal;
 pub mod replay;
+mod undecided;
 
 use proposal::{Proposal, Weight};
+#[cfg(test)]
+use undecided::UNDECIDED;
+use undecided::noun;
+pub use undecided::{PER_TEST, covering, passing_doctests};
 
 /// Whether the matrix has the evidence for candidates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MatrixStatus {
-    /// Each mutant that ran has a complete list of killers.
+    /// The matrix has complete evidence for each test that is not in `inconclusive`.
     Complete,
-    /// Some mutant has no complete list of killers, so the matrix gives no
-    /// candidate.
+    /// Some scope limit or mutant with unknown tests withholds candidates and the
+    /// proposal.
     Incomplete,
 }
 
@@ -82,9 +90,18 @@ pub struct KillMatrix {
     /// The tests with coverage data in the map and no kill, sorted by name. No kill
     /// does not prove that a test has no assert.
     pub coverage_without_kills: Vec<String>,
-    /// The tests with kills and no unique kill, sorted by name. Empty when the
-    /// matrix is incomplete.
+    /// The tests with kills and no unique kill, sorted by name, the inconclusive
+    /// tests left out. Empty when the matrix is incomplete.
     pub candidates: Vec<String>,
+    /// The mutants with no complete list of killers whose tests the run knows, in
+    /// words. Their tests are `inconclusive`. Empty when the matrix is incomplete.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub undecided: Vec<String>,
+    /// The tests selected for an `undecided` mutant, sorted by name. None is a
+    /// candidate, and the proposal keeps each one with kills. Empty when the
+    /// matrix is incomplete.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inconclusive: Vec<String>,
     /// The own lines of each mapped test, named as in `killed_by`. Each count is
     /// the lines that only this test executes, outside test code. Empty when the
     /// run has no coverage map. A run with `--file` or `--in-diff` counts only
@@ -99,7 +116,7 @@ pub struct KillMatrix {
 
 impl KillMatrix {
     /// The matrix with its removal proposal by `weight`, the tests that `pins`
-    /// names kept. An incomplete matrix gets no proposal.
+    /// names and the inconclusive tests kept. An incomplete matrix gets no proposal.
     ///
     /// # Errors
     ///
@@ -107,7 +124,7 @@ impl KillMatrix {
     /// time.
     pub fn with_proposal(self, pins: &[String], weight: Weight) -> Result<Self, String> {
         let proposal = if self.status == MatrixStatus::Complete {
-            Some(proposal::of(&self.tests, pins, weight)?)
+            Some(proposal::of(&self.tests, pins, &self.inconclusive, weight)?)
         } else {
             None
         };
@@ -129,20 +146,6 @@ impl KillMatrix {
         self
     }
 }
-
-/// The statuses with no complete list of killers, with singular and plural
-/// reason text.
-const UNDECIDED: [(Status, &str, &str); 5] = [
-    (Status::Timeout, "timed out", "timed out"),
-    (
-        Status::RuntimeError,
-        "had a runtime error",
-        "had a runtime error",
-    ),
-    (Status::Flaky, "was flaky", "were flaky"),
-    (Status::Pending, "did not run", "did not run"),
-    (Status::Excluded, "was excluded", "were excluded"),
-];
 
 /// What the run held, as far as the matrix needs it.
 #[derive(Debug, Clone, Copy)]
@@ -202,13 +205,8 @@ impl Scope {
 /// `$` between the binary and the test as the map writes them.
 pub fn of(rows: &[MutantRow], mapped: &[String], scope: Scope) -> KillMatrix {
     let mut reasons = scope.reasons();
-    for (status, singular, plural) in UNDECIDED {
-        let count = rows.iter().filter(|row| row.status == status).count();
-        if count > 0 {
-            let words = if count == 1 { singular } else { plural };
-            reasons.push(format!("{count} {} {words}", noun(count)));
-        }
-    }
+    let doubt = undecided::of(rows);
+    reasons.extend(doubt.reasons);
     let unnamed = rows
         .iter()
         .filter(|row| row.status == Status::Killed && row.killers.is_empty())
@@ -251,10 +249,11 @@ pub fn of(rows: &[MutantRow], mapped: &[String], scope: Scope) -> KillMatrix {
     } else {
         MatrixStatus::Incomplete
     };
-    let candidates = if status == MatrixStatus::Complete {
+    let complete = status == MatrixStatus::Complete;
+    let candidates = if complete {
         tests
             .iter()
-            .filter(|test| test.unique_kills.is_empty())
+            .filter(|test| test.unique_kills.is_empty() && !doubt.tests.contains(&test.test))
             .map(|test| test.test.clone())
             .collect()
     } else {
@@ -266,6 +265,12 @@ pub fn of(rows: &[MutantRow], mapped: &[String], scope: Scope) -> KillMatrix {
         tests,
         coverage_without_kills: coverage_without_kills.into_iter().collect(),
         candidates,
+        undecided: if complete { doubt.bounded } else { Vec::new() },
+        inconclusive: if complete {
+            doubt.tests.into_iter().collect()
+        } else {
+            Vec::new()
+        },
         own_lines: BTreeMap::new(),
         proposal: None,
     }
@@ -294,10 +299,6 @@ pub fn own_lines<'a>(
         .zip(map.own_lines(&test_code))
         .map(|(name, count)| (name.replace('$', " "), count))
         .collect()
-}
-
-const fn noun(count: usize) -> &'static str {
-    if count == 1 { "mutant" } else { "mutants" }
 }
 
 #[cfg(test)]

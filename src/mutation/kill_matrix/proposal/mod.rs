@@ -3,11 +3,12 @@
 //!
 //! Two candidates with equal kill sets cover each other. Removing both removes
 //! the last test of their mutants. The proposal picks the tests to keep instead.
-//! The tests that `--keep` names stay first. Then a greedy set cover adds the
-//! test that kills the most uncovered mutants until the kept tests cover all
-//! killed mutants. A last pass removes each picked test whose kills the other
-//! kept tests cover. The result is small, not always the smallest set. Each
-//! removed test names the kept tests that kill its mutants.
+//! The tests that `--keep` names and the inconclusive tests of the matrix stay
+//! first. Then a greedy set cover adds the test that kills the most uncovered
+//! mutants until the kept tests cover all killed mutants. A last pass removes
+//! each picked test whose kills the other kept tests cover. The result is small,
+//! not always the smallest set. Each removed test names the kept tests that kill
+//! its mutants.
 //!
 //! With `--weight time`, the cover adds the test that kills the most uncovered
 //! mutants per millisecond of its baseline time. The last pass checks the
@@ -84,13 +85,18 @@ pub struct Proposal {
 }
 
 /// Makes the proposal for `tests`. Each test whose name contains a value in
-/// `pins` stays.
+/// `pins` stays, and each test that `held` names.
 ///
 /// # Errors
 ///
 /// Returns an error when `weight` is `time` and a weighed test has no time.
 /// Doctests and older reports have no baseline time.
-pub fn of(tests: &[MatrixTest], pins: &[String], weight: Weight) -> Result<Proposal, String> {
+pub fn of(
+    tests: &[MatrixTest],
+    pins: &[String],
+    held: &[String],
+    weight: Weight,
+) -> Result<Proposal, String> {
     let mut ordered: Vec<&MatrixTest> = tests.iter().collect();
     ordered.sort_by(|a, b| a.test.cmp(&b.test));
     let kills: Vec<BTreeSet<&str>> = ordered
@@ -100,8 +106,10 @@ pub fn of(tests: &[MatrixTest], pins: &[String], weight: Weight) -> Result<Propo
     let pinned: Vec<bool> = ordered
         .iter()
         .map(|test| {
-            pins.iter()
-                .any(|pin| !pin.is_empty() && test.test.contains(pin.as_str()))
+            held.contains(&test.test)
+                || pins
+                    .iter()
+                    .any(|pin| !pin.is_empty() && test.test.contains(pin.as_str()))
         })
         .collect();
     let cost = costs(&ordered, &pinned, weight)?;
@@ -180,7 +188,7 @@ pub fn of(tests: &[MatrixTest], pins: &[String], weight: Weight) -> Result<Propo
 }
 
 /// The cost of each test: 1 by count, its time by time (at least 1 ms). A pinned
-/// test is not weighed, so it needs no time.
+/// or held test is not weighed, so it needs no time.
 fn costs(tests: &[&MatrixTest], pinned: &[bool], weight: Weight) -> Result<Vec<u128>, String> {
     if weight == Weight::Count {
         return Ok(vec![1; tests.len()]);

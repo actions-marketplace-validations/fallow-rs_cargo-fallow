@@ -65,6 +65,11 @@ pub struct MutantRow {
     /// mutant ran each test.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub no_line_data: bool,
+    /// The tests that ran with an undecided mutant (a timeout, a runtime error, a
+    /// flaky result), as `killed_by` names them, for the kill matrix. `None` when
+    /// each nextest test ran, or the mutant comes from the journal.
+    #[serde(skip)]
+    pub covering: Option<Vec<String>>,
     /// The read-only next steps. The tool never writes a test or changes code, so
     /// no action can be applied automatically.
     pub actions: Vec<Action>,
@@ -657,6 +662,7 @@ mod tests {
             tests_run: 0,
             doctests_run: 0,
             no_line_data: false,
+            covering: None,
             actions: Vec::new(),
         }
     }

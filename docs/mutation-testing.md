@@ -363,9 +363,11 @@ The `kill_matrix` field of the report has these members:
 | `reasons` | Why the matrix is incomplete. Empty when it is complete. |
 | `tests` | Each test that kills a mutant, sorted by name. `kills` gives the ids of its mutants. `unique_kills` gives the ids of the mutants that no other test kills. |
 | `coverage_without_kills` | The tests with coverage data and no kill. A test with no kill can still have an assert. |
-| `candidates` | The redundant test candidates: the tests with kills and no unique kill. |
+| `candidates` | The redundant test candidates: the tests with kills and no unique kill. An `inconclusive` test is not a candidate. |
 | `own_lines` | For each test with coverage data, the number of lines that only this test executes. |
 | `proposal` | The tests to keep and the tests to remove together. See [Removal proposal](#removal-proposal). |
+| `undecided` | The mutants with no complete list of killers that leave the matrix complete, in words, for example `1 mutant timed out`. See [Inconclusive tests](#inconclusive-tests). |
+| `inconclusive` | The tests that the run selected for an `undecided` mutant, sorted by name. |
 
 Each test of `tests` also has `time_ms`: its time in the nextest run with no
 mutant, in milliseconds. A doctest has no time, because libtest gives none on
@@ -388,12 +390,14 @@ and doctests have no coverage data, so they have no entry in `own_lines` and
 do not reduce the count of another test. A run with `--file` or `--in-diff`
 counts only the lines of its files.
 
-The matrix is `incomplete` when it does not have all the killers of each
-mutant. An incomplete matrix gives no candidate, and `reasons` tells why. These
-conditions make the matrix incomplete:
+The matrix is `incomplete` when the run cannot limit missing killer evidence to
+named tests. An incomplete matrix gives no candidate, and `reasons` tells why.
+These conditions make the matrix incomplete:
 
-- A mutant has the status `timeout`, `runtime_error`, `flaky`, `pending` or
-  `excluded`.
+- A mutant has the status `pending` or `excluded`.
+- A mutant has the status `timeout`, `runtime_error` or `flaky`, and the run
+  does not know which tests ran with it. See
+  [Inconclusive tests](#inconclusive-tests).
 - A mutant is `killed`, with no test named.
 - The run held only some of the mutants of the package: `--file`, `--in-diff`
   or one `--tier`.
@@ -415,6 +419,34 @@ The human output gives the matrix after the lists of mutants: its status, the
 number of tests with kills, and each candidate. A candidate with coverage data
 shows its own lines, for example `(no own line)` or `(3 own lines)`.
 
+### Inconclusive tests
+
+A mutant with the status `timeout`, `runtime_error` or `flaky` has no complete
+list of killers. But a mutant runs only the tests that the coverage map selects
+for it. A test that did not run with the mutant has no kill of that mutant.
+Therefore, the mutant does not change whether such a test is a candidate. Only the
+tests that the run selected for the mutant are in doubt:
+
+- `undecided` gives such mutants in words, and `inconclusive` gives the tests
+  that the run selected for them. These include each doctest when the doctests can run
+  with the mutant.
+- An inconclusive test is not a candidate, because it can have the only kill of
+  an undecided mutant. The proposal keeps it when it has kills, as it keeps a
+  `--keep` test. A test with no kill is not part of the proposal.
+- The matrix stays `complete` for the other tests.
+
+The run does not know the tests of a mutant in these conditions, so the whole
+matrix is `incomplete`:
+
+- The run selected each test for the mutant. For example, the run has no
+  coverage map (`--no-selection`), the map has no line data on the mutant, the
+  map selects each test, or the list of tests is too long for a filter.
+- The result of the mutant comes from the journal of a stopped run.
+
+When the matrix is incomplete, `undecided` and `inconclusive` are empty. The
+human output gives the inconclusive tests before the candidates, and
+`--from-report` keeps them.
+
 ### Removal proposal
 
 The candidates are not a set of tests that you can remove together. The
@@ -430,8 +462,9 @@ The candidates are not a set of tests that you can remove together. The
 
 The command makes the proposal in three steps:
 
-1. Each test whose name contains a `--keep` value stays. Use `--keep` for a
-   test that you keep for what it specifies, for example a negative case.
+1. Each test with kills whose name contains a `--keep` value stays, and each
+   inconclusive test with kills stays. Use `--keep` for a test that you keep
+   for what it specifies, for example a negative case.
 2. The command adds the test that kills the most mutants that no kept test
    kills. It does this again until the kept tests kill each mutant.
 3. A later pick can make an earlier pick redundant. Thus, the command removes
@@ -452,11 +485,11 @@ gives no proposal.
   tests are then the cover, and a slow test is a test to remove when the fast
   tests kill its mutants.
 
-`--weight time` needs the time of each test that it weighs. A `--keep` test is
-not weighed. When a weighed test has no time, for example a doctest, the run
-gives a warning, and the report keeps the matrix with no proposal. Then use
-`--from-report` with `--weight time` and `--keep` on that test, or with
-`--weight count`.
+`--weight time` needs the time of each test that it weighs. A `--keep` test or
+an inconclusive test is not weighed. When a weighed test has no time, for
+example a doctest, the run gives a warning, and the report keeps the matrix
+with no proposal. Then use `--from-report` with `--weight time` and `--keep` on
+that test, or with `--weight count`.
 
 `--keep` and `--weight` need `--kill-matrix` or `--from-report`. A `--keep`
 value that matches no test does not stop the run, and `unmatched_pins` gives

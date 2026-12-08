@@ -153,6 +153,17 @@ fn kill_matrix_lines(out: &mut String, matrix: &KillMatrix) {
         plural(matrix.tests.len(), "test", "tests"),
         matrix.coverage_without_kills.len(),
     );
+    if !matrix.inconclusive.is_empty() {
+        let _ = writeln!(
+            out,
+            "Inconclusive tests ({}): selected for an undecided mutant ({}), so none is a candidate and the proposal keeps each one with kills.",
+            matrix.inconclusive.len(),
+            matrix.undecided.join(", ")
+        );
+        for test in &matrix.inconclusive {
+            let _ = writeln!(out, "  {test}");
+        }
+    }
     if !matrix.candidates.is_empty() {
         let _ = writeln!(
             out,
@@ -470,6 +481,8 @@ mod tests {
                 "p::b b".to_owned(),
                 "p::b c".to_owned(),
             ],
+            undecided: Vec::new(),
+            inconclusive: Vec::new(),
             own_lines,
             proposal: None,
         }
@@ -494,6 +507,20 @@ mod tests {
                 "  p::b a (no own line)\n  p::b b (1 own line)\n  p::b c (4 own lines)\n"
             )
         );
+    }
+
+    #[test]
+    fn the_inconclusive_tests_come_before_the_candidates() {
+        let with_doubt = KillMatrix {
+            undecided: vec!["1 mutant timed out".to_owned()],
+            inconclusive: vec!["p::b d".to_owned()],
+            ..matrix(BTreeMap::new())
+        };
+        let mut out = String::new();
+        kill_matrix_lines(&mut out, &with_doubt);
+        assert!(out.contains(
+            "Inconclusive tests (1): selected for an undecided mutant (1 mutant timed out), so none is a candidate and the proposal keeps each one with kills.\n  p::b d\nRedundant test candidates (3)"
+        ));
     }
 
     #[test]
