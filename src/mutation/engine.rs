@@ -24,6 +24,7 @@ use crate::mutation::files::CrateFile;
 use crate::mutation::guard::{Guard, Scope};
 use crate::mutation::id::id_text;
 use crate::mutation::journal::Journal;
+use crate::mutation::kill_matrix;
 use crate::mutation::plan::{
     Planned, keep_rebuild_only, lines_of, rebuild_mutants, rewrites_of, schema_mutants,
 };
@@ -343,7 +344,7 @@ impl Engine<'_> {
             .map_err(|err| failure("write the test order", &err))?;
 
         let mut rows: Vec<MutantRow> = Vec::new();
-        let (schema_jobs, rebuild_jobs) = self.assign(
+        let (schema_jobs, rebuild_jobs, excluded) = self.assign(
             rows_schema,
             &schema,
             rows_rebuild,
@@ -366,7 +367,7 @@ impl Engine<'_> {
         };
         let all_jobs = (schema_jobs.clone(), rebuild_jobs.clone());
         let (mut stopped_by, resumed) = self.run_jobs(
-            (schema_jobs, rebuild_jobs),
+            (schema_jobs, rebuild_jobs, excluded),
             tiers,
             state,
             has_test,
@@ -424,16 +425,22 @@ impl Engine<'_> {
         Ok((stage, planned))
     }
 
-    /// Runs the jobs that the journal has no result for. Returns why the run
-    /// stopped and the number of results from the journal.
+    /// Runs the jobs that the journal has no result for, and gives each excluded
+    /// mutant the tests that would run with it. Returns why the run stopped and the
+    /// number of results from the journal.
     fn run_jobs(
         &self,
-        (schema_jobs, rebuild_jobs): (Vec<Job>, Vec<Job>),
+        (schema_jobs, rebuild_jobs, excluded): (Vec<Job>, Vec<Job>, Vec<Job>),
         tiers: (Option<&TierRun<'_>>, &TierRun<'_>),
         state: RunState<'_>,
         has_test: bool,
         rows: &mut [MutantRow],
     ) -> Result<(Option<StopReason>, usize), CliError> {
+        // The clean tier picks the tests; a schema mutant also takes `tiers.0` doctests.
+        for job in excluded.iter().filter(|_| self.options.kill_matrix) {
+            let extra = tiers.0.filter(|_| job.planned.row.tier == Tier::Schema);
+            rows[job.row].covering = covering_of(&self.pick(state, tiers.1, job), tiers.1, extra);
+        }
         if self.options.no_run {
             return Ok((None, 0));
         }
@@ -1210,15 +1217,15 @@ impl Engine<'_> {
         rebuild_planned: Vec<Planned>,
         rebuild_unread: &BTreeSet<u64>,
         rows: &mut Vec<MutantRow>,
-    ) -> (Vec<Job>, Vec<Job>) {
-        let mut jobs = (Vec::new(), Vec::new());
+    ) -> (Vec<Job>, Vec<Job>, Vec<Job>) {
+        let (mut jobs, mut excluded) = ((Vec::new(), Vec::new()), Vec::new());
         for planned in schema_planned {
-            self.assign_schema(planned, schema, rows, &mut jobs);
+            self.assign_schema(planned, schema, rows, &mut jobs, &mut excluded);
         }
         for planned in rebuild_planned {
-            self.assign_rebuild(planned, rebuild_unread, rows, &mut jobs.1);
+            self.assign_rebuild(planned, rebuild_unread, rows, &mut jobs.1, &mut excluded);
         }
-        jobs
+        (jobs.0, jobs.1, excluded)
     }
 
     fn assign_schema(
@@ -1227,12 +1234,15 @@ impl Engine<'_> {
         schema: &SchemaStage,
         rows: &mut Vec<MutantRow>,
         (schema_jobs, rebuild_jobs): &mut (Vec<Job>, Vec<Job>),
+        excluded: &mut Vec<Job>,
     ) {
         if self.options.no_schema {
             planned.row.tier = Tier::Rebuild;
         }
         if exclude(&self.options.exclude, &mut planned.row) {
-            rows.push(planned.row);
+            let row = rows.len();
+            rows.push(planned.row.clone());
+            excluded.push(Job { row, planned });
             return;
         }
         let row = rows.len();
@@ -1281,9 +1291,12 @@ impl Engine<'_> {
         rebuild_unread: &BTreeSet<u64>,
         rows: &mut Vec<MutantRow>,
         rebuild_jobs: &mut Vec<Job>,
+        excluded: &mut Vec<Job>,
     ) {
         if exclude(&self.options.exclude, &mut planned.row) {
-            rows.push(planned.row);
+            let row = rows.len();
+            rows.push(planned.row.clone());
+            excluded.push(Job { row, planned });
             return;
         }
         let row = rows.len();
@@ -1748,14 +1761,8 @@ impl Engine<'_> {
         // killers is not complete.
         if !self.options.kill_matrix {
             row.killers.clear();
-        } else if crate::mutation::kill_matrix::PER_TEST.contains(&row.status) {
-            let doctests: &[String] = if setup.doctests {
-                &setup.doctest_names
-            } else {
-                &[]
-            };
-            row.covering =
-                crate::mutation::kill_matrix::covering(picked.tests.as_deref(), doctests);
+        } else if kill_matrix::PER_TEST.contains(&row.status) {
+            row.covering = covering_of(picked, setup, None);
         }
         if let Some(journal) = state.journal {
             journal.record(&row);
@@ -1797,6 +1804,16 @@ fn prepare_or_error(tree: TestTree<'_>, label: &str) -> io::Result<BuildMeta> {
             tail(&text)
         ))
     })
+}
+
+/// The selected tests of one tier and optional extra doctests, as the kill matrix names them.
+fn covering_of(p: &Picked, s: &TierRun<'_>, extra: Option<&TierRun<'_>>) -> Option<Vec<String>> {
+    let docs = [Some(s), extra]
+        .into_iter()
+        .flatten()
+        .filter(|t| t.doctests)
+        .map(|t| t.doctest_names.as_slice());
+    kill_matrix::covering(p.tests.as_deref(), docs)
 }
 
 /// The source of the map, the cache and the journal of one run.

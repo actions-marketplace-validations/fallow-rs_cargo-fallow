@@ -66,8 +66,9 @@ pub struct MutantRow {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub no_line_data: bool,
     /// The tests that ran with an undecided mutant (a timeout, a runtime error, a
-    /// flaky result), as `killed_by` names them, for the kill matrix. `None` when
-    /// each nextest test ran, or the mutant comes from the journal.
+    /// flaky result), or that the coverage map selects for an excluded mutant, as
+    /// `killed_by` names them, for the kill matrix. `None` when each nextest test
+    /// ran or would run, or the mutant comes from the journal.
     #[serde(skip)]
     pub covering: Option<Vec<String>>,
     /// The read-only next steps. The tool never writes a test or changes code, so

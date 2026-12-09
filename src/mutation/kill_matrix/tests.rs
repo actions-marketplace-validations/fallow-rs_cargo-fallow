@@ -146,6 +146,23 @@ fn an_undecided_mutant_withholds_only_the_tests_that_ran_with_it() {
     }
 }
 
+/// An excluded mutant with no selected test and no doctest puts no test in
+/// doubt, so both `undecided` and `inconclusive` stay empty.
+#[test]
+fn an_excluded_mutant_with_empty_covering_leaves_no_undecided_doubt() {
+    let mut uncovered = with("m3", Status::Excluded);
+    uncovered.covering = Some(Vec::new());
+    let rows = [killed("m1", &["a", "b"]), killed("m2", &["a"]), uncovered];
+    let matrix = of(&rows, &[], WHOLE)
+        .with_proposal(&[], Weight::Count)
+        .expect("the matrix gets a proposal");
+    assert_eq!(matrix.status, MatrixStatus::Complete);
+    assert!(matrix.reasons.is_empty());
+    assert!(matrix.undecided.is_empty(), "{:?}", matrix.undecided);
+    assert!(matrix.inconclusive.is_empty(), "{:?}", matrix.inconclusive);
+    assert_eq!(matrix.candidates, ["b"]);
+}
+
 /// An inconclusive doctest with `$` in its file path matches its killer name,
 /// stays out of `candidates`, stays in `proposal.keep`, and skips `--weight time`.
 /// A zero-kill inconclusive test stays in `inconclusive`, stays out of
@@ -155,10 +172,10 @@ fn dollar_doctest_and_zero_kill_inconclusive_tests_stay_consistent_with_the_prop
     let mut timeout = with("m3", Status::Timeout);
     timeout.covering = covering(
         Some(&["p::b$zero".to_owned()]),
-        &[
+        [&[
             "src/bill$usd.rs - price".to_owned(),
             "src/lib.rs - idle_doc".to_owned(),
-        ],
+        ][..]],
     );
     let rows = [
         killed("m1", &["p::b a", "p::b b"]),
@@ -200,7 +217,7 @@ fn dollar_doctest_and_zero_kill_inconclusive_tests_stay_consistent_with_the_prop
     let mut zero_only = with("m4", Status::Timeout);
     zero_only.covering = covering(
         Some(&["p::b$zero".to_owned()]),
-        &["src/lib.rs - idle_doc".to_owned()],
+        [&["src/lib.rs - idle_doc".to_owned()][..]],
     );
     let timed_rows = [killed("m1", &["p::b a", "p::b b"]), zero_only];
     let timed_matrix = of(&timed_rows, &mapped, WHOLE)

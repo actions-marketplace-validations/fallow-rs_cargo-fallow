@@ -144,6 +144,10 @@ cargo fallow mutants --package my-crate --fail-on-survivors --exclude 3f6c1d2a9b
 - No gate counts an excluded mutant, and the score does not include it. Thus,
   the `surviving-mutants` gate passes when `--exclude` names each survivor.
 - `--list` also takes the flag, so the list shows the status that a run gives.
+- With `--kill-matrix`, an excluded mutant marks only its selected tests as
+  inconclusive when the coverage map selects a subset. The matrix stays complete
+  when no other condition makes it incomplete. See
+  [Inconclusive tests](#inconclusive-tests).
 - An id that names no mutant of the run changes nothing. Uppercase hexadecimal
   digits become lowercase. A value that is not 16 hexadecimal digits is a usage
   error.
@@ -394,9 +398,9 @@ The matrix is `incomplete` when the run cannot limit missing killer evidence to
 named tests. An incomplete matrix gives no candidate, and `reasons` tells why.
 These conditions make the matrix incomplete:
 
-- A mutant has the status `pending` or `excluded`.
-- A mutant has the status `timeout`, `runtime_error` or `flaky`, and the run
-  does not know which tests ran with it. See
+- A mutant has the status `pending`.
+- A mutant has the status `timeout`, `runtime_error`, `flaky` or `excluded`,
+  and the run does not know which tests ran or would run with it. See
   [Inconclusive tests](#inconclusive-tests).
 - A mutant is `killed`, with no test named.
 - The run held only some of the mutants of the package: `--file`, `--in-diff`
@@ -421,11 +425,12 @@ shows its own lines, for example `(no own line)` or `(3 own lines)`.
 
 ### Inconclusive tests
 
-A mutant with the status `timeout`, `runtime_error` or `flaky` has no complete
-list of killers. But a mutant runs only the tests that the coverage map selects
-for it. A test that did not run with the mutant has no kill of that mutant.
-Therefore, the mutant does not change whether such a test is a candidate. Only the
-tests that the run selected for the mutant are in doubt:
+A mutant with the status `timeout`, `runtime_error`, `flaky` or `excluded` has
+no complete list of killers. A mutant runs only the tests that the coverage map
+selects for it. An excluded mutant does not run, and the run selects its tests
+from the map in the same way. A test outside that selection has no kill of the
+mutant. Therefore, the mutant does not change whether such a test is a candidate.
+Only the selected tests are in doubt:
 
 - `undecided` gives such mutants in words, and `inconclusive` gives the tests
   that the run selected for them. These include each doctest when the doctests can run

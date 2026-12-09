@@ -932,6 +932,33 @@ fn a_test_that_the_schema_breaks_still_judges_its_mutants() {
     }
 }
 
+/// The schema build breaks `order_kept`, so an excluded mutant it reaches would
+/// run in the rebuild tier. That test stays inconclusive, and the matrix stays
+/// complete because `other_kept` does not reach the mutant.
+#[test]
+fn an_excluded_mutant_keeps_the_test_that_the_schema_breaks_in_doubt() {
+    let lib = format!(
+        "{DROP_ORDER}pub fn other() -> bool {{ true }}\n#[test]\nfn other_kept() {{ assert!(other()); }}\n"
+    );
+    let files = [("src/lib.rs", lib.as_str())];
+    let listed = run(&files, &["--list"]);
+    let id = listed.mutants()[0]["id"]
+        .as_str()
+        .expect("an id")
+        .to_owned();
+    let run = run(&files, &["--kill-matrix", "--exclude", &id]);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let matrix = &run.report["kill_matrix"];
+    assert_eq!(matrix["status"], "complete", "{matrix}");
+    let inconclusive = matrix["inconclusive"].as_array().expect("inconclusive");
+    assert!(
+        inconclusive
+            .iter()
+            .any(|t| t.as_str().is_some_and(|t| t.ends_with("order_kept"))),
+        "{matrix}"
+    );
+}
+
 /// `column!()` on the line of a site gives another value in the schema build.
 #[test]
 fn a_test_that_reads_a_column_still_judges_its_mutants() {

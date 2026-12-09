@@ -1110,13 +1110,23 @@ fn kill_matrix_records_each_killer_finds_candidates_and_respects_exclude() {
         excluded.stdout,
         excluded.stderr
     );
+    // The map gives the tests that would run with the excluded mutant: only
+    // those are in doubt, and the matrix stays complete for the rest.
     let excluded_matrix = &excluded.json()["kill_matrix"];
-    assert_eq!(excluded_matrix["status"], "incomplete");
+    assert_eq!(excluded_matrix["status"], "complete", "{excluded_matrix}");
+    assert_eq!(excluded_matrix["reasons"], Value::Array(Vec::new()));
     assert_eq!(
-        excluded_matrix["reasons"],
+        excluded_matrix["undecided"],
         serde_json::json!(["1 mutant was excluded"])
     );
-    assert_eq!(excluded_matrix["candidates"], Value::Array(Vec::new()));
+    assert_eq!(
+        excluded_matrix["inconclusive"],
+        serde_json::json!(["fixture::fixture tests::covers_both"])
+    );
+    assert_eq!(
+        excluded_matrix["candidates"],
+        serde_json::json!(["fixture::fixture tests::covers_flag_only"])
+    );
 }
 
 #[test]

@@ -2,9 +2,11 @@
 //! mutant can hold its only kill, so it is no candidate, and the proposal keeps
 //! it. A mutant runs only the tests that the coverage map selects for it, so a test
 //! that did not run with it holds none of its kills. When the run knows the tests
-//! of each such mutant, only those tests are in doubt. A mutant with each test, or
-//! one that comes from the journal, a mutant that did not run, and one excluded by
-//! `--exclude`, leave the whole matrix incomplete.
+//! of each such mutant, only those tests are in doubt. A mutant excluded by
+//! `--exclude` does not run, but the coverage map gives the tests that would run
+//! with it, so only those are in doubt too. A mutant with each test, one that comes
+//! from the journal, and a mutant that did not run, leave the whole matrix
+//! incomplete.
 
 use std::collections::BTreeSet;
 
@@ -26,8 +28,14 @@ pub const UNDECIDED: [(Status, &str, &str); 5] = [
     (Status::Excluded, "was excluded", "were excluded"),
 ];
 
-/// The statuses whose doubt the tests of the mutant bound: the mutant ran.
-pub const PER_TEST: [Status; 3] = [Status::Timeout, Status::RuntimeError, Status::Flaky];
+/// The statuses whose doubt the tests of the mutant bound: the mutant ran, or
+/// `--exclude` named it and the coverage map gives its tests.
+pub const PER_TEST: [Status; 4] = [
+    Status::Timeout,
+    Status::RuntimeError,
+    Status::Flaky,
+    Status::Excluded,
+];
 
 /// What the undecided mutants of a run leave in doubt.
 #[derive(Debug, Default)]
@@ -48,8 +56,10 @@ pub fn of(rows: &[MutantRow]) -> Doubt {
         for row in rows.iter().filter(|row| row.status == status) {
             match &row.covering {
                 Some(tests) if PER_TEST.contains(&status) => {
-                    bounded += 1;
-                    doubt.tests.extend(tests.iter().cloned());
+                    if !tests.is_empty() {
+                        bounded += 1;
+                        doubt.tests.extend(tests.iter().cloned());
+                    }
                 }
                 _ => whole += 1,
             }
@@ -86,15 +96,22 @@ pub fn passing_doctests(suite: &Suite) -> Vec<String> {
 }
 
 /// The tests selected for a mutant, as the kill matrix names them: the nextest
-/// tests of its filter and `doctests`. `None` when each nextest test ran.
-pub fn covering(tests: Option<&[String]>, doctests: &[String]) -> Option<Vec<String>> {
-    Some(
-        tests?
-            .iter()
-            .chain(doctests.iter())
-            .map(|name| name.replace('$', " "))
-            .collect(),
-    )
+/// tests of its filter and the doctests from each tier that can run them,
+/// without duplicate names. `None` when each nextest test ran.
+pub fn covering<'a>(
+    tests: Option<&[String]>,
+    doctest_tiers: impl IntoIterator<Item = &'a [String]>,
+) -> Option<Vec<String>> {
+    let mut out: Vec<String> = tests?.iter().map(|name| name.replace('$', " ")).collect();
+    for doctests in doctest_tiers {
+        for name in doctests {
+            let named = name.replace('$', " ");
+            if !out.contains(&named) {
+                out.push(named);
+            }
+        }
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -106,10 +123,35 @@ mod tests {
         let doctests = ["src/lib.rs - f".to_owned()];
         let filter = ["p::b$one".to_owned()];
         assert_eq!(
-            covering(Some(&filter), &doctests),
+            covering(Some(&filter), [&doctests[..]]),
             Some(vec!["p::b one".to_owned(), "src/lib.rs - f".to_owned()])
         );
-        assert_eq!(covering(None, &doctests), None, "each test ran");
+        assert_eq!(covering(None, [&doctests[..]]), None, "each test ran");
+    }
+
+    #[test]
+    fn covering_keeps_schema_doctests_when_clean_doctests_are_empty() {
+        let filter = ["p::b$one".to_owned()];
+        let clean: [String; 0] = [];
+        let schema = ["src/lib.rs - f".to_owned(), "src/lib.rs - g".to_owned()];
+        assert_eq!(
+            covering(Some(&filter), [&clean[..], &schema[..]]),
+            Some(vec![
+                "p::b one".to_owned(),
+                "src/lib.rs - f".to_owned(),
+                "src/lib.rs - g".to_owned(),
+            ])
+        );
+        let shared = ["src/lib.rs - f".to_owned()];
+        assert_eq!(
+            covering(Some(&filter), [&shared[..], &schema[..]]),
+            Some(vec![
+                "p::b one".to_owned(),
+                "src/lib.rs - f".to_owned(),
+                "src/lib.rs - g".to_owned(),
+            ])
+        );
+        assert_eq!(covering(None, [&clean[..], &schema[..]]), None);
     }
 
     #[test]
@@ -117,7 +159,7 @@ mod tests {
         let doctests = ["src/bill$usd.rs - price".to_owned()];
         let filter = ["p::b$one".to_owned()];
         assert_eq!(
-            covering(Some(&filter), &doctests),
+            covering(Some(&filter), [&doctests[..]]),
             Some(vec![
                 "p::b one".to_owned(),
                 "src/bill usd.rs - price".to_owned(),

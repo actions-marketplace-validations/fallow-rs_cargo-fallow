@@ -9,8 +9,9 @@
 //! A candidate requires complete evidence. A mutant has no complete list of
 //! killers when it times out, hits a runtime error, is flaky, stays pending, or
 //! is excluded by `--exclude`. When the run knows the tests of a mutant that ran
-//! (a timeout, a runtime error, a flaky result), only those tests are in doubt:
-//! they are `inconclusive` and give no candidate (`undecided.rs`). Otherwise the
+//! (a timeout, a runtime error, a flaky result), or the tests that the coverage
+//! map selects for an excluded mutant, only those tests are in doubt: they are
+//! `inconclusive` and give no candidate (`undecided.rs`). Otherwise the
 //! matrix is `incomplete` and gives no candidate, as after a partial run
 //! (`--file`, `--in-diff`, one tier, or `--test-workspace`) or an early stop,
 //! which can also miss a unique kill, and a run with `--no-retry`, which skips
