@@ -6,7 +6,10 @@
 //! to each of them, because the syntax cannot show what the tokens become.
 
 use ra_ap_parser::{LexedStr, SyntaxKind};
-use ra_ap_syntax::{NodeOrToken, SyntaxNode, T};
+use ra_ap_syntax::{
+    NodeOrToken, SyntaxNode, SyntaxToken, T,
+    ast::{self, AstToken},
+};
 use rustc_hash::FxHashMap;
 
 use crate::parse::Edition;
@@ -99,6 +102,9 @@ pub fn paths_in_tree(node: &SyntaxNode) -> Vec<TokenPath> {
     for token in &tokens {
         if token.kind() == SyntaxKind::STRING {
             paths.extend(path_in_string(token.text()));
+            if let Some(value) = string_value(token) {
+                paths.extend(captures_in_string(&value));
+            }
         }
     }
     paths
@@ -549,16 +555,174 @@ fn record_fields(pieces: &[Piece<'_>], open: usize) -> Vec<usize> {
 /// A path in a string literal, as in `#[serde(with = "a::b")]`.
 fn path_in_string(literal: &str) -> Option<TokenPath> {
     let text = literal.strip_prefix('"')?.strip_suffix('"')?;
-    let looks_like_path = !text.is_empty()
-        && text.split("::").all(|part| {
-            let mut chars = part.chars();
-            chars
-                .next()
-                .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
-                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-        });
-    looks_like_path.then(|| TokenPath {
-        segments: text.split("::").map(str::to_owned).collect(),
+    let looks_like_path = !text.is_empty() && text.split("::").all(is_identifier);
+    looks_like_path.then(|| name_path(text.split("::").map(str::to_owned).collect()))
+}
+
+/// The decoded text of a string literal token.
+fn string_value(token: &SyntaxToken) -> Option<String> {
+    ast::String::cast(token.clone())?
+        .value()
+        .ok()
+        .map(std::borrow::Cow::into_owned)
+}
+
+/// The names that a decoded format string captures, as in `format!("{name:>width$}")`:
+/// an argument that is a name, and a width or a precision `name$`. A string in the
+/// tokens of a macro or an attribute can be a format string, so each such string counts.
+fn captures_in_string(text: &str) -> Vec<TokenPath> {
+    let mut names = Vec::new();
+    let mut rest = text;
+    // `{{` is a literal brace. Each other `{` opens a format placeholder up to its `}`.
+    while let Some((_, after_open)) = rest.split_once('{') {
+        if let Some(after_escaped) = after_open.strip_prefix('{') {
+            rest = after_escaped;
+            continue;
+        }
+        rest = parse_format_placeholder(after_open, &mut names);
+    }
+    names
+        .into_iter()
+        .filter(|name| *name != "_" && is_identifier(name))
+        .map(|name| name_path(vec![name.to_owned()]))
+        .collect()
+}
+
+/// Reads one format placeholder after `{`, pushes its captured names, and
+/// returns the remaining text. When the text is not a placeholder, returns
+/// `rest` so later `{name}` placeholders stay reachable.
+fn parse_format_placeholder<'a>(rest: &'a str, names: &mut Vec<&'a str>) -> &'a str {
+    let (arg, after_arg) = take_argument(rest);
+    let after_ws = after_arg.trim_start_matches(char::is_whitespace);
+    if let Some(after_close) = after_ws.strip_prefix('}') {
+        names.extend(arg);
+        return after_close;
+    }
+    let Some(spec) = after_ws.strip_prefix(':') else {
+        return rest;
+    };
+    let Some((width, prec, after_close)) = parse_format_spec(spec) else {
+        return close_empty_spec(spec, arg, rest, names);
+    };
+    names.extend([arg, width, prec].into_iter().flatten());
+    after_close
+}
+
+/// Parses a format specification after `:` up to its closing `}`.
+/// Returns the captured width name, precision name, and remaining text.
+fn parse_format_spec(spec: &str) -> Option<(Option<&str>, Option<&str>, &str)> {
+    let s = skip_format_flags(spec);
+    let (width, s) = take_count(s);
+    let (prec, s) = take_precision(s);
+    let (tail, after_close) = s.split_once('}')?;
+    (!tail.contains('{')).then_some((width, prec, after_close))
+}
+
+/// Skips `[[fill]align][sign]['#']['0']` at the start of a format specification.
+fn skip_format_flags(spec: &str) -> &str {
+    let s = skip_fill_and_align(spec);
+    let s = s.strip_prefix(['+', '-']).unwrap_or(s);
+    let s = s.strip_prefix('#').unwrap_or(s);
+    // `0$` is positional width 0, not the zero-padding flag.
+    if s.starts_with("0$") {
+        s
+    } else {
+        s.strip_prefix('0').unwrap_or(s)
+    }
+}
+
+/// Reads an optional `.precision` (`.*`, `.integer`, `.integer$`, or `.ident$`).
+fn take_precision(text: &str) -> (Option<&str>, &str) {
+    let Some(after_dot) = text.strip_prefix('.') else {
+        return (None, text);
+    };
+    if let Some(after_star) = after_dot.strip_prefix('*') {
+        return (None, after_star);
+    }
+    take_count(after_dot)
+}
+
+/// Handles `{arg:}` when the next character was `<`, `^` or `>` and looked like
+/// a `}` fill character, as in `"{a:}<{b}"`.
+fn close_empty_spec<'a>(
+    spec: &'a str,
+    arg: Option<&'a str>,
+    rest: &'a str,
+    names: &mut Vec<&'a str>,
+) -> &'a str {
+    let Some(after_close) = spec.strip_prefix('}') else {
+        return rest;
+    };
+    names.extend(arg);
+    after_close
+}
+
+/// Skips `[[fill]align]` at the start of a format specification, where `align`
+/// is `<`, `^` or `>`.
+fn skip_fill_and_align(spec: &str) -> &str {
+    let mut chars = spec.chars();
+    let Some(first) = chars.next() else {
+        return spec;
+    };
+    if matches!(chars.next(), Some('<' | '^' | '>')) {
+        return chars.as_str();
+    }
+    if matches!(first, '<' | '^' | '>') {
+        return &spec[first.len_utf8()..];
+    }
+    spec
+}
+
+/// Reads an optional format argument (an identifier or a positional integer).
+fn take_argument(text: &str) -> (Option<&str>, &str) {
+    if let Some((ident, rest)) = take_identifier(text) {
+        return (Some(ident), rest);
+    }
+    let digits = text.trim_start_matches(|c: char| c.is_ascii_digit());
+    (None, digits)
+}
+
+/// Reads a format width or precision count (`integer`, `integer$`, or `ident$`).
+/// Returns the identifier name only for `ident$`.
+fn take_count(text: &str) -> (Option<&str>, &str) {
+    if text.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        let rest = text.trim_start_matches(|c: char| c.is_ascii_digit());
+        return (None, rest.strip_prefix('$').unwrap_or(rest));
+    }
+    if let Some((ident, rest)) = take_identifier(text)
+        && let Some(after_dollar) = rest.strip_prefix('$')
+    {
+        return (Some(ident), after_dollar);
+    }
+    (None, text)
+}
+
+/// Splits a leading identifier (`_` or alphabetic, then `_` or alphanumeric).
+fn take_identifier(text: &str) -> Option<(&str, &str)> {
+    let mut chars = text.char_indices();
+    let (_, first) = chars.next()?;
+    if first != '_' && !first.is_alphabetic() {
+        return None;
+    }
+    let end = chars
+        .find(|&(_, c)| c != '_' && !c.is_alphanumeric())
+        .map_or(text.len(), |(at, _)| at);
+    Some((&text[..end], &text[end..]))
+}
+
+/// True when `part` is a name: a letter or `_`, then letters, digits and `_`.
+fn is_identifier(part: &str) -> bool {
+    let mut chars = part.chars();
+    chars
+        .next()
+        .is_some_and(|first| first == '_' || first.is_alphabetic())
+        && chars.all(|c| c == '_' || c.is_alphanumeric())
+}
+
+/// A plain path of `segments`, from a string.
+fn name_path(segments: Vec<String>) -> TokenPath {
+    TokenPath {
+        segments,
         global: false,
         member: false,
         record: None,
@@ -567,7 +731,7 @@ fn path_in_string(literal: &str) -> Option<TokenPath> {
         defined: false,
         call: false,
         grouped: false,
-    })
+    }
 }
 
 /// The Rust code blocks of a Markdown text, as rustdoc compiles them.
@@ -847,6 +1011,62 @@ mod tests {
         );
         assert_eq!(path_in_string("\"two words\""), None);
         assert_eq!(path_in_string("\"\""), None);
+    }
+
+    #[test]
+    fn format_captures_count() {
+        // `[` and `]` stand for the braces, so that the literals here are no
+        // format strings for clippy.
+        let captures = |literal: &str| -> Vec<String> {
+            let rewritten = literal.replace('[', "{").replace(']', "}");
+            let source = format!("fn f() {{ m!({rewritten}); }}");
+            let parsed = ra_ap_syntax::SourceFile::parse(&source, Edition::Edition2024);
+            let Some(tree) = parsed
+                .syntax_node()
+                .descendants()
+                .find(|node| node.kind() == SyntaxKind::TOKEN_TREE)
+            else {
+                return Vec::new();
+            };
+            paths_in_tree(&tree)
+                .into_iter()
+                .flat_map(|path| path.segments)
+                .collect()
+        };
+        assert_eq!(captures("\"[a] [b:?] [0] []\""), ["a", "b"]);
+        assert_eq!(captures("\"[a:>w$.p$] [:1$]\""), ["a", "w", "p"]);
+        assert_eq!(captures("r#\"[a]\"#"), ["a"]);
+        assert!(captures("\"[[a]] [_] no braces\"").is_empty());
+        assert_eq!(captures("\"[[[a]]]\""), ["a"]);
+        // A `\u[..]` escape is no argument; an escaped backslash before `u` is none.
+        assert!(captures("\"\\u[e9] \\u[fe0f]\"").is_empty());
+        assert_eq!(captures("\"\\\\u[a]\""), ["a"]);
+        assert_eq!(captures("r\"\\u[a]\""), ["a"]);
+        // Non-ASCII characters before `$` do not panic, and Unicode names count.
+        assert_eq!(captures("\"[a:€5$]\""), ["a"]);
+        assert_eq!(captures("\"$\\\\[x: x ∈ ℝ$\\\\]\""), ["x"]);
+        assert_eq!(captures("\"[a:🦀<w$]\""), ["a", "w"]);
+        assert_eq!(captures("\"[a:幅$]\""), ["a", "幅"]);
+        assert_eq!(captures("\"[名前:>幅$]\""), ["名前", "幅"]);
+        // Zero-pad flag, star precision, and `{` or `}` fill keep every capture.
+        assert_eq!(
+            captures("\"[a:0w$] [b:#0w$x] [c:0$.p$] [d:00$.p$] [e:w$.*]\""),
+            ["a", "w", "b", "w", "c", "p", "d", "p", "e", "w"]
+        );
+        assert_eq!(
+            captures("\"[a:[<w$] [b:]<p$] [c:[>5] [d:]>5]\""),
+            ["a", "w", "b", "p", "c", "d"]
+        );
+        // Cooked escapes that decode to braces or join lines count too.
+        assert_eq!(captures("\"\\u[7b]a\\u[7d] \\x7bb\\x7d\""), ["a", "b"]);
+        assert_eq!(captures("\"[\n\\\n    a]\""), Vec::<String>::new());
+        assert_eq!(captures("\"[\\\n    a]\""), ["a"]);
+        // Byte strings, C strings, malformed placeholders and leading spaces give no capture.
+        assert!(captures("b\"[a]\"").is_empty());
+        assert!(captures("br#\"[a]\"#").is_empty());
+        assert!(captures("c\"[a]\"").is_empty());
+        assert!(captures("\"[ a ] [ color: red ] [unclosed\"").is_empty());
+        assert_eq!(captures("\"[a:]<[b]\""), ["a", "b"]);
     }
 
     #[test]

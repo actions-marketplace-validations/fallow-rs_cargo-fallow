@@ -119,15 +119,22 @@ fn set(rows: &[&str]) -> BTreeSet<String> {
     rows.iter().map(|row| (*row).to_owned()).collect()
 }
 
+/// `LABEL` and `WIDTH` are used only as captures in a format string,
+/// `{LABEL:>WIDTH$}`. They get `unnecessary-public`, as `local` does.
 #[test]
 fn public_items_get_the_finding_that_their_uses_allow() {
     let dir = workspace(&[
         ("app/src/main.rs", "fn main() { mid::shared(); }\n"),
         (
             "mid/src/lib.rs",
-            "pub fn shared() { local(); }\npub fn local() {}\npub fn unused() {}\n\
-             pub mod inner {\n    pub(crate) fn only_here() {}\n    pub(crate) fn wide() {}\n\
-             fn call() { only_here(); }\n}\nmod other { fn f() { crate::inner::wide(); } }\n",
+            // Split at the capture, so that no literal here is a format string for clippy.
+            concat!(
+                "pub fn shared() -> String { local(); format!(\"{",
+                "LABEL:>WIDTH$}\") }\npub fn local() {}\npub fn unused() {}\n\
+                 pub const LABEL: &str = \"x\";\npub const WIDTH: usize = 4;\n\
+                 pub mod inner {\n    pub(crate) fn only_here() {}\n    pub(crate) fn wide() {}\n\
+                 fn call() { only_here(); }\n}\nmod other { fn f() { crate::inner::wide(); } }\n",
+            ),
         ),
     ]);
     let (found, _) = findings(&dir, &[]);
@@ -136,6 +143,8 @@ fn public_items_get_the_finding_that_their_uses_allow() {
         set(&[
             "dead-public inner",
             "dead-public unused",
+            "unnecessary-public LABEL",
+            "unnecessary-public WIDTH",
             "unnecessary-public local",
             "unnecessary-restricted-visibility inner::only_here",
         ])
