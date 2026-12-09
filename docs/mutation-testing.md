@@ -659,7 +659,17 @@ The `gaps` part of the report counts the code that a run does not test:
   aborts writes no profile. A mutant that only such a child executes gets
   `no_coverage`. A child with an empty environment writes a profile under the
   default name in the working folder of the test. The command finds that file,
-  and the test then runs for each mutant.
+  and the test then runs for each mutant. A child in another working folder
+  writes the file where the command does not look, so the test has no data for
+  the lines of the child. A test that keeps `LLVM_PROFILE_FILE` in the
+  environment of the child avoids both, because the child then writes its
+  profile where the command reads it:
+
+  ```rust
+  Command::new(env!("CARGO_BIN_EXE_app"))
+      .env_clear()
+      .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|path| ("LLVM_PROFILE_FILE", path)))
+  ```
 - The coverage counters are not atomic. In theory, a race in a test with threads
   can hide an executed line. The command does not enable atomic counters.
 - Without `--test-workspace`, only the tests of the package run. The tests of a
