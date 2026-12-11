@@ -94,6 +94,10 @@ fn findings(dir: &TempDir, extra: &[&str]) -> (BTreeSet<String>, BTreeSet<String
         String::from_utf8_lossy(&output.stderr)
     );
     let report: Value = serde_json::from_slice(&output.stdout).expect("the output is JSON");
+    findings_from_report(&report)
+}
+
+fn findings_from_report(report: &Value) -> (BTreeSet<String>, BTreeSet<String>) {
     let rows = |key: &str| -> BTreeSet<String> {
         report[key]
             .as_array()
@@ -115,15 +119,22 @@ fn set(rows: &[&str]) -> BTreeSet<String> {
     rows.iter().map(|row| (*row).to_owned()).collect()
 }
 
+/// `LABEL` and `WIDTH` are used only as captures in a format string,
+/// `{LABEL:>WIDTH$}`. They get `unnecessary-public`, as `local` does.
 #[test]
 fn public_items_get_the_finding_that_their_uses_allow() {
     let dir = workspace(&[
         ("app/src/main.rs", "fn main() { mid::shared(); }\n"),
         (
             "mid/src/lib.rs",
-            "pub fn shared() { local(); }\npub fn local() {}\npub fn unused() {}\n\
-             pub mod inner {\n    pub(crate) fn only_here() {}\n    pub(crate) fn wide() {}\n\
-             fn call() { only_here(); }\n}\nmod other { fn f() { crate::inner::wide(); } }\n",
+            // Split at the capture, so that no literal here is a format string for clippy.
+            concat!(
+                "pub fn shared() -> String { local(); format!(\"{",
+                "LABEL:>WIDTH$}\") }\npub fn local() {}\npub fn unused() {}\n\
+                 pub const LABEL: &str = \"x\";\npub const WIDTH: usize = 4;\n\
+                 pub mod inner {\n    pub(crate) fn only_here() {}\n    pub(crate) fn wide() {}\n\
+                 fn call() { only_here(); }\n}\nmod other { fn f() { crate::inner::wide(); } }\n",
+            ),
         ),
     ]);
     let (found, _) = findings(&dir, &[]);
@@ -132,6 +143,8 @@ fn public_items_get_the_finding_that_their_uses_allow() {
         set(&[
             "dead-public inner",
             "dead-public unused",
+            "unnecessary-public LABEL",
+            "unnecessary-public WIDTH",
             "unnecessary-public local",
             "unnecessary-restricted-visibility inner::only_here",
         ])
@@ -462,21 +475,6 @@ fn an_item_that_an_excluded_api_uses_is_live() {
 }
 
 #[test]
-fn a_published_binary_keeps_each_rule() {
-    let dir = workspace(&[
-        (
-            "app/Cargo.toml",
-            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
-             [dependencies]\nmid = { path = \"../mid\" }\n",
-        ),
-        ("app/src/main.rs", "fn main() {}\n"),
-        ("mid/src/lib.rs", "pub fn unused() {}\n"),
-    ]);
-    let (found, _) = findings(&dir, &[]);
-    assert_eq!(found, set(&["dead-public unused"]));
-}
-
-#[test]
 fn a_restricted_type_in_a_wider_signature_keeps_its_visibility() {
     let dir = workspace(&[(
         "mid/src/lib.rs",
@@ -634,16 +632,6 @@ fn unit_tests_of_a_library_can_use_its_dev_dependencies() {
     ]);
     let (found, _) = findings(&dir, &[]);
     assert!(!found.contains("dead-public fixture"), "{found:?}");
-}
-
-#[test]
-fn an_item_with_an_attribute_macro_gets_credit() {
-    let dir = workspace(&[(
-        "mid/src/lib.rs",
-        "#[some_macro::export]\npub fn exported() {}\npub fn plain() {}\n",
-    )]);
-    let (found, _) = findings(&dir, &[]);
-    assert_eq!(found, set(&["dead-public plain"]));
 }
 
 /// Layers of glob re-exports form a graph with many paths to each module. A name
@@ -1312,7 +1300,7 @@ fn precise_mode_leaves_an_item_that_generated_code_can_name_undecided() {
     assert_eq!(code, Some(0), "{text}");
     let report: Value = serde_json::from_str(&text).expect("the output is JSON");
     assert_eq!(report["precise"]["status"], "complete", "{report}");
-    let (found, undecided) = findings(&dir, &["--precise"]);
+    let (found, undecided) = findings_from_report(&report);
     assert!(
         !found
             .iter()

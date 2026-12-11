@@ -13,7 +13,10 @@ use std::sync::{Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
+use crate::mutation::cache::parts_hash;
+use crate::mutation::engine::CachedTree;
 use crate::mutation::report::MutantRow;
+use crate::mutation::run::Options;
 use crate::mutation::status::{Status, Tier};
 use crate::render;
 
@@ -25,6 +28,10 @@ struct Entry {
     status: Status,
     reason: Option<String>,
     killed_by: Option<String>,
+    /// Each killer of a `--kill-matrix` run. A journal from before the field has
+    /// none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    killers: Vec<String>,
     retried: bool,
     duration_ms: u64,
     tests_run: u64,
@@ -40,6 +47,7 @@ impl Entry {
             status: row.status,
             reason: row.reason.clone(),
             killed_by: row.killed_by.clone(),
+            killers: row.killers.clone(),
             retried: row.retried,
             duration_ms: row.duration_ms,
             tests_run: row.tests_run,
@@ -49,9 +57,13 @@ impl Entry {
     }
 
     /// A `runtime_error` can come from the state of the machine, for example a
-    /// guard kill at low memory, so that mutant runs again.
+    /// guard kill at low memory, so that mutant runs again. `pending` and
+    /// `excluded` have no test result.
     const fn is_final(&self) -> bool {
-        !matches!(self.status, Status::RuntimeError | Status::Pending)
+        !matches!(
+            self.status,
+            Status::RuntimeError | Status::Pending | Status::Excluded
+        )
     }
 }
 
@@ -62,7 +74,40 @@ pub struct Journal {
     done: BTreeMap<String, Entry>,
 }
 
+/// The hash key of the journal for this source tree and these options.
+pub fn key(tree_key: u64, options: &Options) -> u64 {
+    let setup = format!(
+        "{}|{}|{:?}|{}|{}|{}|{}|{:?}|{}|{}|{}",
+        tree_key,
+        options.test_workspace,
+        options.tier,
+        options.no_schema,
+        options.doctests,
+        options.retry,
+        options.selection,
+        options.timeout,
+        options.memory_limit_mib,
+        options.low_memory_percent,
+        options.kill_matrix,
+    );
+    parts_hash(&[&setup])
+}
+
 impl Journal {
+    /// Opens the journal of this source and these options. A journal that does not
+    /// open only costs time after a stop, so the run continues without it.
+    pub fn open_for(cached: Option<&CachedTree>, options: &Options) -> Option<Self> {
+        let cached = cached?;
+        let path = cached.cache.journal_path(key(cached.key, options));
+        match Self::open(&path) {
+            Ok(journal) => Some(journal),
+            Err(err) => {
+                render::warn(&format!("cannot open the journal: {err}"));
+                None
+            }
+        }
+    }
+
     /// Opens the journal and reads the results of an earlier run. A line with
     /// another shape does not count.
     pub fn open(path: &Path) -> io::Result<Self> {
@@ -98,6 +143,7 @@ impl Journal {
         row.status = entry.status;
         row.reason.clone_from(&entry.reason);
         row.killed_by.clone_from(&entry.killed_by);
+        row.killers.clone_from(&entry.killers);
         row.retried = entry.retried;
         row.duration_ms = entry.duration_ms;
         row.tests_run = entry.tests_run;
@@ -146,6 +192,7 @@ mod tests {
             status: Status::Pending,
             reason: None,
             killed_by: None,
+            killers: Vec::new(),
             retried: false,
             removed_from_schema: false,
             under_cfg: false,
@@ -153,6 +200,7 @@ mod tests {
             tests_run: 0,
             doctests_run: 0,
             no_line_data: false,
+            covering: None,
             actions: Vec::new(),
         }
     }
@@ -178,6 +226,7 @@ mod tests {
         let mut done = row("a", Tier::Schema);
         done.status = Status::Killed;
         done.killed_by = Some("t".to_owned());
+        done.killers = vec!["t".to_owned(), "u".to_owned()];
         done.tests_run = 3;
         open(&path).record(&done);
         let journal = open(&path);
@@ -185,8 +234,21 @@ mod tests {
         assert!(journal.restore(&mut restored));
         assert_eq!(restored.status, Status::Killed);
         assert_eq!(restored.killed_by.as_deref(), Some("t"));
+        assert_eq!(restored.killers, ["t", "u"]);
         assert_eq!(restored.tests_run, 3);
         assert!(!journal.restore(&mut row("b", Tier::Schema)));
+
+        // A resumed undecided mutant has no covering list, so the matrix falls
+        // back to incomplete rather than dropping doubt.
+        let mut timed_out = row("c", Tier::Schema);
+        timed_out.status = Status::Timeout;
+        timed_out.covering = Some(vec!["t".to_owned()]);
+        open(&path).record(&timed_out);
+        let journal = open(&path);
+        let mut restored_timeout = row("c", Tier::Schema);
+        assert!(journal.restore(&mut restored_timeout));
+        assert_eq!(restored_timeout.status, Status::Timeout);
+        assert_eq!(restored_timeout.covering, None);
     }
 
     #[test]
@@ -199,9 +261,13 @@ mod tests {
         let mut error = row("b", Tier::Schema);
         error.status = Status::RuntimeError;
         journal.record(&error);
+        let mut excluded = row("c", Tier::Schema);
+        excluded.status = Status::Excluded;
+        journal.record(&excluded);
         let journal = open(&path);
         assert!(!journal.restore(&mut row("a", Tier::Rebuild)));
         assert!(!journal.restore(&mut row("b", Tier::Schema)));
+        assert!(!journal.restore(&mut row("c", Tier::Schema)));
     }
 
     #[test]
@@ -230,5 +296,50 @@ mod tests {
         let journal = open(&path);
         journal.finish();
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn kill_matrix_uses_its_own_journal_key() {
+        let base = Options {
+            manifest_path: None,
+            cargo_flags: Vec::new(),
+            package: None,
+            work_dir: None,
+            tier: crate::mutation::run::TierChoice::All,
+            jobs: 1,
+            memory_limit_mib: 4096,
+            low_memory_percent: 25,
+            memory_guard: true,
+            timeout: None,
+            time_budget: None,
+            max_mutants: None,
+            retry: true,
+            kill_matrix: false,
+            keep: Vec::new(),
+            weight: None,
+            from_report: None,
+            doctests: true,
+            no_schema: false,
+            selection: true,
+            cache: true,
+            no_run: false,
+            keep_work_dir: false,
+            test_workspace: false,
+            files: Vec::new(),
+            exclude: Vec::new(),
+            in_diff: None,
+            fail_on_survivors: false,
+            inspect: None,
+            no_build: false,
+            list: false,
+            format: crate::cli::Format::Human,
+            quiet: false,
+        };
+        let matrix = Options {
+            kill_matrix: true,
+            ..base.clone()
+        };
+        assert_ne!(key(42, &base), key(42, &matrix));
+        assert_eq!(key(42, &base), key(42, &base));
     }
 }

@@ -3676,6 +3676,87 @@
       ],
       "description": "One place of a clone."
     },
+    "KillMatrix": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "$ref": "#/$defs/MatrixStatus",
+          "description": "Whether the matrix has the evidence for candidates."
+        },
+        "reasons": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Why the matrix is incomplete. Empty when it is complete."
+        },
+        "tests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MatrixTest"
+          },
+          "description": "Each test that kills a mutant, sorted by name."
+        },
+        "coverage_without_kills": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The tests with coverage data in the map and no kill, sorted by name. No kill\ndoes not prove that a test has no assert."
+        },
+        "candidates": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The tests with kills and no unique kill, sorted by name, the inconclusive\ntests left out. Empty when the matrix is incomplete."
+        },
+        "undecided": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The mutants with no complete list of killers whose tests the run knows, in\nwords. Their tests are `inconclusive`. Empty when the matrix is incomplete."
+        },
+        "inconclusive": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The tests selected for an `undecided` mutant, sorted by name. None is a\ncandidate, and the proposal keeps each one with kills. Empty when the\nmatrix is incomplete."
+        },
+        "own_lines": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "description": "The own lines of each mapped test, named as in `killed_by`. Each count is\nthe lines that only this test executes, outside test code. Empty when the\nrun has no coverage map. A run with `--file` or `--in-diff` counts only\nits files.",
+          "default": {}
+        },
+        "proposal": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Proposal"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The tests to keep and the tests to remove together. Absent when the matrix is\nincomplete, or when `--weight time` refuses a weighed test with no time."
+        }
+      },
+      "required": [
+        "status",
+        "reasons",
+        "tests",
+        "coverage_without_kills",
+        "candidates",
+        "own_lines"
+      ],
+      "description": "The kill matrix of a run."
+    },
     "LargeFile": {
       "type": "object",
       "properties": {
@@ -3805,6 +3886,59 @@
         }
       ],
       "description": "Where the coverage map of a run comes from."
+    },
+    "MatrixStatus": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "complete",
+          "description": "The matrix has complete evidence for each test that is not in `inconclusive`."
+        },
+        {
+          "type": "string",
+          "const": "incomplete",
+          "description": "Some scope limit or mutant with unknown tests withholds candidates and the\nproposal."
+        }
+      ],
+      "description": "Whether the matrix has the evidence for candidates."
+    },
+    "MatrixTest": {
+      "type": "object",
+      "properties": {
+        "test": {
+          "type": "string",
+          "description": "The test, as `killed_by` names it."
+        },
+        "kills": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The ids of the mutants that the test kills."
+        },
+        "unique_kills": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The ids of the mutants that only this test kills."
+        },
+        "time_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "description": "The time of the test in the nextest run with no mutant, in milliseconds.\nAbsent for a doctest, and in a report of a run before the field."
+        }
+      },
+      "required": [
+        "test",
+        "kills",
+        "unique_kills"
+      ],
+      "description": "The kills of one test."
     },
     "Member": {
       "type": "object",
@@ -4026,6 +4160,13 @@
           ],
           "description": "The first test that failed."
         },
+        "killers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Each test that kills the mutant. Only a `--kill-matrix` run fills it: a run\nwithout the flag stops at the first failure."
+        },
         "retried": {
           "type": "boolean",
           "description": "True when the mutant got a second run."
@@ -4213,6 +4354,17 @@
           "$ref": "#/$defs/GuardInfo",
           "description": "The memory guard."
         },
+        "kill_matrix": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KillMatrix"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The kill matrix of a `--kill-matrix` run."
+        },
         "mutants": {
           "type": "array",
           "items": {
@@ -4301,6 +4453,12 @@
           "minimum": 0,
           "description": "See [`Status::Pending`]."
         },
+        "excluded": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "description": "See [`Status::Excluded`]."
+        },
         "score": {
           "type": [
             "number",
@@ -4320,6 +4478,7 @@
         "compile_error",
         "runtime_error",
         "pending",
+        "excluded",
         "score"
       ],
       "description": "The count of each status."
@@ -4517,6 +4676,60 @@
       ],
       "description": "The result of the mode in the report."
     },
+    "Proposal": {
+      "type": "object",
+      "properties": {
+        "weight": {
+          "$ref": "#/$defs/Weight",
+          "description": "What the cover weighs. Absent for `count`."
+        },
+        "keep": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The tests with kills that the proposal keeps, sorted by name."
+        },
+        "remove": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Removal"
+          },
+          "description": "The tests with kills that the proposal removes, sorted by name."
+        },
+        "unmatched_pins": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The `--keep` values that match no test with kills."
+        },
+        "keep_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "description": "The baseline time of the kept tests together, in milliseconds. Absent when\na kept test has no time, or none is kept."
+        },
+        "remove_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "description": "The baseline time of the tests to remove together, in milliseconds. Absent\nwhen a test to remove has no time, or none is removed."
+        }
+      },
+      "required": [
+        "keep",
+        "remove",
+        "unmatched_pins"
+      ],
+      "description": "The tests to keep and the tests to remove together."
+    },
     "Range": {
       "type": "object",
       "properties": {
@@ -4579,6 +4792,27 @@
         "probe_verified"
       ],
       "description": "The rebuild part of the report."
+    },
+    "Removal": {
+      "type": "object",
+      "properties": {
+        "test": {
+          "type": "string",
+          "description": "The test, as `killed_by` names it."
+        },
+        "covered_by": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The kept tests that kill the mutants of this test, sorted by name."
+        }
+      },
+      "required": [
+        "test",
+        "covered_by"
+      ],
+      "description": "One test that the proposal removes."
     },
     "RemovedMutant": {
       "type": "object",
@@ -5738,6 +5972,11 @@
           "type": "string",
           "const": "pending",
           "description": "The run stopped before this mutant, or the command ran no mutant."
+        },
+        {
+          "type": "string",
+          "const": "excluded",
+          "description": "`--exclude` names the id: the mutant does not run and counts for no gate."
         }
       ],
       "description": "The status of one mutant."
@@ -6578,6 +6817,21 @@
         "items"
       ],
       "description": "The trace of one item path. The field order is the wire order."
+    },
+    "Weight": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "count",
+          "description": "The mutants that a test kills and no kept test kills."
+        },
+        {
+          "type": "string",
+          "const": "time",
+          "description": "Those mutants per millisecond of the baseline time of the test."
+        }
+      ],
+      "description": "What the cover of the proposal weighs."
     },
     "WorkspaceSummary": {
       "type": "object",

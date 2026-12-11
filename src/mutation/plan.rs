@@ -187,6 +187,7 @@ fn row(file: &CrateFile, input: &RowInput<'_>) -> MutantRow {
         status: Status::Pending,
         reason: None,
         killed_by: None,
+        killers: Vec::new(),
         retried: false,
         removed_from_schema: false,
         under_cfg: file.under_cfg || input.under_cfg,
@@ -194,6 +195,7 @@ fn row(file: &CrateFile, input: &RowInput<'_>) -> MutantRow {
         tests_run: 0,
         doctests_run: 0,
         no_line_data: false,
+        covering: None,
         actions: Vec::new(),
     }
 }
@@ -209,8 +211,16 @@ fn line_and_column(text: &str, offset: usize) -> (usize, usize) {
 
 /// The first and the last line of a range of the original text.
 pub fn lines_of(text: &str, range: &Range<usize>) -> LineRange {
-    let (first, _) = line_and_column(text, range.start);
-    let (last, _) = line_and_column(text, range.end.saturating_sub(1).max(range.start));
+    let mut start = range.start.min(text.len());
+    while !text.is_char_boundary(start) {
+        start -= 1;
+    }
+    let mut end = range.end.saturating_sub(1).max(start).min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let (first, _) = line_and_column(text, start);
+    let (last, _) = line_and_column(text, end);
     let line = |value: usize| u32::try_from(value).unwrap_or(u32::MAX);
     (line(first), line(last))
 }
@@ -264,6 +274,14 @@ mod tests {
         // The newline at the end of a range is still on the line of the range.
         assert_eq!(lines_of(text, &(2..6)), (2, 2));
         assert_eq!(lines_of(text, &(2..2)), (2, 2));
+    }
+
+    #[test]
+    fn lines_of_handles_a_range_ending_with_a_multibyte_char() {
+        let text = "a\ncafé";
+        assert_eq!(lines_of(text, &(2..text.len())), (2, 2));
+        let single = "é";
+        assert_eq!(lines_of(single, &(0..single.len())), (1, 1));
     }
 
     #[test]

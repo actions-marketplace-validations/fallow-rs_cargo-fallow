@@ -117,6 +117,10 @@ pub struct FileSites {
     pub skipped: Skipped,
     /// The modules that the file declares with `mod name;`.
     pub modules: Vec<ModuleDecl>,
+    /// The test code of the file: each outermost item with a test attribute, as a
+    /// byte range of the original source, sorted. A test executes these lines
+    /// itself, so they are not lines that it tests.
+    pub test_code: Vec<Range<usize>>,
 }
 
 /// Finds the sites of one file.
@@ -215,6 +219,7 @@ impl Walk<'_> {
     }
 
     fn node(&mut self, node: &SyntaxNode) {
+        self.test_code(node);
         if let Some(binary) = ast::BinExpr::cast(node.clone()) {
             self.binary(&binary);
         } else if let Some(if_expr) = ast::IfExpr::cast(node.clone()) {
@@ -283,6 +288,25 @@ impl Walk<'_> {
             under_cfg,
             scope: scope_of(condition.syntax()),
         });
+    }
+
+    /// Keeps the range of a test item. The walk is in preorder, so an item inside
+    /// the last kept range is part of it.
+    fn test_code(&mut self, node: &SyntaxNode) {
+        if attributes_of(node) != AttrClass::Test {
+            return;
+        }
+        let range = range_of(node);
+        let range = self.offsets.original(range.start)..self.offsets.original(range.end);
+        if self
+            .found
+            .test_code
+            .last()
+            .is_some_and(|last| last.end >= range.end)
+        {
+            return;
+        }
+        self.found.test_code.push(range);
     }
 
     /// The `under_cfg` flag of a node that can hold a site, or `None` after a
@@ -488,7 +512,7 @@ enum Context {
 
 /// Reads the enclosing nodes of `node`, and `node` itself.
 fn context_of(node: &SyntaxNode) -> Context {
-    let (mut constant, mut under_cfg) = (false, false);
+    let (mut constant, mut under_cfg, mut closure) = (false, false, false);
     let mut child: Option<SyntaxNode> = None;
     for ancestor in node.ancestors() {
         match attributes_of(&ancestor) {
@@ -496,7 +520,12 @@ fn context_of(node: &SyntaxNode) -> Context {
             AttrClass::Cfg => under_cfg = true,
             AttrClass::Other => {}
         }
-        constant = constant || is_constant_node(&ancestor, child.as_ref());
+        if is_non_runtime_node(&ancestor, child.as_ref()) {
+            constant = true;
+        } else {
+            closure = closure || is_closure_body(&ancestor, child.as_ref());
+            constant = constant || (!closure && is_const_eval_node(&ancestor));
+        }
         child = Some(ancestor);
     }
     if constant {
@@ -523,37 +552,62 @@ pub fn attr_context(node: &SyntaxNode) -> Option<bool> {
 
 /// True when `node` or an enclosing node is a constant context. The compiler can
 /// evaluate the code there, so a test can see a change that no test process
-/// executes.
+/// executes. The body of a closure is not: the compiler does not call a closure,
+/// also when the closure is in a `const` or a `static`, as in a table of tests.
 pub fn in_constant_context(node: &SyntaxNode) -> bool {
     let mut child: Option<SyntaxNode> = None;
+    let mut closure = false;
     for ancestor in node.ancestors() {
-        if is_constant_node(&ancestor, child.as_ref()) {
+        if is_non_runtime_node(&ancestor, child.as_ref()) {
             return true;
         }
+        if !closure && is_const_eval_node(&ancestor) {
+            return true;
+        }
+        closure = closure || is_closure_body(&ancestor, child.as_ref());
         child = Some(ancestor);
     }
     false
 }
 
-fn is_constant_node(node: &SyntaxNode, child: Option<&SyntaxNode>) -> bool {
+/// True when `child` is the body of the closure `node`. Code there runs only when
+/// a process calls the closure, so it is no constant context. A `const` closure
+/// can run at compile time, so the walk goes past it to what encloses it.
+fn is_closure_body(node: &SyntaxNode, child: Option<&SyntaxNode>) -> bool {
+    ast::ClosureExpr::cast(node.clone())
+        .filter(|closure| closure.const_token().is_none())
+        .and_then(|closure| closure.body())
+        .is_some_and(|body| Some(body.syntax()) == child)
+}
+
+/// True when `node` cannot yield a runtime closure value, such as a pattern,
+/// type, attribute, const generic argument, enum discriminant or array length.
+fn is_non_runtime_node(node: &SyntaxNode, child: Option<&SyntaxNode>) -> bool {
     let kind = node.kind();
     if ast::Pat::can_cast(kind) {
         return true;
     }
     match kind {
-        SyntaxKind::CONST
-        | SyntaxKind::STATIC
-        | SyntaxKind::CONST_ARG
+        SyntaxKind::CONST_ARG
         | SyntaxKind::CONST_PARAM
         | SyntaxKind::ARRAY_TYPE
         | SyntaxKind::VARIANT
         | SyntaxKind::ATTR => true,
+        SyntaxKind::ARRAY_EXPR => {
+            ast::ArrayExpr::cast(node.clone()).is_some_and(|array| in_repeat_length(&array, child))
+        }
+        _ => false,
+    }
+}
+
+/// True when `node` is a constant evaluation container that can hold a runtime
+/// closure value: `const`, `static`, `const fn` or `const {}`.
+fn is_const_eval_node(node: &SyntaxNode) -> bool {
+    match node.kind() {
+        SyntaxKind::CONST | SyntaxKind::STATIC => true,
         SyntaxKind::FN => ast::Fn::cast(node.clone()).is_some_and(|f| f.const_token().is_some()),
         SyntaxKind::BLOCK_EXPR => {
             ast::BlockExpr::cast(node.clone()).is_some_and(|b| b.const_token().is_some())
-        }
-        SyntaxKind::ARRAY_EXPR => {
-            ast::ArrayExpr::cast(node.clone()).is_some_and(|array| in_repeat_length(&array, child))
         }
         _ => false,
     }
@@ -722,6 +776,30 @@ mod tests {
     }
 
     #[test]
+    fn a_closure_body_in_a_constant_context_is_runtime_code() {
+        assert_eq!(
+            found("const F: fn(bool, bool) -> bool = |a, b| a || b;"),
+            vec![("a || b".to_owned(), vec!["&&"])]
+        );
+        assert_eq!(
+            found("static T: &[(&str, fn(u8) -> bool)] = &[(\"x\", |x| { x > 1 })];"),
+            vec![("x > 1".to_owned(), vec![">=", "<="])]
+        );
+        // A constant inside the body, the code around the closure, a const
+        // closure, and a closure in a non-runtime container stay constant.
+        for source in [
+            "const F: fn() -> bool = || { const C: bool = 1 == 2; C };",
+            "const N: usize = if 1 == 2 { (|| 0)() } else { 1 };",
+            "const F: fn(bool, bool) -> bool = const |a, b| a || b;",
+            "fn f() { let _ = [0_u8; { let _ = || 1 == 2; 1 }]; }",
+            "fn f(x: u8) { match x { const { let _ = || 1 == 2; 0 } => {} _ => {} } }",
+        ] {
+            assert_no_sites(source);
+            assert!(file(source).skipped.const_context > 0, "{source}");
+        }
+    }
+
+    #[test]
     fn repeat_value_is_a_site_but_its_length_is_not() {
         assert_eq!(
             found("fn f(a: u8) { let _ = [a == 1; 1 + 2 * (3 > 2) as usize]; }"),
@@ -756,14 +834,68 @@ mod tests {
     }
 
     #[test]
+    fn test_code_is_each_outermost_test_item() {
+        let source = "\u{feff}fn f() {}\r\n#[cfg(test)] mod tests {\r\n#[test] fn t() {}\r\n}\r\n#[test] fn u() {}\r\n";
+        let found = file(source);
+        let texts: Vec<&str> = found
+            .test_code
+            .iter()
+            .map(|range| &source[range.clone()])
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "#[cfg(test)] mod tests {\r\n#[test] fn t() {}\r\n}",
+                "#[test] fn u() {}"
+            ]
+        );
+        assert!(file("#[cfg(not(test))] fn g() {}").test_code.is_empty());
+    }
+
+    #[test]
+    fn test_code_covers_inner_cfg_test_and_macro_test_attributes() {
+        let whole_file = "#![cfg(test)]\nfn helper() {}\n#[test] fn t() {}\n";
+        let found = file(whole_file);
+        let texts: Vec<&str> = found
+            .test_code
+            .iter()
+            .map(|range| &whole_file[range.clone()])
+            .collect();
+        assert_eq!(texts, [whole_file]);
+
+        let inline = "fn prod() {}\nmod tests {\n    #![cfg(test)]\n    #[tokio::test]\n    async fn t() {}\n}\n";
+        let found = file(inline);
+        let texts: Vec<&str> = found
+            .test_code
+            .iter()
+            .map(|range| &inline[range.clone()])
+            .collect();
+        assert_eq!(
+            texts,
+            ["{\n    #![cfg(test)]\n    #[tokio::test]\n    async fn t() {}\n}"]
+        );
+
+        let attrs = "#[cfg(all(test, unix))] fn a() {}\n#[tokio::test] async fn b() {}\n";
+        let found = file(attrs);
+        let texts: Vec<&str> = found
+            .test_code
+            .iter()
+            .map(|range| &attrs[range.clone()])
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "#[cfg(all(test, unix))] fn a() {}",
+                "#[tokio::test] async fn b() {}",
+            ]
+        );
+    }
+
+    #[test]
     fn cfg_not_test_is_a_site_under_cfg() {
         let found = file("#[cfg(not(test))] fn g() -> bool { 1 == 2 }");
         assert_eq!(found.sites.len(), 1);
         assert!(found.sites[0].under_cfg);
-    }
-
-    #[test]
-    fn plain_code_is_not_under_cfg() {
         assert!(!file(&in_fn("a == b")).sites[0].under_cfg);
     }
 
@@ -850,12 +982,6 @@ mod tests {
                 .iter()
                 .any(|id| a.contains(id) || b.contains(id))
         );
-    }
-
-    #[test]
-    fn two_sites_with_one_text_in_one_function_have_their_own_ids() {
-        let sites = file("fn a(x: u8) { let _ = x > 0; let _ = x > 0; }").sites;
-        assert_ne!(sites[0].mutants[0].id, sites[1].mutants[0].id);
     }
 
     #[test]

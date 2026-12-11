@@ -3,7 +3,7 @@
 
 use crate::error::CliError;
 use crate::mutation::coverage::CoverageMap;
-use crate::mutation::engine::{Engine, Stages, selection_info, sort_rows};
+use crate::mutation::engine::{Engine, Stages, sort_rows};
 use crate::mutation::plan::{rebuild_mutants, schema_mutants};
 use crate::mutation::report::{Baseline, MapSource, MutantRow, RebuildInfo, SchemaInfo};
 use crate::mutation::selection::Selector;
@@ -22,9 +22,10 @@ impl Engine<'_> {
             .and_then(|cached| cached.cache.read_map(cached.key)))
     }
 
-    /// Each mutant of this run with the status `pending`, in the order of a report.
-    /// A rebuild mutant is a candidate: a run can find that no build reads it. A
-    /// map in the cache fills only the selection part.
+    /// Each mutant of this run with the status `pending`, or `excluded` when
+    /// `--exclude` names its id, in the order of a report. A rebuild mutant is a
+    /// candidate: a run can find that no build reads it. A map in the cache fills
+    /// only the selection part.
     pub fn list(&self) -> Result<(Vec<MutantRow>, Stages), CliError> {
         let (rewrites, rewrites_outside_diff) = self.find_rewrites();
         let schema = if self.options.tier.has_schema() {
@@ -36,7 +37,11 @@ impl Engine<'_> {
         let mut rows: Vec<MutantRow> = schema
             .iter()
             .chain(&rebuild)
-            .map(|planned| planned.row.clone())
+            .map(|planned| {
+                let mut row = planned.row.clone();
+                crate::mutation::report::exclude(&self.options.exclude, &mut row);
+                row
+            })
             .collect();
         sort_rows(&mut rows);
         let selector = self.cached_map()?.map(Selector::new);
@@ -45,7 +50,7 @@ impl Engine<'_> {
         } else {
             MapSource::None
         };
-        let selection = selection_info(source, 0, selector.as_ref(), 0, &rows);
+        let selection = self.selection_info(source, 0, selector.as_ref(), 0, &rows);
         let stages = Stages {
             baseline: Baseline::default(),
             schema: SchemaInfo {
@@ -64,5 +69,130 @@ impl Engine<'_> {
             workspace: None,
         };
         Ok((rows, stages))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::RwLock;
+    use std::time::Instant;
+
+    use crate::cli::Format;
+    use crate::mutation::coverage::CoverageMap;
+    use crate::mutation::engine::Engine;
+    use crate::mutation::files::CrateFile;
+    use crate::mutation::guard::Guard;
+    use crate::mutation::report::MapSource;
+    use crate::mutation::run::{Options, TierChoice};
+    use crate::mutation::selection::Selector;
+    use crate::mutation::sites::find_sites;
+    use crate::mutation::workdir::WorkDirs;
+    use crate::parse::Edition;
+
+    fn crate_file(path: &str, source: &str) -> CrateFile {
+        let Ok(found) = find_sites(source, Edition::Edition2021, path) else {
+            panic!("the source must parse");
+        };
+        CrateFile {
+            path: path.to_owned(),
+            original: source.to_owned(),
+            edition: Edition::Edition2021,
+            found,
+            is_root: false,
+            under_cfg: false,
+        }
+    }
+
+    #[test]
+    fn narrow_file_scope_limits_own_lines_with_a_cached_full_map() {
+        let Ok(dir) = tempfile::tempdir() else {
+            panic!("a temporary directory");
+        };
+        let Ok(dirs) = WorkDirs::create(None, false, dir.path()) else {
+            panic!("create work dirs");
+        };
+        let files = [
+            crate_file("src/a.rs", "fn a() -> u8 {\n    1\n}\n"),
+            crate_file("src/b.rs", "fn b() -> u8 {\n    2\n}\n"),
+        ];
+        let Ok(map) = serde_json::from_str::<CoverageMap>(
+            r#"{
+                "format": 2,
+                "tests": ["p::p$one", "p::p$two"],
+                "unmapped": [],
+                "fail_alone": [],
+                "files": {
+                    "src/a.rs": {"known": [[1, 2]], "hits": {"0": [[1, 2]], "1": [[1, 1]]}},
+                    "src/b.rs": {"known": [[1, 2]], "hits": {"0": [[1, 2]]}}
+                }
+            }"#,
+        ) else {
+            panic!("valid map json");
+        };
+        let selector = Selector::new(map);
+        let guard = Guard::disabled();
+        let mut options = Options {
+            manifest_path: None,
+            cargo_flags: Vec::new(),
+            package: None,
+            work_dir: None,
+            tier: TierChoice::All,
+            jobs: 1,
+            memory_limit_mib: 0,
+            low_memory_percent: 0,
+            memory_guard: false,
+            timeout: None,
+            time_budget: None,
+            max_mutants: None,
+            retry: true,
+            kill_matrix: true,
+            keep: Vec::new(),
+            weight: None,
+            from_report: None,
+            doctests: false,
+            no_schema: false,
+            selection: true,
+            cache: true,
+            no_run: false,
+            keep_work_dir: false,
+            test_workspace: false,
+            files: vec!["src/a.rs".to_owned()],
+            exclude: Vec::new(),
+            in_diff: None,
+            fail_on_survivors: false,
+            inspect: None,
+            no_build: false,
+            list: true,
+            format: Format::Json,
+            quiet: true,
+        };
+        let selection = |opts: &Options| {
+            let engine = Engine {
+                options: opts,
+                guard: &guard,
+                dirs: &dirs,
+                package_dir: PathBuf::new(),
+                files: &files,
+                start: Instant::now(),
+                target_dir: dir.path().to_path_buf(),
+                package: "p".to_owned(),
+                changed: None,
+                select: Vec::new(),
+                alone: RwLock::new(()),
+            };
+            engine.selection_info(MapSource::Cached, 0, Some(&selector), 0, &[])
+        };
+        let narrowed = selection(&options);
+        assert_eq!(
+            narrowed.own_lines,
+            [("p::p one".to_owned(), 1), ("p::p two".to_owned(), 0)].into()
+        );
+        options.files.clear();
+        let full = selection(&options);
+        assert_eq!(
+            full.own_lines,
+            [("p::p one".to_owned(), 3), ("p::p two".to_owned(), 0)].into()
+        );
     }
 }

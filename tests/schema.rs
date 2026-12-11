@@ -222,6 +222,14 @@ fn a_mutants_list_validates() {
     let document = json_run(dir.path(), &["mutants", "--list"]);
     assert_eq!(document["kind"], "mutants", "{document:#}");
     assert_valid(&schema, "mutants", &document);
+
+    let first_id = document["mutants"][0]["id"]
+        .as_str()
+        .expect("a mutant id")
+        .to_owned();
+    let excluded = json_run(dir.path(), &["mutants", "--list", "--exclude", &first_id]);
+    assert_eq!(excluded["summary"]["excluded"], 1, "{excluded:#}");
+    assert_valid(&schema, "mutants", &excluded);
 }
 
 #[test]

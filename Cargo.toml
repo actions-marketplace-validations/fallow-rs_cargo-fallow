@@ -1,11 +1,11 @@
 [package]
 name = "cargo-fallow"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 # The floor of fallow-report-protocol.
 rust-version = "1.98"
 license = "MIT"
-description = "Codebase analysis for Rust workspaces, as a Cargo subcommand"
+description = "Keep Rust workspaces clean: unused dependencies, visibility leaks, duplication, boundaries, complexity, and mutation testing"
 repository = "https://github.com/fallow-rs/cargo-fallow"
 documentation = "https://github.com/fallow-rs/cargo-fallow/blob/main/docs/README.md"
 readme = "README.md"
@@ -75,7 +75,7 @@ precise = [
 assert_cmd = "2"
 # Validates the JSON reports against `docs/output-schema.json`. No default
 # feature: the tests resolve no remote or file reference.
-jsonschema = { version = "0.61", default-features = false }
+jsonschema = { version = "0.63", default-features = false }
 serde_json = "1"
 
 [lints.rust]

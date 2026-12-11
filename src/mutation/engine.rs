@@ -24,6 +24,7 @@ use crate::mutation::files::CrateFile;
 use crate::mutation::guard::{Guard, Scope};
 use crate::mutation::id::id_text;
 use crate::mutation::journal::Journal;
+use crate::mutation::kill_matrix;
 use crate::mutation::plan::{
     Planned, keep_rebuild_only, lines_of, rebuild_mutants, rewrites_of, schema_mutants,
 };
@@ -33,7 +34,7 @@ use crate::mutation::removal::{
 };
 use crate::mutation::report::{
     Baseline, ErrorSummary, MapSource, MutantRow, RebuildInfo, RemovedMutant, SchemaInfo,
-    SchemaStatus, SelectionInfo, StopReason, WorkspaceTests,
+    SchemaStatus, SelectionInfo, StopReason, WorkspaceTests, exclude,
 };
 use crate::mutation::rewrites::{FileRewrites, Rewrite, apply, render_probe};
 use crate::mutation::run::{Options, file_selected, millis};
@@ -42,8 +43,8 @@ use crate::mutation::schema_build::{SchemaWriter, read_by_build};
 use crate::mutation::selection::{Picked, Selector, write_order};
 use crate::mutation::status::{OVERLAP, Status, Tier, Verdict, merge_retry};
 use crate::mutation::testrun::{
-    BuildMeta, KnownFailures, RunSpec, Suite, SuiteStatus, TestName, TestRun, TestTree,
-    build_targets, classify, compare, failures, known_failures, lost_passes, new_failure, prepare,
+    BuildMeta, KnownFailures, RunSpec, Suite, SuiteStatus, TestRun, TestTree, build_targets,
+    classify, compare, failures, filter_of_each, killers, known_failures, lost_passes, prepare,
     run_doctests, run_nextest,
 };
 use crate::mutation::workdir::WorkDirs;
@@ -221,6 +222,8 @@ struct TierRun<'a> {
     nextest_baseline_ms: u64,
     doc_limit: Duration,
     doctests: bool,
+    /// The doctests of the baseline, as the kill matrix names them.
+    doctest_names: Vec<String>,
     /// The tests that can run, fastest first, with their baseline time.
     tests: Vec<(String, u64)>,
     /// The nextest tool config with the order of `tests`.
@@ -341,7 +344,7 @@ impl Engine<'_> {
             .map_err(|err| failure("write the test order", &err))?;
 
         let mut rows: Vec<MutantRow> = Vec::new();
-        let (schema_jobs, rebuild_jobs) = self.assign(
+        let (schema_jobs, rebuild_jobs, excluded) = self.assign(
             rows_schema,
             &schema,
             rows_rebuild,
@@ -356,7 +359,7 @@ impl Engine<'_> {
             &mut schema.info,
         );
         let has_test = clean.nextest.pass + clean.doc.pass > 0;
-        let journal = cached.as_ref().and_then(|cached| self.open_journal(cached));
+        let journal = Journal::open_for(cached.as_ref(), self.options);
         let tiers = (schema_setup.as_ref(), &clean_setup);
         let state = RunState {
             selector: selector.as_ref(),
@@ -364,7 +367,7 @@ impl Engine<'_> {
         };
         let all_jobs = (schema_jobs.clone(), rebuild_jobs.clone());
         let (mut stopped_by, resumed) = self.run_jobs(
-            (schema_jobs, rebuild_jobs),
+            (schema_jobs, rebuild_jobs, excluded),
             tiers,
             state,
             has_test,
@@ -384,7 +387,7 @@ impl Engine<'_> {
             &mut rows,
         )?;
         sort_rows(&mut rows);
-        let selection = selection_info(
+        let selection = self.selection_info(
             coverage.source,
             coverage.map_ms,
             selector.as_ref(),
@@ -422,16 +425,22 @@ impl Engine<'_> {
         Ok((stage, planned))
     }
 
-    /// Runs the jobs that the journal has no result for. Returns why the run
-    /// stopped and the number of results from the journal.
+    /// Runs the jobs that the journal has no result for, and gives each excluded
+    /// mutant the tests that would run with it. Returns why the run stopped and the
+    /// number of results from the journal.
     fn run_jobs(
         &self,
-        (schema_jobs, rebuild_jobs): (Vec<Job>, Vec<Job>),
+        (schema_jobs, rebuild_jobs, excluded): (Vec<Job>, Vec<Job>, Vec<Job>),
         tiers: (Option<&TierRun<'_>>, &TierRun<'_>),
         state: RunState<'_>,
         has_test: bool,
         rows: &mut [MutantRow],
     ) -> Result<(Option<StopReason>, usize), CliError> {
+        // The clean tier picks the tests; a schema mutant also takes `tiers.0` doctests.
+        for job in excluded.iter().filter(|_| self.options.kill_matrix) {
+            let extra = tiers.0.filter(|_| job.planned.row.tier == Tier::Schema);
+            rows[job.row].covering = covering_of(&self.pick(state, tiers.1, job), tiers.1, extra);
+        }
         if self.options.no_run {
             return Ok((None, 0));
         }
@@ -630,6 +639,7 @@ impl Engine<'_> {
             doctests: self.options.doctests
                 && clean.doc.status == SuiteStatus::Completed
                 && clean.doc.pass > 0,
+            doctest_names: crate::mutation::kill_matrix::passing_doctests(&clean.doc),
         })
     }
 
@@ -779,33 +789,6 @@ impl Engine<'_> {
         Ok(built.map)
     }
 
-    /// Opens the journal of this source and these options. A journal that does not
-    /// open only costs time after a stop, so the run continues without it.
-    fn open_journal(&self, cached: &CachedTree) -> Option<Journal> {
-        let options = self.options;
-        let setup = format!(
-            "{}|{}|{:?}|{}|{}|{}|{}|{:?}|{}|{}",
-            cached.key,
-            options.test_workspace,
-            options.tier,
-            options.no_schema,
-            options.doctests,
-            options.retry,
-            options.selection,
-            options.timeout,
-            options.memory_limit_mib,
-            options.low_memory_percent,
-        );
-        let path = cached.cache.journal_path(parts_hash(&[&setup]));
-        match Journal::open(&path) {
-            Ok(journal) => Some(journal),
-            Err(err) => {
-                render::warn(&format!("cannot open the journal: {err}"));
-                None
-            }
-        }
-    }
-
     /// Runs the schema jobs and then the rebuild jobs.
     fn execute(
         &self,
@@ -868,7 +851,7 @@ impl Engine<'_> {
     }
 
     /// True when the flags of a narrow run keep a mutant in this file.
-    fn in_narrow_scope(&self, path: &str) -> bool {
+    pub(super) fn in_narrow_scope(&self, path: &str) -> bool {
         file_selected(&self.options.files, path)
             && self.changed.is_none_or(|changed| changed.has_file(path))
     }
@@ -1165,6 +1148,7 @@ impl Engine<'_> {
             doctests: self.options.doctests
                 && run.doc.status == SuiteStatus::Completed
                 && run.doc.pass > 0,
+            doctest_names: crate::mutation::kill_matrix::passing_doctests(&run.doc),
         })
     }
 
@@ -1233,60 +1217,102 @@ impl Engine<'_> {
         rebuild_planned: Vec<Planned>,
         rebuild_unread: &BTreeSet<u64>,
         rows: &mut Vec<MutantRow>,
-    ) -> (Vec<Job>, Vec<Job>) {
-        let unread_text = "no build reads this code with the default features";
-        let (mut schema_jobs, mut rebuild_jobs) = (Vec::new(), Vec::new());
-        for mut planned in schema_planned {
+    ) -> (Vec<Job>, Vec<Job>, Vec<Job>) {
+        let (mut jobs, mut excluded) = ((Vec::new(), Vec::new()), Vec::new());
+        for planned in schema_planned {
+            self.assign_schema(planned, schema, rows, &mut jobs, &mut excluded);
+        }
+        for planned in rebuild_planned {
+            self.assign_rebuild(planned, rebuild_unread, rows, &mut jobs.1, &mut excluded);
+        }
+        (jobs.0, jobs.1, excluded)
+    }
+
+    fn assign_schema(
+        &self,
+        mut planned: Planned,
+        schema: &SchemaStage,
+        rows: &mut Vec<MutantRow>,
+        (schema_jobs, rebuild_jobs): &mut (Vec<Job>, Vec<Job>),
+        excluded: &mut Vec<Job>,
+    ) {
+        if self.options.no_schema {
+            planned.row.tier = Tier::Rebuild;
+        }
+        if exclude(&self.options.exclude, &mut planned.row) {
             let row = rows.len();
-            let message = schema
-                .removed
-                .iter()
-                .find(|(id, _)| *id == planned.id)
-                .map(|(_, message)| message.clone());
-            let broke_schema = message.is_some() || schema.never_compiled;
-            if self.options.no_schema {
+            rows.push(planned.row.clone());
+            excluded.push(Job { row, planned });
+            return;
+        }
+        let row = rows.len();
+        if self.options.no_schema {
+            rows.push(planned.row.clone());
+            rebuild_jobs.push(Job { row, planned });
+            return;
+        }
+        let message = schema
+            .removed
+            .iter()
+            .find(|(id, _)| *id == planned.id)
+            .map(|(_, message)| message.clone());
+        if message.is_some() || schema.never_compiled {
+            planned.row.removed_from_schema = true;
+            if self.options.tier.has_rebuild() {
                 planned.row.tier = Tier::Rebuild;
                 rows.push(planned.row.clone());
                 rebuild_jobs.push(Job { row, planned });
-            } else if broke_schema {
-                planned.row.removed_from_schema = true;
-                if self.options.tier.has_rebuild() {
-                    planned.row.tier = Tier::Rebuild;
-                    rows.push(planned.row.clone());
-                    rebuild_jobs.push(Job { row, planned });
-                } else {
-                    let reason = message.unwrap_or_else(|| "the schema never compiled".to_owned());
-                    apply_verdict(
-                        &mut planned.row,
-                        Verdict::with_reason(Status::CompileError, reason),
-                    );
-                    rows.push(planned.row);
-                }
-            } else if schema.unread.contains(&planned.id) {
+            } else {
+                let reason = message.unwrap_or_else(|| "the schema never compiled".to_owned());
                 apply_verdict(
                     &mut planned.row,
-                    Verdict::with_reason(Status::NoCoverage, unread_text),
+                    Verdict::with_reason(Status::CompileError, reason),
                 );
                 rows.push(planned.row);
-            } else {
-                rows.push(planned.row.clone());
-                schema_jobs.push(Job { row, planned });
             }
+        } else if schema.unread.contains(&planned.id) {
+            apply_verdict(
+                &mut planned.row,
+                Verdict::with_reason(
+                    Status::NoCoverage,
+                    "no build reads this code with the default features",
+                ),
+            );
+            rows.push(planned.row);
+        } else {
+            rows.push(planned.row.clone());
+            schema_jobs.push(Job { row, planned });
         }
-        for mut planned in rebuild_planned {
+    }
+
+    fn assign_rebuild(
+        &self,
+        mut planned: Planned,
+        rebuild_unread: &BTreeSet<u64>,
+        rows: &mut Vec<MutantRow>,
+        rebuild_jobs: &mut Vec<Job>,
+        excluded: &mut Vec<Job>,
+    ) {
+        if exclude(&self.options.exclude, &mut planned.row) {
             let row = rows.len();
-            if rebuild_unread.contains(&planned.id) {
-                apply_verdict(
-                    &mut planned.row,
-                    Verdict::with_reason(Status::NoCoverage, unread_text),
-                );
-                rows.push(planned.row);
-            } else {
-                rows.push(planned.row.clone());
-                rebuild_jobs.push(Job { row, planned });
-            }
+            rows.push(planned.row.clone());
+            excluded.push(Job { row, planned });
+            return;
         }
-        (schema_jobs, rebuild_jobs)
+        let row = rows.len();
+        if rebuild_unread.contains(&planned.id) {
+            apply_verdict(
+                &mut planned.row,
+                Verdict::with_reason(
+                    Status::NoCoverage,
+                    "no build reads this code with the default features",
+                ),
+            );
+            rows.push(planned.row);
+        } else {
+            rows.push(planned.row.clone());
+            rebuild_jobs.push(Job { row, planned });
+        }
     }
 
     /// Moves a schema job to the rebuild tier when a test that the schema build broke
@@ -1378,7 +1404,9 @@ impl Engine<'_> {
             let picked = self.pick(state, setup, job);
             let label = id_text(job.planned.id);
             self.evaluate(setup, state, Some(job.planned.id), &label, &picked)
-                .map(|done| Some(self.finished_row(&start_rows[job.row], done, &picked, state)))
+                .map(|done| {
+                    Some(self.finished_row(&start_rows[job.row], done, &picked, setup, state))
+                })
         })?;
         for (index, row) in results {
             rows[jobs[index].row] = row;
@@ -1411,7 +1439,7 @@ impl Engine<'_> {
                 fs::write(&path, &file.original)?;
                 done?
             };
-            rows[job.row] = self.finished_row(&rows[job.row], done, &picked, state);
+            rows[job.row] = self.finished_row(&rows[job.row], done, &picked, setup, state);
         }
         Ok(None)
     }
@@ -1425,6 +1453,7 @@ impl Engine<'_> {
                 empty: false,
                 baseline_ms: setup.nextest_baseline_ms,
                 no_line_data: false,
+                tests: None,
             };
         };
         if job.planned.constant {
@@ -1434,6 +1463,7 @@ impl Engine<'_> {
                 empty: false,
                 baseline_ms: setup.nextest_baseline_ms,
                 no_line_data: true,
+                tests: None,
             };
         }
         let file = &self.files[job.planned.file];
@@ -1580,6 +1610,9 @@ impl Engine<'_> {
     /// map says that this test passes alone with no mutant, so its failure comes from
     /// the mutant. Else the selected tests run again, in the plain order of the
     /// project and one at a time.
+    ///
+    /// With `--kill-matrix` each killer is a claim of the matrix, so each killer
+    /// runs alone, and only the killers that fail again stay.
     fn confirm_kill(
         &self,
         run: MutantRun<'_>,
@@ -1590,18 +1623,24 @@ impl Engine<'_> {
         let setup = run.setup;
         let _alone = self.alone.write().unwrap_or_else(PoisonError::into_inner);
         done.retried = true;
-        let filter = first
-            .killer
-            .as_deref()
-            .filter(|killer| state.selector.is_some_and(|map| map.passes_alone(killer)))
-            .and_then(TestName::parse)
-            .map(|name| name.filter());
+        let killers = if self.options.kill_matrix {
+            first.failed.as_slice()
+        } else {
+            first.failed.get(..1).unwrap_or_default()
+        };
+        let filter = filter_of_each(killers, |killer| {
+            state.selector.is_some_and(|map| map.passes_alone(killer))
+        });
         if let Some(only) = filter {
             let spec = self.second_look_spec(run, Some(only));
             let (exit, suite) = run_nextest(setup.tree, &setup.meta, &spec)?;
             done.tests_run += u64::from(suite.tests_run());
             let verdict = classify("nextest", &exit, &suite, &setup.nextest_known);
-            if verdict.as_ref().is_some_and(|v| v.status == Status::Killed) {
+            if let Some(verdict) = verdict.filter(|v| v.status == Status::Killed) {
+                if self.options.kill_matrix {
+                    done.verdict.killed_by = verdict.killed_by;
+                    done.verdict.killers = verdict.killers;
+                }
                 return Ok(());
             }
         }
@@ -1616,6 +1655,7 @@ impl Engine<'_> {
                 status: Status::Flaky,
                 reason: Some("the first run failed a test, and the second run passed".to_owned()),
                 killed_by: first.verdict.killed_by.clone(),
+                killers: first.verdict.killers.clone(),
             },
             _ => again.verdict,
         };
@@ -1629,7 +1669,8 @@ impl Engine<'_> {
             label: format!("mutant-{}", run.label),
             mutant: run.mutant,
             limit: self.nextest_limit(setup, run.picked),
-            fail_fast: true,
+            // A kill matrix needs each killer, so each selected test runs to its end.
+            fail_fast: !self.options.kill_matrix,
             jobs: 1,
             exclude: setup.nextest_exclude.clone(),
             only,
@@ -1674,13 +1715,16 @@ impl Engine<'_> {
             verdict: Verdict::new(Status::Survived),
             tests_run: 0,
             doctests_run: 0,
-            killer: None,
+            failed: Vec::new(),
         };
         if !picked.empty {
             let (exit, suite) = run_nextest(setup.tree, &setup.meta, &spec)?;
             pass.tests_run = u64::from(suite.tests_run());
             if let Some(verdict) = classify("nextest", &exit, &suite, &setup.nextest_known) {
-                pass.killer = new_failure(&suite, &setup.nextest_known).map(str::to_owned);
+                pass.failed = killers(&suite, &setup.nextest_known)
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect();
                 pass.verdict = verdict;
                 return Ok(pass);
             }
@@ -1703,6 +1747,7 @@ impl Engine<'_> {
         row: &MutantRow,
         done: Done,
         picked: &Picked,
+        setup: &TierRun<'_>,
         state: RunState<'_>,
     ) -> MutantRow {
         let mut row = row.clone();
@@ -1712,6 +1757,13 @@ impl Engine<'_> {
         row.doctests_run = done.doctests_run;
         row.no_line_data = picked.no_line_data;
         apply_verdict(&mut row, done.verdict);
+        // A run without the flag stops at the first failure, so its list of
+        // killers is not complete.
+        if !self.options.kill_matrix {
+            row.killers.clear();
+        } else if kill_matrix::PER_TEST.contains(&row.status) {
+            row.covering = covering_of(picked, setup, None);
+        }
         if let Some(journal) = state.journal {
             journal.record(&row);
         }
@@ -1752,6 +1804,16 @@ fn prepare_or_error(tree: TestTree<'_>, label: &str) -> io::Result<BuildMeta> {
             tail(&text)
         ))
     })
+}
+
+/// The selected tests of one tier and optional extra doctests, as the kill matrix names them.
+fn covering_of(p: &Picked, s: &TierRun<'_>, extra: Option<&TierRun<'_>>) -> Option<Vec<String>> {
+    let docs = [Some(s), extra]
+        .into_iter()
+        .flatten()
+        .filter(|t| t.doctests)
+        .map(|t| t.doctest_names.as_slice());
+    kill_matrix::covering(p.tests.as_deref(), docs)
 }
 
 /// The source of the map, the cache and the journal of one run.
@@ -1808,28 +1870,6 @@ fn restore_jobs(
     (keep(schema), keep(rebuild))
 }
 
-pub(super) fn selection_info(
-    source: MapSource,
-    map_ms: u64,
-    selector: Option<&Selector>,
-    resumed: usize,
-    rows: &[MutantRow],
-) -> SelectionInfo {
-    SelectionInfo {
-        enabled: selector.is_some(),
-        map: source,
-        map_ms,
-        tests_mapped: selector.map_or(0, |selector| selector.map().tests.len()),
-        tests_unmapped: selector.map_or_else(Vec::new, |selector| selector.map().unmapped.clone()),
-        tests_fail_alone: selector
-            .map_or_else(Vec::new, |selector| selector.map().fail_alone.clone()),
-        mutants_without_line_data: rows.iter().filter(|row| row.no_line_data).count(),
-        resumed,
-        tests_run: rows.iter().map(|row| row.tests_run).sum(),
-        doctests_run: rows.iter().map(|row| row.doctests_run).sum(),
-    }
-}
-
 /// One mutant in one tier.
 #[derive(Clone, Copy)]
 struct MutantRun<'a> {
@@ -1844,8 +1884,9 @@ struct Pass {
     verdict: Verdict,
     tests_run: u64,
     doctests_run: u64,
-    /// The full name of the nextest test that failed.
-    killer: Option<String>,
+    /// The full name of each killer: a nextest test that failed, did not fail
+    /// before, and did not reach its time limit.
+    failed: Vec<String>,
 }
 
 /// The result of the runs of one mutant.
@@ -1878,6 +1919,7 @@ fn apply_verdict(row: &mut MutantRow, verdict: Verdict) {
     row.status = verdict.status;
     row.reason = verdict.reason;
     row.killed_by = verdict.killed_by;
+    row.killers = verdict.killers;
 }
 
 /// The last lines of a long error text.

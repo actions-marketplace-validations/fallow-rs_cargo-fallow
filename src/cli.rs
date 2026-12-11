@@ -10,6 +10,7 @@ use fallow_report_protocol::exit_code::{EXIT_INVALID_INPUT, EXIT_OK};
 
 use crate::error::{CliError, ErrorCode};
 use crate::mutation::guard::{DEFAULT_LIMIT_MIB, DEFAULT_LOW_PERCENT};
+use crate::mutation::kill_matrix::proposal::Weight;
 use crate::mutation::run::{TierChoice, safe_jobs};
 
 /// The name that Cargo passes as the first argument to a subcommand binary.
@@ -253,6 +254,7 @@ enum TierArg {
 }
 
 #[derive(Debug, Args)]
+#[command(group(clap::ArgGroup::new("matrix").args(["kill_matrix", "from_report"])))]
 struct MutantsArgs {
     /// Path to the Cargo.toml of the workspace.
     #[arg(long, value_name = "PATH")]
@@ -287,7 +289,7 @@ struct MutantsArgs {
     #[arg(long, value_name = "ID", conflicts_with_all = [
         "in_diff", "fail_on_survivors", "tier", "timeout", "time_budget", "max_mutants",
         "no_retry", "no_doctests", "no_schema", "no_selection", "no_cache", "no_run", "files",
-        "list",
+        "exclude", "list", "kill_matrix",
     ])]
     inspect: Option<String>,
     /// With `--inspect`: read the coverage map only from the cache. The command then
@@ -295,10 +297,11 @@ struct MutantsArgs {
     #[arg(long, requires = "inspect")]
     no_build: bool,
     /// List the mutants of the package, and run nothing. The command compiles
-    /// nothing and runs no test. Each mutant has the status `pending`.
+    /// nothing and runs no test. Each mutant has the status `pending`, or `excluded`
+    /// when `--exclude` names it.
     #[arg(long, conflicts_with_all = [
         "fail_on_survivors", "timeout", "time_budget", "max_mutants", "no_retry",
-        "no_doctests", "no_run", "keep_work_dir", "test_workspace",
+        "no_doctests", "no_run", "keep_work_dir", "test_workspace", "kill_matrix",
     ])]
     list: bool,
     /// The mutants to run.
@@ -332,6 +335,40 @@ struct MutantsArgs {
     /// kill get a second run. A second run stops a flaky test from giving a verdict.
     #[arg(long)]
     no_retry: bool,
+    /// Run each selected test of each mutant to its end, and add the kill matrix to
+    /// the report. The matrix lists the killers of each mutant, the unique kills, and
+    /// the redundant test candidates. This mode is slower than stopping at the first
+    /// failure.
+    #[arg(long)]
+    kill_matrix: bool,
+    /// With `--kill-matrix` or `--from-report`: keep each test whose name contains
+    /// this value in the removal proposal. The flag can repeat. The report names
+    /// each value that matches no test with kills.
+    #[arg(long, value_name = "TEST", requires = "matrix", value_parser = non_empty_keep)]
+    keep: Vec<String>,
+    /// With `--kill-matrix` or `--from-report`: what the removal proposal weighs.
+    /// `count` keeps first the test that kills the most uncovered mutants.
+    /// `time` keeps first the test that kills the most uncovered mutants per
+    /// millisecond of its baseline time.
+    /// `time` needs the baseline time of each weighed test: pin a doctest with
+    /// `--keep`.
+    /// Without this flag, a run uses `count` and `--from-report` uses the saved
+    /// proposal weight.
+    #[arg(long, value_enum, requires = "matrix")]
+    weight: Option<Weight>,
+    /// Read the JSON report of a `--kill-matrix` run and make its removal proposal
+    /// again with `--keep` and `--weight`.
+    /// Prints the kill matrix in human format, or the updated report with
+    /// `--format json`.
+    /// Reads no workspace, compiles nothing and runs no test.
+    #[arg(long, value_name = "PATH", conflicts_with_all = [
+        "manifest_path", "package", "work_dir", "in_diff", "fail_on_survivors", "inspect",
+        "no_build", "list", "tier", "jobs", "memory_limit_mib", "low_memory_percent",
+        "no_memory_guard", "timeout", "time_budget", "max_mutants", "no_retry", "kill_matrix",
+        "no_doctests", "no_schema", "no_selection", "no_cache", "no_run", "keep_work_dir",
+        "test_workspace", "files", "exclude", "locked", "offline", "frozen",
+    ])]
+    from_report: Option<PathBuf>,
     /// Do not run the doctests for a survivor.
     #[arg(long)]
     no_doctests: bool,
@@ -357,6 +394,11 @@ struct MutantsArgs {
     /// and the report names the other members that depend on it.
     #[arg(long)]
     test_workspace: bool,
+    /// Run no mutant with this id, and give it the status `excluded`. Use this
+    /// for a mutant that no test can detect. The flag can repeat. An id that
+    /// names no mutant of the run changes nothing.
+    #[arg(long = "exclude", value_name = "ID", value_parser = mutant_id_arg)]
+    exclude: Vec<String>,
     /// Put mutants only in this file or folder, by the path from the workspace root.
     /// The flag can repeat. A value that matches no file of the package is an error.
     #[arg(long = "file", short = 'f', value_name = "PATH")]
@@ -388,6 +430,10 @@ impl From<MutantsArgs> for crate::mutation::run::Options {
             time_budget: args.time_budget.map(Duration::from_secs),
             max_mutants: args.max_mutants,
             retry: !args.no_retry,
+            kill_matrix: args.kill_matrix,
+            keep: args.keep,
+            weight: args.weight,
+            from_report: args.from_report,
             doctests: !args.no_doctests,
             no_schema: args.no_schema,
             selection: !args.no_selection,
@@ -396,6 +442,7 @@ impl From<MutantsArgs> for crate::mutation::run::Options {
             keep_work_dir: args.keep_work_dir,
             test_workspace: args.test_workspace,
             files: args.files,
+            exclude: args.exclude,
             in_diff: args.in_diff,
             fail_on_survivors: args.fail_on_survivors,
             inspect: args.inspect,
@@ -480,6 +527,27 @@ enum VisibilityKindArg {
     /// A `pub(crate)`, `pub(super)` or `pub(in path)` item that only its own module
     /// uses.
     UnnecessaryRestrictedVisibility,
+}
+
+/// A `--keep` value. An empty value would match every test.
+fn non_empty_keep(value: &str) -> Result<String, String> {
+    if value.is_empty() {
+        Err("a `--keep` value cannot be empty".to_owned())
+    } else {
+        Ok(value.to_owned())
+    }
+}
+
+/// An id of `--exclude`: 16 hexadecimal digits, as a report gives them. Upper case
+/// is taken and kept as lower case.
+pub fn mutant_id_arg(value: &str) -> Result<String, String> {
+    if value.len() == 16 && value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(value.to_ascii_lowercase())
+    } else {
+        Err(format!(
+            "`{value}` is no mutant id: an id is 16 hexadecimal digits"
+        ))
+    }
 }
 
 pub fn parse_production(value: &str) -> Result<(String, String), String> {
@@ -783,6 +851,86 @@ mod tests {
     }
 
     #[test]
+    fn from_report_takes_the_pins_and_keep_needs_a_matrix() {
+        let Parsed::Mutants(options) = parse(&os(&[
+            "cargo-fallow",
+            "mutants",
+            "--from-report",
+            "r.json",
+            "--keep",
+            "x",
+        ])) else {
+            panic!("the arguments are valid");
+        };
+        assert_eq!(options.from_report, Some(PathBuf::from("r.json")));
+        assert_eq!(options.keep, ["x"]);
+        assert_eq!(options.weight, None);
+        for (args, weight) in [
+            (&["mutants"][..], None),
+            (
+                &["mutants", "--kill-matrix", "--weight", "time"],
+                Some(Weight::Time),
+            ),
+            (
+                &["mutants", "--from-report", "r.json", "--weight", "count"],
+                Some(Weight::Count),
+            ),
+        ] {
+            let mut full = vec!["cargo-fallow"];
+            full.extend_from_slice(args);
+            let Parsed::Mutants(options) = parse(&os(&full)) else {
+                panic!("{args:?} are valid");
+            };
+            assert_eq!(options.weight, weight, "{args:?}");
+        }
+        for invalid in [
+            &["--keep", "x"][..],
+            &["--weight", "time"],
+            &["--kill-matrix", "--weight", "speed"],
+            &["--from-report", "r.json", "--kill-matrix"],
+            &["--from-report", "r.json", "--list"],
+            &["--from-report", "r.json", "--inspect", "0123456789abcdef"],
+            &["--from-report", "r.json", "--no-build"],
+            &["--from-report", "r.json", "--file", "src/lib.rs"],
+            &["--from-report", "r.json", "--in-diff", "HEAD"],
+            &["--from-report", "r.json", "--tier", "schema"],
+            &["--from-report", "r.json", "--fail-on-survivors"],
+            &["--from-report", "r.json", "--fail-on-issues"],
+            &["--from-report", "r.json", "--no-retry"],
+            &["--from-report", "r.json", "--test-workspace"],
+            &["--from-report", "r.json", "--exclude", "0123456789abcdef"],
+            &["--from-report", "r.json", "-p", "other"],
+            &["--from-report", "r.json", "--manifest-path", "Cargo.toml"],
+            &["--from-report", "r.json", "--work-dir", "work"],
+            &["--from-report", "r.json", "--locked"],
+            &["--from-report", "r.json", "--offline"],
+            &["--from-report", "r.json", "--frozen"],
+            &["--from-report", "r.json", "-j", "2"],
+            &["--from-report", "r.json", "--memory-limit", "512"],
+            &["--from-report", "r.json", "--low-memory-percent", "10"],
+            &["--from-report", "r.json", "--no-memory-guard"],
+            &["--from-report", "r.json", "--timeout", "10"],
+            &["--from-report", "r.json", "--time-budget", "10"],
+            &["--from-report", "r.json", "--max-mutants", "1"],
+            &["--from-report", "r.json", "--no-doctests"],
+            &["--from-report", "r.json", "--no-schema"],
+            &["--from-report", "r.json", "--no-selection"],
+            &["--from-report", "r.json", "--no-cache"],
+            &["--from-report", "r.json", "--no-run"],
+            &["--from-report", "r.json", "--keep-work-dir"],
+            &["--kill-matrix", "--keep", ""],
+            &["--from-report", "r.json", "--keep", ""],
+        ] {
+            let mut args = vec!["cargo-fallow", "mutants"];
+            args.extend_from_slice(invalid);
+            assert!(
+                matches!(parse(&os(&args)), Parsed::Exit(EXIT_INVALID_INPUT)),
+                "{invalid:?}"
+            );
+        }
+    }
+
+    #[test]
     fn fail_on_issues_is_the_survivor_gate_of_mutants() {
         let Parsed::Mutants(options) = parse(&os(&["cargo-fallow", "mutants", "--fail-on-issues"]))
         else {
@@ -804,6 +952,70 @@ mod tests {
             assert!(
                 matches!(parse(&os(&args)), Parsed::Exit(EXIT_INVALID_INPUT)),
                 "{conflict:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn exclude_takes_mutant_ids_and_repeats() {
+        let Parsed::Mutants(options) = parse(&os(&[
+            "cargo-fallow",
+            "mutants",
+            "--exclude",
+            "00000000000000AB",
+            "--exclude",
+            "0123456789abcdef",
+            "--list",
+        ])) else {
+            panic!("the arguments are valid");
+        };
+        assert_eq!(options.exclude, ["00000000000000ab", "0123456789abcdef"]);
+        for bad in ["ab", "0123456789abcdefg", "000000000000000x"] {
+            assert!(mutant_id_arg(bad).is_err(), "{bad}");
+        }
+        assert!(matches!(
+            parse(&os(&[
+                "cargo-fallow",
+                "mutants",
+                "--inspect",
+                "0123456789abcdef",
+                "--exclude",
+                "0123456789abcdef",
+            ])),
+            Parsed::Exit(EXIT_INVALID_INPUT)
+        ));
+    }
+
+    #[test]
+    fn kill_matrix_sets_option_and_conflicts_with_list_and_inspect() {
+        let Parsed::Mutants(options) = parse(&os(&["cargo-fallow", "mutants", "--kill-matrix"]))
+        else {
+            panic!("the arguments are valid");
+        };
+        assert!(options.kill_matrix);
+        for conflict in [&["--list"][..], &["--inspect", "0123456789abcdef"]] {
+            let mut args = vec!["cargo-fallow", "mutants", "--kill-matrix"];
+            args.extend_from_slice(conflict);
+            assert!(
+                matches!(parse(&os(&args)), Parsed::Exit(EXIT_INVALID_INPUT)),
+                "{conflict:?}"
+            );
+        }
+        for invalid in [
+            &["cargo-fallow", "mutants", "--list", "--no-run"][..],
+            &["cargo-fallow", "mutants", "--list", "--fail-on-survivors"],
+            &[
+                "cargo-fallow",
+                "mutants",
+                "--list",
+                "--inspect",
+                "0000000000000001",
+            ],
+            &["cargo-fallow", "mutants", "--no-build"],
+        ] {
+            assert!(
+                matches!(parse(&os(invalid)), Parsed::Exit(EXIT_INVALID_INPUT)),
+                "{invalid:?}"
             );
         }
     }

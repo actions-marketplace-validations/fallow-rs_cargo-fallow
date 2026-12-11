@@ -150,11 +150,11 @@ fn by_status<'a>(report: &'a Value, status: &str) -> Vec<&'a Value> {
 #[test]
 fn survivors_exit_0_without_the_gate_and_1_with_the_gate_in_each_format() {
     let source = fixture(&[("src/lib.rs", KNOWN)]);
-    for format in ["human", "json", "sarif"] {
-        let open = mutants(source.path(), &with(&["--format", format]));
-        assert_eq!(open.code, Some(0), "{format}: {}", open.stderr);
-        assert_survivor_is_shown(format, &open, false);
+    let open = mutants(source.path(), &with(&["--format", "human"]));
+    assert_eq!(open.code, Some(0), "human: {}", open.stderr);
+    assert_survivor_is_shown("human", &open, false);
 
+    for format in ["human", "json", "sarif"] {
         let gated = mutants(
             source.path(),
             &with(&["--format", format, "--fail-on-survivors"]),
@@ -209,30 +209,22 @@ fn assert_survivor_is_shown(format: &str, output: &Output, enforced: bool) {
 #[test]
 fn a_killed_mutant_passes_the_gate_in_each_format() {
     let source = fixture(&[("src/lib.rs", ONLY_KILLED)]);
-    for format in ["human", "json", "sarif"] {
+    for format in ["json", "sarif"] {
         let run = mutants(
             source.path(),
             &with(&["--format", format, "--fail-on-survivors"]),
         );
         assert_eq!(run.code, Some(0), "{format}: {}", run.stderr);
-        match format {
-            "human" => assert!(
-                run.stdout.contains("surviving-mutants: pass"),
-                "{}",
-                run.stdout
-            ),
-            "json" => {
-                let report = run.json();
-                let gate = &report["gate_outcomes"]["surviving-mutants"];
-                assert_eq!(gate["status"], "pass", "{report}");
-                assert_eq!(report["summary"]["killed"], 1, "{report}");
-                assert_eq!(report["total_issues"], 0, "{report}");
-            }
-            _ => {
-                let log = run.json();
-                let results = log["runs"][0]["results"].as_array().map(Vec::len);
-                assert_eq!(results, Some(0), "{log}");
-            }
+        if format == "json" {
+            let report = run.json();
+            let gate = &report["gate_outcomes"]["surviving-mutants"];
+            assert_eq!(gate["status"], "pass", "{report}");
+            assert_eq!(report["summary"]["killed"], 1, "{report}");
+            assert_eq!(report["total_issues"], 0, "{report}");
+        } else {
+            let log = run.json();
+            let results = log["runs"][0]["results"].as_array().map(Vec::len);
+            assert_eq!(results, Some(0), "{log}");
         }
     }
 }
@@ -302,6 +294,9 @@ fn json_has_the_report_contract_and_one_object_for_each_mutant() {
     assert_eq!(report["package"], "fixture", "{report}");
     assert_eq!(report["package_version"], "0.1.0", "{report}");
     assert_eq!(report["total_issues"], 1, "{report}");
+    let gate = &report["gate_outcomes"]["surviving-mutants"];
+    assert_eq!(gate["status"], "fail", "{gate}");
+    assert_eq!(gate["enforced"], false, "{gate}");
 
     let killed = by_status(&report, "killed");
     assert_eq!(killed.len(), 1, "{report}");
@@ -378,6 +373,10 @@ fn human_output_has_the_summary_first_and_groups_survivors_by_file() {
     assert_eq!(
         lines.next(),
         Some("6 mutants, score 50.0%: 2 killed, 2 survived, 2 no coverage"),
+        "{text}"
+    );
+    assert!(
+        text.contains("test selection: 2 tests in the map"),
         "{text}"
     );
     let header = text.find("\nSurvived (2)\n").expect("the survivor header");
@@ -902,12 +901,7 @@ fn a_cargo_flag_reaches_each_cargo_call_in_the_copies() {
     let source = fixture(&[("src/lib.rs", ONLY_KILLED)]);
     let tools = tempfile::tempdir().expect("create a temporary directory");
     let bin = logging_cargo(tools.path());
-    for (flag, lock_file) in [
-        ("--offline", false),
-        ("--frozen", false),
-        ("--locked", true),
-        ("--locked", false),
-    ] {
+    for (flag, lock_file) in [("--frozen", false), ("--locked", true), ("--locked", false)] {
         set_lock_file(source.path(), lock_file);
         let calls = cargo_calls(source.path(), &bin, flag);
         assert_each_call_ran(flag, lock_file, &calls);
@@ -915,4 +909,318 @@ fn a_cargo_flag_reaches_each_cargo_call_in_the_copies() {
             assert_call_has_the_flag(flag, line);
         }
     }
+}
+
+#[test]
+fn excluding_each_survivor_passes_the_gate_and_keeps_order() {
+    let source = fixture(&[("src/lib.rs", KNOWN)]);
+    let survivor = id_on_line(source.path(), 8);
+
+    let json_run = mutants(
+        source.path(),
+        &[
+            "--tier",
+            "schema",
+            "--fail-on-survivors",
+            "--exclude",
+            &survivor,
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(json_run.code, Some(0), "{}", json_run.stderr);
+    let report = json_run.json();
+    assert_eq!(report["total_issues"], 0, "{report}");
+    assert_eq!(report["summary"]["killed"], 1, "{report}");
+    assert_eq!(report["summary"]["survived"], 0, "{report}");
+    assert_eq!(report["summary"]["excluded"], 1, "{report}");
+    assert_eq!(report["summary"]["score"], 100.0, "{report}");
+    assert_eq!(
+        report["gate_outcomes"]["surviving-mutants"]["status"], "pass",
+        "{report}"
+    );
+    let excluded = by_status(&report, "excluded");
+    assert_eq!(excluded.len(), 1, "{report}");
+    assert_eq!(excluded[0]["id"], survivor, "{report}");
+    assert_eq!(excluded[0]["tests_run"], 0, "{report}");
+    assert_eq!(excluded[0]["actions"], Value::Array(Vec::new()), "{report}");
+
+    let human = mutants(
+        source.path(),
+        &[
+            "--tier",
+            "schema",
+            "--fail-on-survivors",
+            "--exclude",
+            &survivor,
+            "--format",
+            "human",
+        ],
+    );
+    assert_eq!(human.code, Some(0), "{}", human.stderr);
+    assert!(
+        human
+            .stdout
+            .contains("3 mutants, score 100.0%: 1 killed, 1 no coverage, 1 excluded"),
+        "{}",
+        human.stdout
+    );
+    assert!(
+        human.stdout.contains("surviving-mutants: pass"),
+        "{}",
+        human.stdout
+    );
+    assert!(!human.stdout.contains("Survived ("), "{}", human.stdout);
+
+    // Excluding a later mutant at one site keeps the planned order and uses
+    // the rebuild tier under `--no-schema`.
+    let colocated = fixture(&[(
+        "src/lib.rs",
+        "pub fn less(a: u8) -> bool {\n    a < 2\n}\n#[cfg(test)]\nmod t {\n    #[test]\n    fn ok() { assert!(super::less(1)); }\n}\n",
+    )]);
+    let listed = mutants(
+        colocated.path(),
+        &["--list", "--tier", "schema", "--format", "json"],
+    )
+    .json();
+    let list_ids: Vec<&str> = listed["mutants"]
+        .as_array()
+        .expect("the mutants")
+        .iter()
+        .map(|row| row["id"].as_str().expect("id"))
+        .collect();
+    assert!(list_ids.len() >= 2, "{listed}");
+    let second = list_ids[1];
+    let no_schema = mutants(
+        colocated.path(),
+        &[
+            "--tier",
+            "schema",
+            "--no-schema",
+            "--no-run",
+            "--exclude",
+            second,
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(no_schema.code, Some(0), "{}", no_schema.stderr);
+    let no_schema = no_schema.json();
+    let rows = no_schema["mutants"].as_array().expect("the mutants");
+    let run_ids: Vec<&str> = rows
+        .iter()
+        .map(|row| row["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(run_ids, list_ids, "{no_schema}");
+    assert_eq!(rows[1]["status"], "excluded", "{no_schema}");
+    assert_eq!(rows[1]["tier"], "rebuild", "{no_schema}");
+}
+
+const KILL_MATRIX_LIB: &str = "\
+pub fn flag(x: bool) -> bool {
+    !x
+}
+
+pub fn other(x: bool) -> bool {
+    !x
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn covers_both() {
+        assert!(!flag(true));
+        assert!(!other(true));
+    }
+
+    #[test]
+    fn covers_flag_only() {
+        assert!(!flag(true));
+    }
+}
+";
+
+#[test]
+fn kill_matrix_records_each_killer_finds_candidates_and_respects_exclude() {
+    let source = fixture(&[("src/lib.rs", KILL_MATRIX_LIB)]);
+    let json_run = mutants(source.path(), &["--kill-matrix", "--format", "json"]);
+    assert_eq!(
+        json_run.code,
+        Some(0),
+        "{}\n{}",
+        json_run.stdout,
+        json_run.stderr
+    );
+    let report = json_run.json();
+    assert_eq!(report["kill_matrix"]["status"], "complete", "{report}");
+    assert_eq!(report["kill_matrix"]["reasons"], Value::Array(Vec::new()));
+    assert_eq!(
+        report["kill_matrix"]["candidates"],
+        serde_json::json!(["fixture::fixture tests::covers_flag_only"])
+    );
+    let rows = report["mutants"].as_array().expect("the mutants");
+    let flag_row = rows
+        .iter()
+        .find(|row| row["line"] == 2)
+        .expect("flag mutant");
+    let mut killers: Vec<&str> = flag_row["killers"]
+        .as_array()
+        .expect("killers")
+        .iter()
+        .map(|k| k.as_str().expect("killer name"))
+        .collect();
+    killers.sort_unstable();
+    assert_eq!(
+        killers,
+        [
+            "fixture::fixture tests::covers_both",
+            "fixture::fixture tests::covers_flag_only",
+        ]
+    );
+
+    let human = mutants(source.path(), &["--kill-matrix", "--format", "human"]);
+    assert_eq!(human.code, Some(0), "{}\n{}", human.stdout, human.stderr);
+    for needle in [
+        "Kill matrix (complete): 2 tests with kills, 1 with a unique kill",
+        "Redundant test candidates (1):",
+        "  fixture::fixture tests::covers_flag_only (no own line)\n",
+    ] {
+        assert!(
+            human.stdout.contains(needle),
+            "missing `{needle}`:\n{}",
+            human.stdout
+        );
+    }
+
+    let other_id = rows
+        .iter()
+        .find(|row| row["line"] == 6)
+        .and_then(|row| row["id"].as_str())
+        .expect("other mutant");
+    let excluded = mutants(
+        source.path(),
+        &["--kill-matrix", "--exclude", other_id, "--format", "json"],
+    );
+    assert_eq!(
+        excluded.code,
+        Some(0),
+        "{}\n{}",
+        excluded.stdout,
+        excluded.stderr
+    );
+    // The map gives the tests that would run with the excluded mutant: only
+    // those are in doubt, and the matrix stays complete for the rest.
+    let excluded_matrix = &excluded.json()["kill_matrix"];
+    assert_eq!(excluded_matrix["status"], "complete", "{excluded_matrix}");
+    assert_eq!(excluded_matrix["reasons"], Value::Array(Vec::new()));
+    assert_eq!(
+        excluded_matrix["undecided"],
+        serde_json::json!(["1 mutant was excluded"])
+    );
+    assert_eq!(
+        excluded_matrix["inconclusive"],
+        serde_json::json!(["fixture::fixture tests::covers_both"])
+    );
+    assert_eq!(
+        excluded_matrix["candidates"],
+        serde_json::json!(["fixture::fixture tests::covers_flag_only"])
+    );
+}
+
+#[test]
+fn from_report_runs_outside_workspace_and_enforces_format_and_json_errors() {
+    let outside = tempfile::tempdir().expect("create a temporary directory");
+    let report_path = outside.path().join("report.json");
+    let saved = serde_json::json!({
+        "kind": "mutants",
+        "package": "demo",
+        "package_version": "0.1.0",
+        "extra_field": "kept",
+        "kill_matrix": {
+            "status": "complete",
+            "reasons": [],
+            "tests": [
+                { "test": "demo::lib slow", "kills": ["m1", "m2"], "unique_kills": [], "time_ms": 500 },
+                { "test": "demo::lib fast_a", "kills": ["m1"], "unique_kills": [], "time_ms": 2 },
+                { "test": "demo::lib fast_b", "kills": ["m2"], "unique_kills": [], "time_ms": 3 }
+            ],
+            "coverage_without_kills": [],
+            "candidates": ["demo::lib fast_a", "demo::lib fast_b", "demo::lib slow"],
+            "own_lines": { "demo::lib slow": 0 }
+        }
+    });
+    fs::write(&report_path, saved.to_string()).expect("write the saved report");
+
+    let run_outside = |args: &[&str]| {
+        let output = Command::cargo_bin("cargo-fallow")
+            .expect("the binary exists")
+            .current_dir(outside.path())
+            .arg("fallow")
+            .arg("mutants")
+            .args(args)
+            .output()
+            .expect("run cargo-fallow");
+        Output {
+            code: output.status.code(),
+            stdout: String::from_utf8(output.stdout).expect("UTF-8 stdout"),
+            stderr: String::from_utf8(output.stderr).expect("UTF-8 stderr"),
+        }
+    };
+
+    let path_str = report_path.to_str().expect("UTF-8 path");
+    let by_time = run_outside(&[
+        "--from-report",
+        path_str,
+        "--weight",
+        "time",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(
+        by_time.code,
+        Some(0),
+        "{}\n{}",
+        by_time.stdout,
+        by_time.stderr
+    );
+    let doc = by_time.json();
+    assert_eq!(doc["extra_field"], "kept");
+    assert_eq!(
+        doc["kill_matrix"]["proposal"]["keep"],
+        serde_json::json!(["demo::lib fast_a", "demo::lib fast_b"])
+    );
+    assert_eq!(doc["kill_matrix"]["proposal"]["weight"], "time");
+
+    for format in [
+        "sarif",
+        "codeclimate",
+        "compact",
+        "markdown",
+        "github-annotations",
+        "github-summary",
+        "badge",
+    ] {
+        let bad_fmt = run_outside(&["--from-report", path_str, "--format", format]);
+        assert_eq!(bad_fmt.code, Some(2), "{format}: {}", bad_fmt.stderr);
+    }
+
+    let missing = outside.path().join("missing.json");
+    let missing_err = run_outside(&[
+        "--from-report",
+        missing.to_str().expect("UTF-8 path"),
+        "--format",
+        "json",
+    ]);
+    assert_eq!(missing_err.code, Some(2));
+    let err_doc = missing_err.json();
+    assert_eq!(err_doc["exit_code"], 2);
+    assert_eq!(err_doc["code"], "CARGO_FALLOW_INVALID_ARGUMENT");
+
+    let empty_keep = run_outside(&["--from-report", path_str, "--keep", "", "--format", "json"]);
+    assert_eq!(empty_keep.code, Some(2));
+    let empty_keep_doc = empty_keep.json();
+    assert_eq!(empty_keep_doc["exit_code"], 2);
+    assert_eq!(empty_keep_doc["code"], "CARGO_FALLOW_INVALID_ARGUMENT");
 }

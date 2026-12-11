@@ -21,6 +21,7 @@ cargo fallow mutants --package my-crate --list --format json
 | `--package <NAME>` | The package to mutate. In a workspace with one package, you can omit this flag. |
 | `--in-diff <REF>` | Run only the mutants on changed lines. See [Changed code](#changed-code). |
 | `--file <PATH>` | Mutate only the code in this file or folder. Give the path from the workspace root. You can repeat the flag. A value that matches no file is an error. |
+| `--exclude <ID>` | Run no mutant with this id, and give it the status `excluded`. You can repeat the flag. See [Exclude](#exclude). |
 | `--test-workspace` | Run each mutant that the package tests do not detect against the tests of each workspace member. |
 | `--format human\|json\|sarif\|codeclimate\|compact\|markdown\|github-annotations\|github-summary` | The output format. The default is `human`. `--inspect` supports only `human` and `json`. |
 | `--quiet` | Hide the progress lines on stderr. |
@@ -33,6 +34,10 @@ cargo fallow mutants --package my-crate --list --format json
 | `--inspect <ID>` | Show one mutant and its tests. See [Inspect](#inspect). |
 | `--no-build` | With `--inspect`, read the coverage map only from the cache. The command compiles nothing and runs no test. |
 | `--list` | List the mutants, and do not run them. See [List](#list). |
+| `--kill-matrix` | Run each selected test of each mutant to its end, and add the kill matrix to the report. See [Kill matrix](#kill-matrix). |
+| `--keep <TEST>` | With `--kill-matrix` or `--from-report`: keep each test whose name contains this value in the removal proposal. You can repeat the flag. See [Removal proposal](#removal-proposal). |
+| `--weight count\|time` | With `--kill-matrix` or `--from-report`: what the removal proposal weighs. See [Removal proposal](#removal-proposal). |
+| `--from-report <PATH>` | Read the JSON report of a `--kill-matrix` run, and make its removal proposal again. The command runs no test. See [Saved report](#saved-report). |
 
 `cargo fallow mutants --help` lists the other flags.
 
@@ -65,7 +70,8 @@ cargo-fallow version), `kind` (`mutants`), `language` (`rust`), `package`,
 `gate_outcomes`, `in_diff` (only with `--in-diff`), `stopped_by` (why the run
 stopped early, else `null`), `elapsed_ms` and `mutants`. Each part of the run also
 has a field: `baseline`, `schema`, `rebuild`, `gaps`, `selection`,
-`workspace_tests` and `guard`.
+`workspace_tests` and `guard`. With `--kill-matrix`, the report also has
+`kill_matrix`. See [Kill matrix](#kill-matrix).
 
 `mutants` has one object for each mutant, sorted by tier, file, line and column.
 These fields describe a mutant:
@@ -78,6 +84,7 @@ These fields describe a mutant:
 | `original`, `replacement` | The start of the original text, and the replacement. |
 | `tier` | `schema` or `rebuild`. |
 | `status` | See [Status](#status). |
+| `killers` | Only with `--kill-matrix`: each test that kills the mutant. See [Kill matrix](#kill-matrix). |
 | `tests_run`, `doctests_run` | The number of tests that gave a result, over all runs. |
 | `duration_ms` | The wall time of the runs. |
 | `actions` | The next steps. |
@@ -118,6 +125,44 @@ memory is not a limit that you set. If the run stops for low memory with
 no pass or fail result. In each of these cases,
 the next run reads the finished results from the journal. See
 [Cache and journal](#cache-and-journal).
+
+## Exclude
+
+No test can detect some mutants. For example, a `<` and a `<=` that compare two
+`Instant` values give different results only when the two values are equal.
+Each run gives such a mutant the status `survived`, so `--fail-on-survivors`
+fails each run. A new survivor is then difficult to see. `--exclude <ID>` takes
+the id of such a mutant, and you can repeat the flag:
+
+```bash
+cargo fallow mutants --package my-crate --fail-on-survivors --exclude 3f6c1d2a9b804e57
+```
+
+- No test runs with the mutant, but the schema build still compiles it.
+- The mutant gets the status `excluded`, a `reason`, and no action.
+  `summary.excluded` gives the number of these mutants.
+- No gate counts an excluded mutant, and the score does not include it. Thus,
+  the `surviving-mutants` gate passes when `--exclude` names each survivor.
+- `--list` also takes the flag, so the list shows the status that a run gives.
+- With `--kill-matrix`, an excluded mutant marks only its selected tests as
+  inconclusive when the coverage map selects a subset. The matrix stays complete
+  when no other condition makes it incomplete. See
+  [Inconclusive tests](#inconclusive-tests).
+- An id that names no mutant of the run changes nothing. Uppercase hexadecimal
+  digits become lowercase. A value that is not 16 hexadecimal digits is a usage
+  error.
+
+The id does not include the line, so an edit in another part of the file
+usually does not change it. These edits give a new id:
+
+- An edit of the text of the mutant.
+- A new name of the file, or of an item around the mutant: a module, a trait,
+  an impl block or a function.
+- The same text added before the mutant in the same function.
+
+To find an id that names no mutant now, use `--list`. An edit in another part
+of the function can let a test detect the mutant, and the id stays the same.
+Therefore, examine each exclusion again when the code changes.
 
 ## Changed code
 
@@ -197,7 +242,8 @@ select the mutants in the same way as in a run.
 The report has the same shape as a run report, and `kind` is `mutants`. These
 values are specific to `--list`:
 
-- Each mutant has the status `pending`, and `actions` is empty.
+- Each mutant has the status `pending`, and `actions` is empty. With
+  `--exclude`, a mutant that the flag names has the status `excluded`.
 - The gate is `skipped`, so the exit code is 0.
 - `schema.candidates` and `rebuild.candidates` give the number of mutants in each
   tier.
@@ -225,7 +271,7 @@ Both modes run `rustc -vV` for the cache key, and with `--in-diff` they also run
 | Tier | Operators | How it runs |
 | --- | --- | --- |
 | `schema` | In a run of both tiers, each operator outside a constant context. Else, only the type-safe operators. | All mutants go into one build. At run time, a switch selects one mutant in each test process, so a mutant needs no compile of its own. If a mutant breaks the build, the removal loop removes it, and that mutant then runs as a rebuild. |
-| `rebuild` | A mutant in a constant context, a deleted arm with a `let` guard, and each mutant that the removal loop removed | Each mutant gets its own rebuild of one scratch copy that the command uses again for each mutant. The rebuild compiles only the test binaries of the selected tests. |
+| `rebuild` | A mutant in a constant context, a deleted arm with a `let` guard, a deleted struct field, a return value of an `impl Trait` type, and each mutant that the removal loop removed | Each mutant gets its own rebuild of one scratch copy that the command uses again for each mutant. The rebuild compiles only the test binaries of the selected tests. |
 
 `relational-operator`, `logical-operator` and `negate-condition` are type-safe by
 construction. `arithmetic-operator`, `unary-operator`, `return-value`,
@@ -248,9 +294,22 @@ A switch has one of these forms:
 - For a deleted arm, the switch is a new guard on the arm. The guard is false when
   the mutant is active, so the value goes to the next arm.
 
+A switch cannot remove a field of a struct expression. Also, an `impl Trait`
+return value can have no switch, because each arm has a different concrete type.
+For these reasons, a `deleted-struct-field` mutant and a `return-value` mutant
+of an `impl Trait` type are always rebuilds.
+
+`deleted-struct-field` deletes one field of a struct expression with a base,
+for example `b` in `S { a: 1, b, ..base }`. The field then gets the value of
+the base. A struct expression with no base gets no such mutant, because the
+expression does not compile without the field.
+
 A switch reads a value at run time, but code in a constant context cannot read a
 run-time value. For that reason, a mutant in a `const fn` or in a `const` item
-stays in the rebuild tier.
+stays in the rebuild tier. The body of a closure in a `const` or a `static` is
+not a constant context, because the compiler does not call the closure. Its
+mutants can go into the schema build. The body of a `const` closure is a
+constant context when the code around it is a constant context.
 
 ## Status
 
@@ -263,7 +322,8 @@ stays in the rebuild tier.
 | `no_coverage` | No test executes the mutant, no build compiles it (for example, it is under a `cfg` that is off), or the package has no test that passes. `reason` says which. |
 | `compile_error` | The mutant does not compile, or its compile took longer than the limit. The limit is 3 times the clean build, with a minimum of 30 seconds. A mutant in a `const fn` can loop in the compiler. |
 | `runtime_error` | The run gave no test result. `reason` says why, for example a kill by the memory guard. |
-| `pending` | The run stopped before this mutant, because of `--time-budget`, `--max-mutants`, `--no-run` or low memory. `--list` gives each mutant this status. |
+| `pending` | The run stopped before this mutant, because of `--time-budget`, `--max-mutants`, `--no-run` or low memory. `--list` gives each non-excluded mutant this status. |
+| `excluded` | `--exclude` names the id of the mutant, so no test ran with it. No gate counts it. |
 
 The score is `killed + timeout` over `killed + timeout + survived`.
 
@@ -277,6 +337,198 @@ also occurs with `--tier schema`. `schema.moved_to_rebuild` gives the number of
 moved mutants.
 
 With `--no-retry`, no mutant gets a second run, and no kill gets a second check.
+
+## Kill matrix
+
+A run stops the tests of a mutant at the first failure, so `killed_by` names
+one test. `--kill-matrix` runs each selected test of each mutant to its end.
+Each test that fails is a killer of the mutant. The `killers` member of the
+mutant lists them in the order of the results, and `killed_by` stays the first
+killer. With the matrix, you can find the tests that other tests make
+redundant.
+
+```bash
+cargo fallow mutants --package my-crate --kill-matrix
+cargo fallow mutants --package my-crate --kill-matrix --format json --quiet
+```
+
+A run with the flag is slower, because each selected test runs to its end. A
+test that the coverage map does not select for a mutant does not run. A test
+that the nextest config stopped at its time limit is not a killer. In the
+second check of a kill, each killer runs again alone. Only the killers that
+fail again stay in `killers`. When a killer cannot run alone, each selected
+test runs again, one at a time.
+
+The `kill_matrix` field of the report has these members:
+
+| Member | Meaning |
+| --- | --- |
+| `status` | `complete` or `incomplete`. |
+| `reasons` | Why the matrix is incomplete. Empty when it is complete. |
+| `tests` | Each test that kills a mutant, sorted by name. `kills` gives the ids of its mutants. `unique_kills` gives the ids of the mutants that no other test kills. |
+| `coverage_without_kills` | The tests with coverage data and no kill. A test with no kill can still have an assert. |
+| `candidates` | The redundant test candidates: the tests with kills and no unique kill. An `inconclusive` test is not a candidate. |
+| `own_lines` | For each test with coverage data, the number of lines that only this test executes. |
+| `proposal` | The tests to keep and the tests to remove together. See [Removal proposal](#removal-proposal). |
+| `undecided` | The mutants with no complete list of killers that leave the matrix complete, in words, for example `1 mutant timed out`. See [Inconclusive tests](#inconclusive-tests). |
+| `inconclusive` | The tests that the run selected for an `undecided` mutant, sorted by name. |
+
+Each test of `tests` also has `time_ms`: its time in the nextest run with no
+mutant, in milliseconds. A doctest has no time, because libtest gives none on
+stable Rust.
+
+Other tests kill each mutant of a candidate. But two tests with the same kills
+are both candidates. If you remove both tests, their mutants have no test.
+Therefore, a candidate is not a test that you can always remove. Examine each
+candidate before you remove it.
+
+A candidate can execute lines that no other test executes. If you remove it,
+those lines have no test, and no kill shows this. The lines can have no
+mutant, or no test kills their mutants. `own_lines` gives the number of these
+lines for each mapped test. Only the files with mutants count. Test code does
+not count, for example the body of a test in a `#[cfg(test)]` module.
+
+The count uses the coverage map, also a map from the cache, and needs no other
+run. When the run has no coverage map, `own_lines` is empty. Unmapped tests
+and doctests have no coverage data, so they have no entry in `own_lines` and
+do not reduce the count of another test. A run with `--file` or `--in-diff`
+counts only the lines of its files.
+
+The matrix is `incomplete` when the run cannot limit missing killer evidence to
+named tests. An incomplete matrix gives no candidate, and `reasons` tells why.
+These conditions make the matrix incomplete:
+
+- A mutant has the status `pending`.
+- A mutant has the status `timeout`, `runtime_error`, `flaky` or `excluded`,
+  and the run does not know which tests ran or would run with it. See
+  [Inconclusive tests](#inconclusive-tests).
+- A mutant is `killed`, with no test named.
+- The run held only some of the mutants of the package: `--file`, `--in-diff`
+  or one `--tier`.
+- The run stopped early, at `--time-budget` or because of low memory.
+- The run used `--no-retry`, so no kill got a second check.
+- The run used `--test-workspace`, so workspace tests ran only on mutants that
+  survived the package tests.
+
+The matrix can miss a killer, for example a test that the nextest config
+stopped at its time limit. Such a miss can only remove a candidate. It cannot
+make a test a candidate. A doctest has a name, and it can be a killer. But the
+doctests run only for a mutant that no nextest test kills, so a doctest kills
+only such mutants.
+
+The flag is part of the journal key. Therefore, a run with the flag and a run
+without the flag do not continue the stopped runs of the other.
+
+The human output gives the matrix after the lists of mutants: its status, the
+number of tests with kills, and each candidate. A candidate with coverage data
+shows its own lines, for example `(no own line)` or `(3 own lines)`.
+
+### Inconclusive tests
+
+A mutant with the status `timeout`, `runtime_error`, `flaky` or `excluded` has
+no complete list of killers. A mutant runs only the tests that the coverage map
+selects for it. An excluded mutant does not run, and the run selects its tests
+from the map in the same way. A test outside that selection has no kill of the
+mutant. Therefore, the mutant does not change whether such a test is a candidate.
+Only the selected tests are in doubt:
+
+- `undecided` gives such mutants in words, and `inconclusive` gives the tests
+  that the run selected for them. These include each doctest when the doctests can run
+  with the mutant.
+- An inconclusive test is not a candidate, because it can have the only kill of
+  an undecided mutant. The proposal keeps it when it has kills, as it keeps a
+  `--keep` test. A test with no kill is not part of the proposal.
+- The matrix stays `complete` for the other tests.
+
+The run does not know the tests of a mutant in these conditions, so the whole
+matrix is `incomplete`:
+
+- The run selected each test for the mutant. For example, the run has no
+  coverage map (`--no-selection`), the map has no line data on the mutant, the
+  map selects each test, or the list of tests is too long for a filter.
+- The result of the mutant comes from the journal of a stopped run.
+
+When the matrix is incomplete, `undecided` and `inconclusive` are empty. The
+human output gives the inconclusive tests before the candidates, and
+`--from-report` keeps them.
+
+### Removal proposal
+
+The candidates are not a set of tests that you can remove together. The
+`proposal` member of the matrix is such a set:
+
+| Member | Meaning |
+| --- | --- |
+| `keep` | The tests with kills that stay. Together, they kill each mutant that a test kills. |
+| `remove` | The tests to remove together, sorted by name. `covered_by` gives the kept tests that kill the mutants of each test. |
+| `unmatched_pins` | The `--keep` values that match no test with kills. |
+| `weight` | `time` with `--weight time`. Absent for `count`. |
+| `keep_ms`, `remove_ms` | The time of the tests on each side, in milliseconds. Absent when a test on that side has no time, or when the side is empty. |
+
+The command makes the proposal in three steps:
+
+1. Each test with kills whose name contains a `--keep` value stays, and each
+   inconclusive test with kills stays. Use `--keep` for a test that you keep
+   for what it specifies, for example a negative case.
+2. The command adds the test that kills the most mutants that no kept test
+   kills. It does this again until the kept tests kill each mutant.
+3. A later pick can make an earlier pick redundant. Thus, the command removes
+   each picked test whose kills the other kept tests have.
+
+The proposal is small, but it is not always the smallest set. The order of the
+names decides a tie, so a second run gives the same proposal. Each test to
+remove has no unique kill, so it is also a candidate. An incomplete matrix
+gives no proposal.
+
+`--weight` sets what step 2 weighs:
+
+- `count`, the default: the number of mutants that no kept test kills. A broad
+  test that kills many mutants is the first pick, so the small tests are the
+  tests to remove.
+- `time`: the number of these mutants for each millisecond of the time of the
+  test (0 ms counts as 1 ms). Step 3 tries the slowest test first. The fast
+  tests are then the cover, and a slow test is a test to remove when the fast
+  tests kill its mutants.
+
+`--weight time` needs the time of each test that it weighs. A `--keep` test or
+an inconclusive test is not weighed. When a weighed test has no time, for
+example a doctest, the run gives a warning, and the report keeps the matrix
+with no proposal. Then use `--from-report` with `--weight time` and `--keep` on
+that test, or with `--weight count`.
+
+`--keep` and `--weight` need `--kill-matrix` or `--from-report`. A `--keep`
+value that matches no test does not stop the run, and `unmatched_pins` gives
+it. The two flags change only the report, so they are not part of the journal
+key. The human output gives the proposal after the candidates. It gives each
+test to remove, its own lines, and the kept tests that kill its mutants. It
+also gives the time of each side.
+
+### Saved report
+
+`--from-report <PATH>` reads the JSON report of a `--kill-matrix` run. It makes
+the proposal again with the `--keep` and `--weight` values that you give. The
+command reads no workspace, compiles nothing and runs no test, so a new
+`--keep` value needs no new run.
+
+```bash
+cargo fallow mutants --package my-crate --kill-matrix --format json --quiet > report.json
+cargo fallow mutants --from-report report.json --keep rejects_empty_input
+cargo fallow mutants --from-report report.json --weight time --format json
+```
+
+- With `--format json`, the command writes the saved report with the new
+  `proposal`. The human output gives the package and the kill matrix, as a run
+  does. The other formats are not available.
+- Without `--weight`, the command uses the weight of the saved proposal, or
+  `count` when the report has no proposal. Therefore, the same `--keep` values as in
+  the run give the proposal of the run.
+- The candidates, the unique kills and the status of the matrix stay as the run
+  gave them, because a `--keep` value does not change them.
+- A report with no kill matrix gives the exit code 2. With `--weight time`, a
+  weighed test with no time also gives the exit code 2.
+- You cannot use `--from-report` with a flag that selects or runs mutants, or
+  with a flag that reads the workspace, for example `--package`, `--jobs` or
+  `--locked`.
 
 ## Safety
 
@@ -412,7 +664,17 @@ The `gaps` part of the report counts the code that a run does not test:
   aborts writes no profile. A mutant that only such a child executes gets
   `no_coverage`. A child with an empty environment writes a profile under the
   default name in the working folder of the test. The command finds that file,
-  and the test then runs for each mutant.
+  and the test then runs for each mutant. A child in another working folder
+  writes the file where the command does not look, so the test has no data for
+  the lines of the child. A test that keeps `LLVM_PROFILE_FILE` in the
+  environment of the child avoids both, because the child then writes its
+  profile where the command reads it:
+
+  ```rust
+  Command::new(env!("CARGO_BIN_EXE_app"))
+      .env_clear()
+      .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|path| ("LLVM_PROFILE_FILE", path)))
+  ```
 - The coverage counters are not atomic. In theory, a race in a test with threads
   can hide an executed line. The command does not enable atomic counters.
 - Without `--test-workspace`, only the tests of the package run. The tests of a

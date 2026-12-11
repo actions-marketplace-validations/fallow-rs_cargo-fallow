@@ -26,6 +26,8 @@ pub enum Status {
     RuntimeError,
     /// The run stopped before this mutant, or the command ran no mutant.
     Pending,
+    /// `--exclude` names the id: the mutant does not run and counts for no gate.
+    Excluded,
 }
 
 impl Status {
@@ -40,6 +42,7 @@ impl Status {
             Self::CompileError => "compile_error",
             Self::RuntimeError => "runtime_error",
             Self::Pending => "pending",
+            Self::Excluded => "excluded",
         }
     }
 }
@@ -63,6 +66,9 @@ pub struct Verdict {
     pub reason: Option<String>,
     /// The first test that failed.
     pub killed_by: Option<String>,
+    /// Each test that failed with the mutant and passes with none, in the order of
+    /// their results. With `--kill-matrix` this is each killer of the mutant.
+    pub killers: Vec<String>,
 }
 
 impl Verdict {
@@ -72,6 +78,7 @@ impl Verdict {
             status,
             reason: None,
             killed_by: None,
+            killers: Vec::new(),
         }
     }
 
@@ -84,9 +91,17 @@ impl Verdict {
     }
 
     /// A kill by one test.
+    #[cfg(test)]
     pub fn killed(test: impl Into<String>) -> Self {
+        Self::killed_by_each(vec![test.into()])
+    }
+
+    /// A kill by each test in `tests`, the first of them first. An empty list is a
+    /// kill by no named test.
+    pub fn killed_by_each(tests: Vec<String>) -> Self {
         Self {
-            killed_by: Some(test.into()),
+            killed_by: tests.first().cloned(),
+            killers: tests,
             ..Self::new(Status::Killed)
         }
     }
@@ -244,6 +259,7 @@ mod tests {
             status: Status::Flaky,
             reason: Some("the first run failed a test, and the second run passed".to_owned()),
             killed_by: Some("t".to_owned()),
+            killers: vec!["t".to_owned()],
         };
         let result = merge_retry(Verdict::new(Status::Survived), retry, true);
         assert_eq!(result.status, Status::Flaky);
@@ -287,13 +303,14 @@ mod tests {
             Status::CompileError,
             Status::RuntimeError,
             Status::Pending,
+            Status::Excluded,
         ];
         let names = serde_json::to_string(&all).unwrap_or_default();
         let joined: Vec<String> = all.iter().map(|s| format!("\"{}\"", s.name())).collect();
         assert_eq!(names, format!("[{}]", joined.join(",")));
         assert_eq!(
             names,
-            r#"["killed","survived","timeout","flaky","no_coverage","compile_error","runtime_error","pending"]"#
+            r#"["killed","survived","timeout","flaky","no_coverage","compile_error","runtime_error","pending","excluded"]"#
         );
     }
 }

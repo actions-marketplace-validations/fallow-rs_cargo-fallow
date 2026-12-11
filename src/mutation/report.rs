@@ -6,6 +6,7 @@ use fallow_report_protocol::{GateFile, GateOutcome, GateStatus};
 use serde::Serialize;
 
 use crate::gates::RustGateName;
+use crate::mutation::kill_matrix::KillMatrix;
 use crate::mutation::removal::{RoundRecord, Via};
 use crate::mutation::status::{Status, Tier, score};
 use crate::mutation::testrun::TestRun;
@@ -44,6 +45,10 @@ pub struct MutantRow {
     /// The first test that failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub killed_by: Option<String>,
+    /// Each test that kills the mutant. Only a `--kill-matrix` run fills it: a run
+    /// without the flag stops at the first failure.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub killers: Vec<String>,
     /// True when the mutant got a second run.
     pub retried: bool,
     /// True when the mutant broke the schema and then ran in a rebuild.
@@ -60,6 +65,12 @@ pub struct MutantRow {
     /// mutant ran each test.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub no_line_data: bool,
+    /// The tests that ran with an undecided mutant (a timeout, a runtime error, a
+    /// flaky result), or that the coverage map selects for an excluded mutant, as
+    /// `killed_by` names them, for the kill matrix. `None` when each nextest test
+    /// ran or would run, or the mutant comes from the journal.
+    #[serde(skip)]
+    pub covering: Option<Vec<String>>,
     /// The read-only next steps. The tool never writes a test or changes code, so
     /// no action can be applied automatically.
     pub actions: Vec<Action>,
@@ -105,7 +116,8 @@ pub fn actions_for(row: &MutantRow, inspect: &str) -> Vec<Action> {
         | Status::Timeout
         | Status::CompileError
         | Status::RuntimeError
-        | Status::Pending => return Vec::new(),
+        | Status::Pending
+        | Status::Excluded => return Vec::new(),
     };
     vec![Action {
         kind: INSPECT_ACTION,
@@ -113,6 +125,20 @@ pub fn actions_for(row: &MutantRow, inspect: &str) -> Vec<Action> {
         description,
         command: format!("{inspect} {}", row.id),
     }]
+}
+
+/// The reason of a row with the status `excluded`.
+pub const EXCLUDED_REASON: &str = "`--exclude` names this mutant";
+
+/// Gives the row the status `excluded`, with no test result, when `ids` holds its
+/// id. Returns whether it did.
+pub fn exclude(ids: &[String], row: &mut MutantRow) -> bool {
+    if !ids.contains(&row.id) {
+        return false;
+    }
+    row.status = Status::Excluded;
+    row.reason = Some(EXCLUDED_REASON.to_owned());
+    true
 }
 
 /// The SARIF message of a survivor.
@@ -185,6 +211,8 @@ pub struct Summary {
     pub runtime_error: usize,
     /// See [`Status::Pending`].
     pub pending: usize,
+    /// See [`Status::Excluded`].
+    pub excluded: usize,
     /// Detected mutants in percent, or `None` with no test result.
     pub score: Option<f64>,
 }
@@ -206,6 +234,7 @@ impl Summary {
                 Status::CompileError => &mut summary.compile_error,
                 Status::RuntimeError => &mut summary.runtime_error,
                 Status::Pending => &mut summary.pending,
+                Status::Excluded => &mut summary.excluded,
             };
             *count += 1;
         }
@@ -411,6 +440,11 @@ pub struct SelectionInfo {
     pub tests_unmapped: Vec<String>,
     /// The tests that fail when they run alone with no mutant. They decide nothing.
     pub tests_fail_alone: Vec<String>,
+    /// The tests with data in the map, as the map names them. Only the kill matrix
+    /// reads them, so the report does not have them.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub mapped_tests: Vec<String>,
     /// The mutants with no coverage data on their lines, so they ran each test.
     pub mutants_without_line_data: usize,
     /// The mutants that the journal gave. These mutants did not run again.
@@ -419,6 +453,11 @@ pub struct SelectionInfo {
     pub tests_run: u64,
     /// The sum of `doctests_run` over the mutants.
     pub doctests_run: u64,
+    /// The own lines of each test of the map, with `--kill-matrix`. Only the kill
+    /// matrix reads them, so the report has them there.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub own_lines: BTreeMap<String, u32>,
 }
 
 /// The guard part of the report.
@@ -504,6 +543,9 @@ pub struct Report {
     pub workspace_tests: Option<WorkspaceTests>,
     /// The memory guard.
     pub guard: GuardInfo,
+    /// The kill matrix of a `--kill-matrix` run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kill_matrix: Option<KillMatrix>,
     /// Each mutant, by tier, file and offset.
     pub mutants: Vec<MutantRow>,
 }
@@ -613,6 +655,7 @@ mod tests {
             status,
             reason: None,
             killed_by: None,
+            killers: Vec::new(),
             retried: false,
             removed_from_schema: false,
             under_cfg: false,
@@ -620,8 +663,30 @@ mod tests {
             tests_run: 0,
             doctests_run: 0,
             no_line_data: false,
+            covering: None,
             actions: Vec::new(),
         }
+    }
+
+    #[test]
+    fn an_excluded_row_counts_for_no_gate_and_has_no_action() {
+        let mut excluded = row("a.rs", Status::Pending);
+        excluded.id = "00000000000000ab".to_owned();
+        let mut other = row("a.rs", Status::Survived);
+        let ids = ["00000000000000ab".to_owned()];
+        assert!(exclude(&ids, &mut excluded));
+        assert!(!exclude(&ids, &mut other));
+        assert_eq!(excluded.status, Status::Excluded);
+        assert_eq!(excluded.reason.as_deref(), Some(EXCLUDED_REASON));
+        assert_eq!(other.status, Status::Survived);
+        assert!(actions_for(&excluded, "inspect").is_empty());
+        let summary = Summary::of(&[excluded.clone(), other]);
+        assert_eq!(
+            (summary.total, summary.excluded, summary.survived),
+            (2, 1, 1)
+        );
+        let gate = survivor_gate(&[excluded], false, true);
+        assert_eq!(gate.status, GateStatus::Pass);
     }
 
     #[test]
@@ -714,6 +779,7 @@ mod tests {
                     kills: 0,
                     jobs: 1,
                 },
+                kill_matrix: None,
                 mutants: Vec::new(),
             };
             report.gate_has_no_verdict()
