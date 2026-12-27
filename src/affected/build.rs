@@ -16,7 +16,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 use std::time::SystemTime;
@@ -60,7 +60,8 @@ impl Dirs {
             .join("tests")
             .join(format!("{key:016x}"));
         Self {
-            target: maps.join("target"),
+            // Cargo does not track the wrapper's choice of crates for coverage.
+            target: maps.join("target-local"),
             profiles: maps.join("profiles"),
             maps,
         }
@@ -122,7 +123,10 @@ pub fn build(input: &BuildInput<'_>) -> Result<Built, CliError> {
     remove_folder(&dirs.profiles)?;
     fs::create_dir_all(&dirs.profiles)
         .map_err(|err| io_failed("create the profile folder", &err))?;
-    let env = Env::new(input, &tools, &host)?;
+    let root = fs::canonicalize(input.root)
+        .map_err(|err| io_failed("resolve the workspace root", &err))?;
+    let env = Env::new(input, &tools, &host, &root)?;
+    let incomplete = incomplete_packages(input, &env, &root, &host)?;
     let before = default_profiles(input.package_dirs);
     run_tests(input, &env)?;
     let lost: Vec<PathBuf> = default_profiles(input.package_dirs)
@@ -133,8 +137,13 @@ pub fn build(input: &BuildInput<'_>) -> Result<Built, CliError> {
         // A failed removal only leaves a file that the run wrote.
         let _ = fs::remove_file(profile);
     }
-    let suites = list(input, &env)?;
-    let functions = export(input.root, &tools, dirs, &suites)?;
+    let suites = list(input, &env, &incomplete)?;
+    let functions =
+        if !suites.incomplete.is_empty() && suites.incomplete.len() == suites.tests.len() {
+            Functions::default()
+        } else {
+            export(input.root, &tools, dirs, &suites)?
+        };
     let records = read_records(&dirs.profiles);
     let mut map = join(input.commit, rustc, &suites, &functions, records);
     map.feature_flags = input.feature_flags.to_vec();
@@ -213,7 +222,12 @@ struct Env {
 }
 
 impl Env {
-    fn new(input: &BuildInput<'_>, tools: &Tools, host: &str) -> Result<Self, CliError> {
+    fn new(
+        input: &BuildInput<'_>,
+        tools: &Tools,
+        host: &str,
+        root: &Path,
+    ) -> Result<Self, CliError> {
         let exe = std::env::current_exe()
             .map_err(|err| io_failed("find the path of cargo-fallow", &err))?;
         let exe = exe.to_string_lossy().into_owned();
@@ -249,6 +263,7 @@ impl Env {
             &exe,
             &configured_wrapper(input.root),
             host,
+            &path_text(root),
         ));
         let restore: BTreeMap<&str, Option<String>> = vars
             .iter()
@@ -455,11 +470,72 @@ fn tail(log: &Path) -> String {
     lines[lines.len().saturating_sub(20)..].join("\n")
 }
 
+/// An outside crate can compile a local generic or inline function without
+/// counters. No profile can tell which tests ran that copy. Keep the tests of
+/// each dependent package unmapped, also for an indirect dependency.
+fn incomplete_packages(
+    input: &BuildInput<'_>,
+    env: &Env,
+    root: &Path,
+    host: &str,
+) -> Result<FxHashSet<String>, CliError> {
+    let mut flags = vec!["--filter-platform".to_owned(), host.to_owned()];
+    flags.extend_from_slice(input.cargo_flags);
+    flags.extend_from_slice(input.feature_flags);
+    let mut command = cargo_metadata::MetadataCommand::new();
+    command
+        .cargo_path("cargo")
+        .current_dir(input.root)
+        .other_options(flags);
+    for (key, value) in &env.vars {
+        command.env(key, value);
+    }
+    let metadata = crate::workspace::run_metadata(&command)
+        .map_err(|err| failed(format!("cargo metadata failed: {err}")))?;
+    let resolve = metadata
+        .resolve
+        .ok_or_else(|| failed("cargo metadata gave no dependencies".to_owned()))?;
+    let local: FxHashSet<_> = metadata
+        .packages
+        .iter()
+        .filter(|pkg| {
+            pkg.manifest_path
+                .parent()
+                .is_some_and(|dir| canonical(dir.as_std_path()).starts_with(root))
+        })
+        .map(|pkg| &pkg.id)
+        .collect();
+    let mut incomplete: FxHashSet<_> = metadata
+        .workspace_members
+        .iter()
+        .filter(|id| !local.contains(*id))
+        .collect();
+    loop {
+        let before = incomplete.len();
+        for node in &resolve.nodes {
+            let outside = !local.contains(&node.id);
+            if node
+                .deps
+                .iter()
+                .any(|dep| incomplete.contains(&dep.pkg) || (outside && local.contains(&dep.pkg)))
+            {
+                incomplete.insert(&node.id);
+            }
+        }
+        if incomplete.len() == before {
+            break;
+        }
+    }
+    Ok(incomplete.into_iter().map(ToString::to_string).collect())
+}
+
 /// The binaries of the instrumented build.
 #[derive(Debug, Default)]
 struct Suites {
     /// The binary id and package of each test binary, by its path.
     tests: BTreeMap<PathBuf, (String, String)>,
+    /// Test binaries that can run local code without counters.
+    incomplete: FxHashSet<String>,
     /// The other binaries, for example a binary that an integration test starts.
     other: BTreeSet<PathBuf>,
     /// Each test that the run had to run. A test with no record still goes to
@@ -490,6 +566,8 @@ struct ListBinary {
 
 #[derive(Deserialize)]
 struct ListSuite {
+    #[serde(rename = "package-id")]
+    package_id: String,
     #[serde(rename = "binary-id")]
     binary_id: String,
     #[serde(rename = "binary-path")]
@@ -513,7 +591,11 @@ struct FilterMatch {
     status: String,
 }
 
-fn list(input: &BuildInput<'_>, env: &Env) -> Result<Suites, CliError> {
+fn list(
+    input: &BuildInput<'_>,
+    env: &Env,
+    incomplete: &FxHashSet<String>,
+) -> Result<Suites, CliError> {
     let log = input.dirs.maps.join("nextest-list.json");
     let mut command = env.cargo(input.root);
     command
@@ -535,8 +617,17 @@ fn list(input: &BuildInput<'_>, env: &Env) -> Result<Suites, CliError> {
     let text = fs::read_to_string(&log).map_err(|err| io_failed("read the test list", &err))?;
     let parsed: ListJson = serde_json::from_str(&text)
         .map_err(|err| failed(format!("cannot read the test list of nextest: {err}")))?;
+    // Any test can start a non-test binary of the workspace.
+    let incomplete_child = parsed
+        .meta
+        .non_test_binaries
+        .keys()
+        .any(|id| incomplete.contains(id));
     let mut suites = Suites::default();
     for suite in parsed.suites.into_values() {
+        if incomplete_child || incomplete.contains(&suite.package_id) {
+            suites.incomplete.insert(suite.binary_id.clone());
+        }
         for (name, case) in &suite.testcases {
             let matches = case
                 .filter_match
@@ -578,7 +669,28 @@ struct Functions {
     /// A test that ran a function outside this set ran a binary whose export
     /// failed, so its data is not complete.
     known: FxHashSet<u64>,
+    /// Count each file and range once per hash, even across binaries.
     spans: usize,
+}
+
+impl Functions {
+    fn insert(&mut self, hash: u64, location: (String, LineRange)) {
+        let locations = self.by_hash.entry(hash).or_default();
+        if !locations.contains(&location) {
+            locations.push(location);
+            self.spans += 1;
+        }
+    }
+
+    fn merge(mut self, other: Self) -> Self {
+        self.known.extend(other.known);
+        for (hash, locations) in other.by_hash {
+            for location in locations {
+                self.insert(hash, location);
+            }
+        }
+        self
+    }
 }
 
 #[derive(Deserialize)]
@@ -633,31 +745,32 @@ fn export(root: &Path, tools: &Tools, dirs: &Dirs, suites: &Suites) -> Result<Fu
             "`llvm-profdata merge` of the seed profiles failed".to_owned(),
         ));
     }
-    let next = Mutex::new(suites.tests.keys().chain(&suites.other));
-    let found: Mutex<Functions> = Mutex::new(Functions::default());
-    let jobs = thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let binaries: Vec<_> = suites.tests.keys().chain(&suites.other).collect();
+    let next = AtomicUsize::new(0);
+    let jobs = thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(binaries.len());
+    let mut parts: Vec<_> = std::iter::repeat_with(Functions::default)
+        .take(jobs)
+        .collect();
     thread::scope(|scope| {
-        for index in 0..jobs {
-            let (next, found, seed) = (&next, &found, &seed);
+        for (index, found) in parts.iter_mut().enumerate() {
+            let (next, binaries, seed) = (&next, &binaries, &seed);
+            let out = dirs.profiles.join(format!("export-{index}.json"));
             scope.spawn(move || {
-                loop {
-                    let Some(binary) = next.lock().ok().and_then(|mut queue| queue.next()) else {
-                        return;
-                    };
-                    let out = dirs.profiles.join(format!("export-{index}.json"));
-                    let Some(export) = export_one(tools, seed, binary, &out) else {
-                        continue;
-                    };
-                    if let Ok(mut found) = found.lock() {
-                        add_functions(&mut found, root, export);
+                let mut paths = FxHashMap::default();
+                while let Some(binary) = binaries.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    if let Some(export) = export_one(tools, seed, binary, &out) {
+                        add_functions(found, root, &mut paths, export);
                     }
                 }
             });
         }
     });
-    found
-        .into_inner()
-        .map_err(|_| failed("a thread of the export stopped".to_owned()))
+    Ok(parts
+        .into_iter()
+        .reduce(Functions::merge)
+        .unwrap_or_default())
 }
 
 fn export_one(tools: &Tools, seed: &Path, binary: &Path, out: &Path) -> Option<Export> {
@@ -685,27 +798,27 @@ fn export_one(tools: &Tools, seed: &Path, binary: &Path, out: &Path) -> Option<E
     export
 }
 
-fn add_functions(found: &mut Functions, root: &Path, export: Export) {
+fn add_functions(
+    found: &mut Functions,
+    root: &Path,
+    paths: &mut FxHashMap<String, Option<String>>,
+    export: Export,
+) {
     for data in export.data {
         for function in data.functions {
-            found.known.insert(runner::name_hash(&function.name));
-            let Some(file) = function
-                .filenames
-                .first()
-                .and_then(|name| relative(root, name))
+            let hash = runner::name_hash(&function.name);
+            found.known.insert(hash);
+            let Some(name) = function.filenames.into_iter().next() else {
+                continue;
+            };
+            let Some(file) = paths
+                .entry(name)
+                .or_insert_with_key(|name| relative(root, name))
             else {
                 continue;
             };
-            let Some(range) = span(&function.regions) else {
-                continue;
-            };
-            let entry = found
-                .by_hash
-                .entry(runner::name_hash(&function.name))
-                .or_default();
-            if !entry.contains(&(file.clone(), range)) {
-                entry.push((file, range));
-                found.spans += 1;
+            if let Some(range) = span(&function.regions) {
+                found.insert(hash, (file.clone(), range));
             }
         }
     }
@@ -854,7 +967,7 @@ fn add_record(
         .all(|hash| functions.known.contains(hash));
     let index = u32::try_from(map.tests.len())
         .ok()
-        .filter(|_| record.usable && complete);
+        .filter(|_| record.usable && complete && !suites.incomplete.contains(binary_id));
     let Some(index) = index else {
         map.unmapped.push(test);
         return;
@@ -954,15 +1067,18 @@ mod tests {
             PathBuf::from("/t/deps/core-1"),
             ("core".to_owned(), "core".to_owned()),
         );
-        let mut functions = Functions::default();
+        let location = ("src/lib.rs".to_owned(), (1, 5));
+        let mut first = Functions::default();
+        first.known.insert(1);
+        first.insert(1, location.clone());
+        let mut second = Functions::default();
         // Hash 3 is a function outside the workspace. Hash 4 is in no export.
-        functions.known.extend([1, 2, 3]);
-        functions
-            .by_hash
-            .insert(1, vec![("src/lib.rs".to_owned(), (1, 5))]);
-        functions
-            .by_hash
-            .insert(2, vec![("src/lib.rs".to_owned(), (8, 9))]);
+        second.known.extend([1, 2, 3]);
+        second.insert(1, location.clone());
+        second.insert(2, location);
+        second.insert(2, ("src/lib.rs".to_owned(), (8, 9)));
+        let functions = first.merge(second);
+        assert_eq!(functions.spans, 3);
         let record = |name: &str, usable: bool, functions: Vec<u64>| Record {
             binary: PathBuf::from("/t/deps/core-1"),
             name: name.to_owned(),
