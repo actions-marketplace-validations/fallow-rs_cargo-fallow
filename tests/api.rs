@@ -678,3 +678,100 @@ fn an_unread_file_of_a_dependency_keeps_the_manifest_findings() {
     );
     assert_eq!(skipped(&report), ["demo"], "{report:#}");
 }
+
+/// `api` reads only the selected libraries and the libraries that they depend
+/// on. No selected library can call the exported macro of `macros` here, so the
+/// `mod` declaration in that macro adds no file and no path.
+#[test]
+fn an_exported_macro_counts_only_for_a_library_that_can_call_it() {
+    let dir = tempfile::tempdir().expect("create a temporary directory");
+    let repo = Repo { dir };
+    let root = repo.root();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"demo\", \"macros\"]\nresolver = \"3\"\n",
+    )
+    .expect("write the root manifest");
+    let lib = "local! {}\npub fn kept() {}\npub use kept as alias;\n";
+    package(
+        root,
+        "demo",
+        "0.1.0",
+        "",
+        "",
+        &format!("{lib}pub fn gone() {{}}\n"),
+    );
+    let exported = "#[macro_export]\nmacro_rules! local { () => { mod deep; pub use deep::*; }; }\n#[macro_export]\nmacro_rules! kept { () => {}; }\n";
+    package(root, "macros", "0.1.0", "publish = false\n", "", exported);
+    // `demo` does not declare this file. The parser cannot read it.
+    fs::write(root.join("demo/src/deep.rs"), too_deep()).expect("write deep.rs");
+    repo.git(&["init", "-q"]);
+    repo.git(&["add", "-A"]);
+    repo.git(&["commit", "-q", "-m", "base"]);
+    repo.git(&["checkout", "-q", "-b", "feature"]);
+    fs::write(root.join("demo/src/lib.rs"), lib).expect("write lib.rs");
+    repo.git(&["commit", "-q", "-am", "head"]);
+
+    let (_, report) = repo.json(&["api", "--base", "main"]);
+    assert!(skipped(&report).is_empty(), "{report:#}");
+    assert_eq!(
+        changes(&report),
+        [entry("demo", "removed", "demo::gone")],
+        "{report:#}"
+    );
+
+    // With the dependency, the call can be the exported macro.
+    let depends = "[dependencies]\nmacros = { path = \"../macros\" }\n";
+    package(root, "demo", "0.1.0", "", depends, lib);
+    repo.git(&["commit", "-q", "-am", "depend on macros"]);
+    let (_, report) = repo.json(&["api", "--base", "main"]);
+    assert_eq!(skipped(&report), ["demo"], "{report:#}");
+}
+
+/// Both trees use the libraries of either tree. `other` has a hidden local
+/// module with the name of `demo`, so its `impl` block counts for the type of
+/// `demo`. When `demo` drops the dependency, the block must count at HEAD too.
+#[test]
+fn a_dropped_dependency_removes_no_item_of_an_unchanged_library() {
+    let dir = tempfile::tempdir().expect("create a temporary directory");
+    let repo = Repo { dir };
+    let root = repo.root();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"demo\", \"other\"]\nresolver = \"3\"\n",
+    )
+    .expect("write the root manifest");
+    let lib = "pub struct Widget;\npub fn gone() {}\n";
+    let depends = "[dependencies]\nother = { path = \"../other\" }\n";
+    package(root, "demo", "0.1.0", "", depends, lib);
+    package(
+        root,
+        "other",
+        "0.1.0",
+        "publish = false\n",
+        "[dev-dependencies]\ndemo = { path = \"../demo\" }\n",
+        "include!(\"local.rs\");\nimpl demo::Widget {\n    pub fn local(&self) {}\n}\n",
+    );
+    fs::write(
+        root.join("other/src/local.rs"),
+        "mod demo { pub struct Widget; }\n",
+    )
+    .expect("write local.rs");
+    repo.git(&["init", "-q"]);
+    repo.git(&["add", "-A"]);
+    repo.git(&["commit", "-q", "-m", "base"]);
+    repo.git(&["checkout", "-q", "-b", "feature"]);
+    package(root, "demo", "0.1.0", "", "", "pub struct Widget;\n");
+    repo.git(&["commit", "-q", "-am", "head"]);
+
+    let (_, report) = repo.json(&["api", "--base", "main"]);
+    let removed: Vec<_> = changes(&report)
+        .into_iter()
+        .filter(|(_, change, _)| change == "removed")
+        .collect();
+    assert_eq!(
+        removed,
+        [entry("demo", "removed", "demo::gone")],
+        "{report:#}"
+    );
+}

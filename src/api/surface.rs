@@ -12,25 +12,20 @@
 //! variant.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use xxhash_rust::xxh3::xxh3_128;
 
 use crate::api::headers::{self, Fact, Facts};
-use crate::graph::extract::{Binding, ItemKind, Vis, extract};
+use crate::graph::extract::{Binding, ItemKind, Vis, extract_and};
 use crate::graph::resolve::Resolver;
-use crate::graph::{
-    self, CrateId, CrateKind, Extern, Graph, GraphFile, ImportScope, ItemId, ModuleId,
-};
+use crate::graph::{self, CrateId, CrateKind, Graph, GraphFile, ImportScope, ItemId, ModuleId};
 use crate::macro_modules::folder_files;
 use crate::modules::TargetRoot;
-use crate::parse::Edition;
-use crate::source_set::{MAX_WORKERS, SourceSet, has_generated_marker, is_generated};
-use crate::workspace::{Member, Workspace, parse_edition};
+use crate::parse::{Edition, ParseOutcome};
+use crate::source_set::{SourceSet, has_generated_marker, is_generated};
+use crate::workspace::{LinkKind, Member, Target, Workspace, parse_edition};
 
 /// The deepest module chain of a walk. A deeper chain is a cycle of
 /// re-exports.
@@ -115,13 +110,61 @@ impl Selection {
         }
     }
 
-    /// True when `api` reads the library: a library that `visibility` treats
-    /// as an external API. Without `public-crates`, these are the libraries
-    /// that a registry can publish and the excluded libraries.
-    fn reads(&self, krate: &graph::Crate) -> bool {
-        krate.kind.is_library()
-            && crate::visibility::is_api(krate, &self.exclude, self.public.as_deref())
+    /// True when `api` reads the library of the member: a library that
+    /// `visibility` treats as an external API. Without `public-crates`, these
+    /// are the libraries that a registry can publish and the excluded libraries.
+    fn reads(&self, member: &Member) -> bool {
+        library(member).is_some_and(|target| {
+            crate::visibility::is_api_library(
+                &graph::crate_name(&target.name),
+                &member.name,
+                member.published,
+                &self.exclude,
+                self.public.as_deref(),
+            )
+        })
     }
+}
+
+/// The library or proc-macro target of a member.
+fn library(member: &Member) -> Option<&Target> {
+    member
+        .targets
+        .iter()
+        .find(|target| CrateKind::of(target).is_library())
+}
+
+/// The names of the packages that `selection` reads in one of `trees`, and of
+/// each member that their libraries depend on, also through other members. A
+/// build-dependency does not count, because no path of a library can name it.
+///
+/// Both trees need the same packages. A library that only one graph has can
+/// change the resolution of a path, and that is no API change.
+pub fn library_closure<'w>(trees: [&'w Workspace; 2], selection: &Selection) -> FxHashSet<&'w str> {
+    let mut members: FxHashMap<&str, Vec<&Member>> = FxHashMap::default();
+    for member in trees.iter().flat_map(|tree| &tree.members) {
+        members.entry(&member.name).or_default().push(member);
+    }
+    let mut stack: Vec<&str> = members
+        .values()
+        .flatten()
+        .filter(|member| selection.reads(member))
+        .map(|member| member.name.as_str())
+        .collect();
+    let mut closure: FxHashSet<&str> = FxHashSet::default();
+    while let Some(name) = stack.pop() {
+        if let Some(versions) = members.get(name)
+            && closure.insert(name)
+        {
+            let links = versions.iter().flat_map(|member| &member.links);
+            stack.extend(
+                links
+                    .filter(|link| link.kind != LinkKind::Build)
+                    .map(|link| link.package.as_str()),
+            );
+        }
+    }
+    closure
 }
 
 /// A content-addressed key for one parsed file: edition, byte length and
@@ -132,51 +175,71 @@ fn content_key(edition: Edition, text: &str) -> ContentKey {
     (edition, text.len(), xxh3_128(text.as_bytes()))
 }
 
-/// Shared parse caches across the base and head trees so unchanged files parse
-/// at most once.
+/// The facts of one file for the graph and for the headers, from one parse.
+#[derive(Clone)]
+struct LoadedFile {
+    graph: GraphFile,
+    headers: Arc<Facts>,
+}
+
+/// The parsed files of the base and head trees, so an unchanged file parses
+/// one time.
 #[derive(Default)]
 pub struct Cache {
-    graph_files: Arc<Mutex<FxHashMap<ContentKey, GraphFile>>>,
-    header_facts: Mutex<FxHashMap<ContentKey, Arc<Facts>>>,
+    files: Arc<Mutex<FxHashMap<ContentKey, LoadedFile>>>,
 }
 
-struct LoadedFile {
-    key: ContentKey,
-    file: GraphFile,
+fn load_file(edition: Edition, source: &str) -> Result<LoadedFile, ParseOutcome> {
+    let (facts, headers) = extract_and(source, edition, headers::facts_of)?;
+    Ok(LoadedFile {
+        graph: GraphFile {
+            facts: Arc::new(facts),
+            generated: is_generated(source) || has_generated_marker(source),
+        },
+        headers: Arc::new(headers),
+    })
 }
 
-/// Reads the API of each published library of `workspace`.
-pub fn surface(workspace: &Workspace, selection: &Selection, cache: &Cache) -> Surface {
+/// Reads the API of each library of `workspace` that `selection` reads.
+/// `closure` is the [`library_closure`] of both trees.
+pub fn surface(
+    workspace: &Workspace,
+    selection: &Selection,
+    closure: &FxHashSet<&str>,
+    cache: &Cache,
+) -> Surface {
     let root = workspace.root.as_std_path();
-    let graph_cache = Arc::clone(&cache.graph_files);
+    let selected: FxHashSet<&str> = workspace
+        .members
+        .iter()
+        .filter(|member| selection.reads(member))
+        .map(|member| member.name.as_str())
+        .collect();
+    let files = Arc::clone(&cache.files);
     let source_set: SourceSet<LoadedFile> = SourceSet::new(
         root,
         Box::new(move |_path, edition, source| {
             let key = content_key(edition, source);
-            let cached = graph_cache
+            let cached = files
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get(&key)
                 .cloned();
             if let Some(cached) = cached {
-                return Ok(LoadedFile { key, file: cached });
+                return Ok(cached);
             }
-            let generated = is_generated(source) || has_generated_marker(source);
-            let facts = extract(source, edition)?;
-            let file = GraphFile {
-                facts: Arc::new(facts),
-                generated,
-            };
-            graph_cache
+            let loaded = load_file(edition, source)?;
+            files
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(key, file.clone());
-            Ok(LoadedFile { key, file })
+                .insert(key, loaded.clone());
+            Ok(loaded)
         }),
     );
     let library_roots: Vec<TargetRoot> = workspace
         .members
         .iter()
+        .filter(|member| closure.contains(member.name.as_str()))
         .flat_map(|member| member.targets.iter())
         .filter(|target| CrateKind::of(target).is_library())
         .map(|target| TargetRoot {
@@ -186,44 +249,32 @@ pub fn surface(workspace: &Workspace, selection: &Selection, cache: &Cache) -> S
         })
         .collect();
     source_set.warm(&library_roots, |visit, loaded| {
-        let mut modules = loaded.file.facts.modules.clone();
-        for (_, folder) in &loaded.file.facts.module_folders {
+        let mut modules = loaded.graph.facts.modules.clone();
+        for (_, folder) in &loaded.graph.facts.module_folders {
             modules.extend(folder_files(root, visit, folder));
         }
         modules
     });
-    let module_graph = graph::build_libraries_from(workspace, &|path, edition| match source_set
-        .get(path, edition)
-        .as_ref()
-    {
-        Ok(loaded) => Ok(loaded.file.clone()),
-        Err(failure) => Err(failure.clone()),
-    });
-    let selected: Vec<CrateId> = module_graph
-        .crates
-        .iter()
-        .enumerate()
-        .filter(|(_, krate)| selection.reads(krate))
-        .map(|(id, _)| id)
-        .collect();
-    let reachable = reachable_crates(&module_graph, &selected, |_| true);
-    let resolver = Resolver::new(&module_graph);
-    let walker = Walker::new(
+    let module_graph = graph::build_libraries_from(
         workspace,
-        &module_graph,
-        &resolver,
-        &reachable,
-        &source_set,
-        cache,
+        &|member| closure.contains(member.name.as_str()),
+        &|path, edition| match source_set.get(path, edition).as_ref() {
+            Ok(loaded) => Ok(loaded.graph.clone()),
+            Err(failure) => Err(failure.clone()),
+        },
     );
+    let resolver = Resolver::new(&module_graph);
+    let walker = Walker::new(&module_graph, &resolver, &source_set);
     let mut found = Surface::default();
     for member in &workspace.members {
         found
             .versions
             .insert(member.name.clone(), member.version.clone());
     }
-    for id in selected {
-        let krate = &module_graph.crates[id];
+    for (id, krate) in module_graph.crates.iter().enumerate() {
+        if !selected.contains(krate.package.as_str()) {
+            continue;
+        }
         let Some(member) = workspace
             .members
             .iter()
@@ -267,26 +318,22 @@ fn manifest_api(member: &Member) -> CrateApi {
 fn unread_reason(graph: &Graph, krate: CrateId) -> Option<String> {
     let mut files = graph.unread_files().peekable();
     files.peek()?;
-    let reachable = reachable_crates(graph, &[krate], |link| !link.dev);
+    let reachable = normal_closure(graph, krate);
     files
         .filter(|file| reachable.contains(&file.krate))
         .min_by_key(|file| file.krate != krate)
         .map(|file| format!("`{}` is not in the graph: {}", file.path, file.reason))
 }
 
-/// The crates of `start` plus every workspace library they depend on
-/// transitively, through the dependencies that `follows` accepts.
-fn reachable_crates(
-    graph: &Graph,
-    start: &[CrateId],
-    follows: impl Fn(&Extern) -> bool,
-) -> FxHashSet<CrateId> {
-    let mut visited: FxHashSet<CrateId> = start.iter().copied().collect();
-    let mut stack = start.to_vec();
+/// The crate `start` and each workspace library that it depends on, also
+/// through other libraries. A dev-dependency does not count.
+fn normal_closure(graph: &Graph, start: CrateId) -> FxHashSet<CrateId> {
+    let mut visited = FxHashSet::from_iter([start]);
+    let mut stack = vec![start];
     while let Some(id) = stack.pop() {
         for ext in &graph.crates[id].externs {
             if let Some(target) = ext.target
-                && follows(ext)
+                && !ext.dev
                 && visited.insert(target)
             {
                 stack.push(target);
@@ -315,12 +362,9 @@ struct Walker<'g> {
 
 impl<'g> Walker<'g> {
     fn new(
-        workspace: &Workspace,
         graph: &'g Graph,
         resolver: &'g Resolver<'g>,
-        reachable: &FxHashSet<CrateId>,
         source_set: &SourceSet<LoadedFile>,
-        cache: &Cache,
     ) -> Self {
         let mut declared: FxHashMap<ModuleId, Vec<ItemId>> = FxHashMap::default();
         let mut children: FxHashMap<ItemId, Vec<ItemId>> = FxHashMap::default();
@@ -353,7 +397,7 @@ impl<'g> Walker<'g> {
             children,
             impls,
             macro_exports,
-            facts: read_facts(workspace, graph, reachable, source_set, cache),
+            facts: header_facts(graph, source_set),
         }
     }
 
@@ -517,96 +561,25 @@ struct Walk<'a> {
     stack: Vec<ModuleId>,
 }
 
-/// Parses each file with a public item in a reachable library crate, reusing
-/// cached header facts for unchanged files across base and head.
-fn read_facts(
-    workspace: &Workspace,
+/// The header facts of each file with a public item, by path.
+fn header_facts(
     graph: &Graph,
-    reachable: &FxHashSet<CrateId>,
     source_set: &SourceSet<LoadedFile>,
-    cache: &Cache,
 ) -> FxHashMap<String, Arc<Facts>> {
     let mut files: BTreeMap<&str, Edition> = BTreeMap::new();
     for item in &graph.items {
-        if item.vis == Vis::Public && reachable.contains(&item.krate) {
+        if item.vis == Vis::Public {
             files
                 .entry(graph.item_file(item))
                 .or_insert(graph.crates[item.krate].edition);
         }
     }
-    let mut found: FxHashMap<String, Arc<Facts>> = FxHashMap::default();
-    let mut missing: Vec<(&str, Edition)> = Vec::new();
-    {
-        let header_cache = cache
-            .header_facts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (file, edition) in files {
-            let key = source_set
-                .get(file, edition)
-                .as_ref()
-                .as_ref()
-                .ok()
-                .map(|loaded| loaded.key);
-            if let Some(cached) = key.and_then(|k| header_cache.get(&k)) {
-                found.insert(file.to_owned(), Arc::clone(cached));
-            } else {
-                missing.push((file, edition));
-            }
-        }
-    }
-    if missing.is_empty() {
-        return found;
-    }
-    let root = workspace.root.as_std_path();
-    let workers = thread::available_parallelism()
-        .map_or(1, usize::from)
-        .clamp(1, MAX_WORKERS)
-        .min(missing.len());
-    let next = AtomicUsize::new(0);
-    let parsed: Mutex<Vec<(String, ContentKey, Arc<Facts>)>> =
-        Mutex::new(Vec::with_capacity(missing.len()));
-    thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| {
-                let mut local = Vec::new();
-                loop {
-                    let index = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(&(file, edition)) = missing.get(index) else {
-                        break;
-                    };
-                    let Ok(text) = fs::read_to_string(root.join(file)) else {
-                        continue;
-                    };
-                    let key = content_key(edition, &text);
-                    let facts = Arc::new(headers::facts(&text, edition));
-                    local.push((file.to_owned(), key, facts));
-                }
-                if !local.is_empty() {
-                    parsed
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .extend(local);
-                }
-            });
-        }
-    });
-    let parsed = parsed
-        .into_inner()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    {
-        let mut header_cache = cache
-            .header_facts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (_, key, facts) in &parsed {
-            header_cache
-                .entry(*key)
-                .or_insert_with(|| Arc::clone(facts));
-        }
-    }
-    for (file, _, facts) in parsed {
-        found.insert(file, facts);
-    }
-    found
+    files
+        .into_iter()
+        .filter_map(|(file, edition)| {
+            let loaded = source_set.get(file, edition);
+            let headers = &loaded.as_ref().as_ref().ok()?.headers;
+            Some((file.to_owned(), Arc::clone(headers)))
+        })
+        .collect()
 }

@@ -1,18 +1,21 @@
 //! The source tree of the merge base, in a temporary folder.
 //!
 //! `git archive` writes the `.rs` files and the `Cargo.toml` files of the
-//! merge base as a tar stream, and this module writes them to a temporary
-//! folder. git only reads: the command changes no index, no ref and no work
-//! tree.
+//! merge base as a tar stream. This module reads the stream while git writes
+//! it, and parallel threads write the files to a temporary folder. git only
+//! reads: the command changes no index, no ref and no work tree.
 
-use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::{fs, thread};
 
 use rustc_hash::FxHashSet;
 use tempfile::TempDir;
 
-use crate::diff::git;
+use crate::diff::{git, stream_git};
 use crate::error::{CliError, ErrorCode};
+use crate::source_set::MAX_WORKERS;
 
 /// The size of one tar block.
 const BLOCK: usize = 512;
@@ -42,13 +45,24 @@ pub fn checkout(workspace: &Path, commit: &str) -> Result<BaseTree, CliError> {
     let prefix = rest.trim_end_matches(['\r', '\n']);
     let mut args = vec!["archive", "--format=tar", commit, "--"];
     args.extend(PATHSPECS);
-    let tar =
-        git(&top, &args).map_err(|detail| fail(&format!("git archive {commit}: {detail}")))?;
     let dir = tempfile::Builder::new()
         .prefix("cargo-fallow-api-")
         .tempdir()
         .map_err(|err| fail(&format!("cannot make a temporary folder: {err}")))?;
-    untar(&tar, dir.path()).map_err(|detail| fail(&detail))?;
+    let mut refused = None;
+    stream_git(&top, &args, |stream| {
+        untar(stream, dir.path()).map_err(|err| match err {
+            UntarError::Stream(err) => err,
+            UntarError::Entry(detail) => {
+                refused = Some(detail);
+                io::Error::other("an entry of the tar stream has an error")
+            }
+        })
+    })
+    .map_err(|detail| match &refused {
+        Some(entry) => fail(entry),
+        None => fail(&format!("git archive {commit}: {detail}")),
+    })?;
     let root = dir.path().join(prefix);
     Ok(BaseTree { _dir: dir, root })
 }
@@ -65,49 +79,225 @@ fn fail(detail: &str) -> CliError {
     )
 }
 
+/// Why [`untar`] stopped.
+#[derive(Debug)]
+enum UntarError {
+    /// The stream is not readable or ends too early. The error text of git can
+    /// give the cause.
+    Stream(io::Error),
+    /// An entry is not valid, or the system cannot write its file.
+    Entry(String),
+}
+
+impl From<io::Error> for UntarError {
+    fn from(err: io::Error) -> Self {
+        Self::Stream(err)
+    }
+}
+
+/// One regular file of the stream.
+struct FileEntry {
+    /// The position in the stream.
+    index: usize,
+    path: PathBuf,
+    name: String,
+    data: Vec<u8>,
+}
+
+impl FileEntry {
+    fn write(&self) -> Result<(), String> {
+        fs::write(&self.path, &self.data)
+            .map_err(|err| format!("cannot write `{}`: {err}", self.name))
+    }
+}
+
 /// Writes the regular files of a tar stream below `dest`. A path that leaves
 /// `dest` is an error. Links and other entries do not count.
-fn untar(bytes: &[u8], dest: &Path) -> Result<(), String> {
-    let mut position = 0;
-    let mut long_name: Option<String> = None;
-    let mut created_dirs: FxHashSet<PathBuf> = FxHashSet::default();
-    while position + BLOCK <= bytes.len() {
-        let header = &bytes[position..position + BLOCK];
-        if header.iter().all(|byte| *byte == 0) {
-            break;
-        }
-        let size = octal(&header[124..136]).ok_or("the tar stream has a bad size field")?;
-        let start = position + BLOCK;
-        let end = start
-            .checked_add(size)
-            .filter(|end| *end <= bytes.len())
-            .ok_or("the tar stream ends inside an entry")?;
-        let data = &bytes[start..end];
-        let name = long_name.take().unwrap_or_else(|| {
-            let prefix = field(&header[345..500]);
-            let name = field(&header[..100]);
-            if prefix.is_empty() {
-                name
-            } else {
-                format!("{prefix}/{name}")
-            }
-        });
-        match header[156] {
-            b'x' => long_name = pax_path(data),
-            b'0' | 0 => write_entry(dest, &name, data, &mut created_dirs)?,
-            _ => {}
-        }
-        position = start + size.div_ceil(BLOCK) * BLOCK;
+///
+/// Two paths can be one file on a file system that ignores case or the Unicode
+/// normal form. The last entry in the stream must win. From the first path that
+/// can be the file of an earlier path, one thread writes the rest in the order
+/// of the stream.
+fn untar(stream: &mut (impl Read + Send), dest: &Path) -> Result<(), UntarError> {
+    let mut entries = Entries {
+        stream,
+        dest,
+        count: 0,
+        created_dirs: FxHashSet::default(),
+    };
+    let mut next = write_parallel(&mut entries)?;
+    while let Some(file) = next {
+        file.write().map_err(UntarError::Entry)?;
+        next = entries.next_file()?;
     }
+    // git fails when the pipe closes before it wrote the last padding.
+    io::copy(entries.stream, &mut io::sink())?;
     Ok(())
 }
 
-fn write_entry(
+/// The state that the writer threads share.
+struct Shared<'e, 'a, R> {
+    entries: &'e mut Entries<'a, R>,
+    /// The lowercase paths of the files up to now.
+    seen: FxHashSet<String>,
+    /// True when no thread reads a next file.
+    stopped: bool,
+    /// The file that must wait for each earlier write.
+    rest: Option<FileEntry>,
+    /// The error of the first entry that failed, with its position.
+    failed: Option<(usize, UntarError)>,
+}
+
+impl<R: Read> Shared<'_, '_, R> {
+    /// The next file that a thread can write in parallel.
+    fn next_file(&mut self) -> Option<FileEntry> {
+        if self.stopped {
+            return None;
+        }
+        match self.entries.next_file() {
+            Ok(Some(file))
+                if file.name.is_ascii() && self.seen.insert(file.name.to_ascii_lowercase()) =>
+            {
+                return Some(file);
+            }
+            Ok(rest) => self.rest = rest,
+            Err(err) => self.fail(self.entries.count + 1, err),
+        }
+        self.stopped = true;
+        None
+    }
+
+    fn fail(&mut self, index: usize, err: UntarError) {
+        self.stopped = true;
+        if self.failed.as_ref().is_none_or(|(first, _)| index < *first) {
+            self.failed = Some((index, err));
+        }
+    }
+}
+
+/// Writes files on parallel threads. Returns the first file that must wait for
+/// the earlier writes, after the last write.
+fn write_parallel(
+    entries: &mut Entries<'_, impl Read + Send>,
+) -> Result<Option<FileEntry>, UntarError> {
+    let workers = thread::available_parallelism()
+        .map_or(1, usize::from)
+        .clamp(1, MAX_WORKERS);
+    let shared = Mutex::new(Shared {
+        entries,
+        seen: FxHashSet::default(),
+        stopped: false,
+        rest: None,
+        failed: None,
+    });
+    thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let next = lock(&shared).next_file();
+                    let Some(file) = next else {
+                        break;
+                    };
+                    if let Err(detail) = file.write() {
+                        lock(&shared).fail(file.index, UntarError::Entry(detail));
+                    }
+                }
+            });
+        }
+    });
+    let shared = shared.into_inner().unwrap_or_else(PoisonError::into_inner);
+    shared.failed.map_or(Ok(shared.rest), |(_, err)| Err(err))
+}
+
+fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The entries of a tar stream.
+struct Entries<'a, R> {
+    stream: &'a mut R,
+    dest: &'a Path,
+    /// The number of files that the reader returned.
+    count: usize,
+    created_dirs: FxHashSet<PathBuf>,
+}
+
+impl<R: Read> Entries<'_, R> {
+    /// Reads up to the next regular file, and makes its folder.
+    fn next_file(&mut self) -> Result<Option<FileEntry>, UntarError> {
+        let mut long_name: Option<String> = None;
+        let mut header = [0; BLOCK];
+        while next_header(self.stream, &mut header)? {
+            let size = octal(&header[124..136]).ok_or_else(|| {
+                UntarError::Entry("the tar stream has a bad size field".to_owned())
+            })?;
+            let name = long_name.take().unwrap_or_else(|| {
+                let prefix = field(&header[345..500]);
+                let name = field(&header[..100]);
+                if prefix.is_empty() {
+                    name
+                } else {
+                    format!("{prefix}/{name}")
+                }
+            });
+            let data = read_data(self.stream, size)?;
+            match header[156] {
+                b'x' => long_name = pax_path(&data),
+                b'0' | 0 => {
+                    let path = file_path(self.dest, &name, &mut self.created_dirs)
+                        .map_err(UntarError::Entry)?;
+                    self.count += 1;
+                    return Ok(Some(FileEntry {
+                        index: self.count,
+                        path,
+                        name,
+                        data,
+                    }));
+                }
+                _ => {}
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Reads the next header. Returns false at the end of the stream or at the
+/// empty block that ends the archive.
+fn next_header(stream: &mut impl Read, header: &mut [u8; BLOCK]) -> Result<bool, UntarError> {
+    let read = io::copy(&mut stream.take(BLOCK as u64), &mut header.as_mut_slice())?;
+    match usize::try_from(read) {
+        Ok(0) => Ok(false),
+        Ok(BLOCK) => Ok(header.iter().any(|byte| *byte != 0)),
+        _ => Err(truncated()),
+    }
+}
+
+/// Reads the data of an entry and the padding after it.
+fn read_data(stream: &mut impl Read, size: usize) -> Result<Vec<u8>, UntarError> {
+    let mut data = Vec::new();
+    stream.take(size as u64).read_to_end(&mut data)?;
+    if data.len() < size {
+        return Err(truncated());
+    }
+    let padding = size.next_multiple_of(BLOCK) - size;
+    io::copy(&mut stream.take(padding as u64), &mut io::sink())?;
+    Ok(data)
+}
+
+fn truncated() -> UntarError {
+    UntarError::Stream(io::Error::new(
+        io::ErrorKind::UnexpectedEof,
+        "the tar stream ends inside an entry",
+    ))
+}
+
+/// The path of the entry `name` below `dest`. Makes its folder on the first
+/// use.
+fn file_path(
     dest: &Path,
     name: &str,
-    data: &[u8],
     created_dirs: &mut FxHashSet<PathBuf>,
-) -> Result<(), String> {
+) -> Result<PathBuf, String> {
     let relative = crate::modules::normalize(Path::new(name))
         .filter(|path| !path.is_empty() && !Path::new(name).is_absolute())
         .ok_or_else(|| format!("the tar stream has the path `{name}` outside the tree"))?;
@@ -117,7 +307,7 @@ fn write_entry(
     {
         fs::create_dir_all(parent).map_err(|err| format!("cannot write `{name}`: {err}"))?;
     }
-    fs::write(&path, data).map_err(|err| format!("cannot write `{name}`: {err}"))
+    Ok(path)
 }
 
 /// The text of a tar field, up to the first zero byte.
@@ -178,7 +368,7 @@ mod tests {
         tar.extend(entry("PaxHeader", record.as_bytes(), b'x'));
         tar.extend(entry("ignored-name", b"pub fn f() {}\n", b'0'));
         tar.extend(vec![0; BLOCK * 2]);
-        untar(&tar, dir.path())?;
+        untar(&mut tar.as_slice(), dir.path()).map_err(|err| format!("{err:?}"))?;
         let main =
             fs::read_to_string(dir.path().join("src/main.rs")).map_err(|err| err.to_string())?;
         assert_eq!(main, "fn main() {}\n");
@@ -191,7 +381,66 @@ mod tests {
         let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
         let mut tar = entry("../evil.rs", b"x", b'0');
         tar.extend(vec![0; BLOCK * 2]);
-        assert!(untar(&tar, dir.path()).is_err());
+        assert!(matches!(
+            untar(&mut tar.as_slice(), dir.path()),
+            Err(UntarError::Entry(detail)) if detail.contains("../evil.rs")
+        ));
+        Ok(())
+    }
+
+    /// A write error on a thread stops the run, and the error names the first
+    /// file of the stream that failed.
+    #[test]
+    fn untar_gives_the_first_write_error_of_the_stream() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
+        // Each of these paths is a folder, so a write to it fails.
+        for index in 0..32 {
+            fs::create_dir(dir.path().join(format!("taken{index}")))
+                .map_err(|err| err.to_string())?;
+        }
+        fs::create_dir(dir.path().join("taken")).map_err(|err| err.to_string())?;
+        let mut tar = entry("taken", &vec![b'/'; 1 << 20], b'0');
+        for index in 0..32 {
+            tar.extend(entry(&format!("taken{index}"), b"x", b'0'));
+        }
+        assert!(matches!(
+            untar(&mut tar.as_slice(), dir.path()),
+            Err(UntarError::Entry(detail)) if detail.contains("cannot write `taken`")
+        ));
+        Ok(())
+    }
+
+    /// On a file system where the two names are one file, the last entry wins.
+    /// On each other file system, both files exist.
+    #[test]
+    fn untar_keeps_the_stream_order_of_names_that_can_be_one_file() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
+        let mut tar = Vec::new();
+        for (first, last) in [
+            ("S.rs", "s.rs"),
+            ("S.rs", "\u{17f}.rs"),
+            ("e\u{301}.rs", "\u{e9}.rs"),
+        ] {
+            tar.extend(entry(first, &vec![b'/'; 1 << 20], b'0'));
+            tar.extend(entry(last, b"last", b'0'));
+        }
+        untar(&mut tar.as_slice(), dir.path()).map_err(|err| format!("{err:?}"))?;
+        for last in ["s.rs", "\u{17f}.rs", "\u{e9}.rs"] {
+            let text = fs::read(dir.path().join(last)).map_err(|err| err.to_string())?;
+            assert_eq!(text, b"last", "{last}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn untar_refuses_a_stream_that_ends_inside_an_entry() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
+        let mut tar = header("src/lib.rs", 100, b'0');
+        tar.extend_from_slice(b"pub fn");
+        assert!(matches!(
+            untar(&mut tar.as_slice(), dir.path()),
+            Err(UntarError::Stream(_))
+        ));
         Ok(())
     }
 }
