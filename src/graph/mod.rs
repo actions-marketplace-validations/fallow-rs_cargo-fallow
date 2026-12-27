@@ -21,6 +21,7 @@ mod item_attrs;
 pub mod refs;
 pub mod resolve;
 pub mod shared_list;
+mod symbols;
 pub mod tokens;
 mod use_tree;
 
@@ -38,8 +39,9 @@ use crate::graph::extract::{
     RawRef, RefKind, UNKNOWN_CFG, Vis, doc_refs_of_markdown,
 };
 use crate::graph::gaps::{Gap, GapKind, add_include_gaps};
-use crate::graph::refs::Ref;
-use crate::graph::shared_list::SharedList;
+use crate::graph::refs::{Place, Ref, plain};
+use crate::graph::shared_list::{ListPool, SharedList};
+use crate::graph::symbols::Symbols;
 use crate::macro_modules::{DefinedModules, folder_files};
 use crate::modules::{
     FolderLists, ModuleDecl, SkippedFile, TargetRoot, Visit, child_dir, missing, normalize,
@@ -294,6 +296,10 @@ pub struct Graph {
     /// The references. Code outside the graph reads them through
     /// [`Graph::refs`] and [`Graph::reference`].
     refs: Vec<Ref>,
+    /// The names of the references.
+    symbols: Symbols,
+    /// The `cfg` conditions of the references.
+    cfgs: ListPool,
     /// The files of the items, the imports and the references, relative to the
     /// workspace root. A file in more than one crate has one entry for each
     /// crate, so compare the paths and not the ids.
@@ -509,6 +515,8 @@ fn build_inner(
             .extend(generated.map(|file| file.path.clone()));
         add_files(&mut graph, &contexts[id], crate_files);
     }
+    graph.symbols.finish();
+    graph.cfgs.finish();
     add_include_gaps(&mut graph);
     graph.gaps.sort_by(|a, b| {
         (a.krate, &a.path, a.line, a.api_relevant).cmp(&(b.krate, &b.path, b.line, b.api_relevant))
@@ -1009,30 +1017,23 @@ fn add_refs(
     flags: FileFlags,
     site_cfg: &SharedList,
 ) {
-    for raw in refs {
+    for mut raw in refs {
         if raw.origin == Origin::Doc && !context.doctest {
             continue;
         }
         let module = modules.inline(graph, &raw.inline);
-        graph.refs.push(Ref {
+        raw.test_only |= flags.test_only;
+        raw.under_cfg |= flags.cfg_off;
+        if !site_cfg.is_empty() {
+            raw.cfg = site_cfg.joined(&raw.cfg);
+        }
+        let place = Place {
             krate: context.krate,
             module,
             owner: raw.owner.map(|index| ids[index]),
-            kind: unraw_kind(raw.kind),
-            origin: raw.origin,
-            test_only: raw.test_only || flags.test_only,
-            under_cfg: raw.under_cfg || flags.cfg_off,
             file: file_id,
-            line: raw.line,
-            cfg: if site_cfg.is_empty() {
-                raw.cfg
-            } else {
-                site_cfg.joined(&raw.cfg)
-            },
-            output: raw.output,
-            invocation: raw.invocation,
-            included: raw.included,
-        });
+        };
+        graph.add_ref(&place, &raw);
     }
 }
 
@@ -1248,36 +1249,11 @@ fn import_of(
     }
 }
 
-/// The name without the `r#` prefix of a raw identifier. The items have their
-/// names in this form.
+/// [`plain`] for an owned name. It copies only a name with the prefix.
 fn unraw(name: String) -> String {
-    match name.strip_prefix("r#") {
-        Some(plain) => plain.to_owned(),
-        None => name,
-    }
-}
-
-fn unraw_kind(kind: RefKind) -> RefKind {
-    let all = |segments: Vec<String>| segments.into_iter().map(unraw).collect();
-    match kind {
-        RefKind::Path { segments, global } => RefKind::Path {
-            segments: all(segments),
-            global,
-        },
-        RefKind::Method(name) => RefKind::Method(unraw(name)),
-        RefKind::Field(name) => RefKind::Field(unraw(name)),
-        RefKind::RecordField {
-            segments,
-            global,
-            field,
-        } => RefKind::RecordField {
-            segments: all(segments),
-            global,
-            field: unraw(field),
-        },
-        RefKind::Macro(name) => RefKind::Macro(unraw(name)),
-        RefKind::Attribute(name) => RefKind::Attribute(unraw(name)),
-        RefKind::Member(name) => RefKind::Member(unraw(name)),
+    match plain(&name) {
+        plain if plain.len() == name.len() => name,
+        plain => plain.to_owned(),
     }
 }
 
