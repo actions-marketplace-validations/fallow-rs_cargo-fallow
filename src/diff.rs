@@ -439,6 +439,21 @@ pub fn is_shallow(root: &Path) -> bool {
         .is_ok_and(|output| output.trim_ascii() == b"true")
 }
 
+/// The files that `HEAD` changed since the fork point of a ref: NUL-separated
+/// paths, relative to the workspace root.
+#[derive(Debug, Default)]
+pub struct CommittedFiles(Vec<u8>);
+
+impl CommittedFiles {
+    /// True when `HEAD` changed the file at `path`. The comparison uses bytes,
+    /// so a path that is not UTF-8 text is not equal to another path.
+    pub fn contains(&self, path: &str) -> bool {
+        self.0
+            .split(|&byte| byte == 0)
+            .any(|name| name == path.as_bytes())
+    }
+}
+
 /// The files that the working tree changed since the fork point of a ref.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct ChangedFiles {
@@ -463,24 +478,17 @@ impl ChangedFiles {
     pub fn load(workspace: &Workspace, flag: &str, reference: &str) -> Result<Self, CliError> {
         let root = workspace.root.as_std_path();
         let base = fork_point(root, flag, reference)?;
-        let tracked = git(
-            root,
-            &[
-                "diff",
-                "--name-only",
-                "-z",
-                "--no-renames",
-                "--no-ext-diff",
-                "--relative",
-                base.as_str(),
-                "--",
-            ],
-        )
-        .map_err(|detail| cannot_read(flag, "the changed files", &detail))?;
+        let tracked = diff_names(root, flag, &[base.as_str()])?;
         let untracked = git(root, &["ls-files", "--others", "--exclude-standard", "-z"])
             .map_err(|detail| cannot_read(flag, "the untracked files", &detail))?;
         let changed_files: BTreeSet<String> = paths(&tracked).chain(paths(&untracked)).collect();
         Ok(Self::new(workspace, reference, base, changed_files))
+    }
+
+    /// The files that differ between the fork point and `HEAD`. The working
+    /// tree does not count. `flag` names the flag in the messages.
+    pub fn committed(&self, root: &Path, flag: &str) -> Result<CommittedFiles, CliError> {
+        diff_names(root, flag, &[self.base.as_str(), "HEAD"]).map(CommittedFiles)
     }
 
     /// The changed files with the manifests that own them.
@@ -542,6 +550,22 @@ pub fn owner(dirs: &[(&str, &str)], path: &str) -> String {
             || MANIFEST.to_owned(),
             |(_, manifest)| (*manifest).to_owned(),
         )
+}
+
+/// The NUL-separated names of the tracked files that `git diff` lists for
+/// `revisions`: one commit against the working tree, or two commits.
+fn diff_names(root: &Path, flag: &str, revisions: &[&str]) -> Result<Vec<u8>, CliError> {
+    let mut args = vec![
+        "diff",
+        "--name-only",
+        "-z",
+        "--no-renames",
+        "--no-ext-diff",
+        "--relative",
+    ];
+    args.extend(revisions);
+    args.push("--");
+    git(root, &args).map_err(|detail| cannot_read(flag, "the changed files", &detail))
 }
 
 /// The paths of NUL-separated git output. A path that is not UTF-8 text gets a
