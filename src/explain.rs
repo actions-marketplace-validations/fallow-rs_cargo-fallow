@@ -9,7 +9,7 @@ use crate::console;
 use crate::error::{CliError, ErrorCode};
 use crate::format::Format;
 use crate::rule_texts::{self, Explanation};
-use crate::section::pretty;
+use crate::section::report_text;
 
 /// The flags of `explain`.
 #[derive(Debug, Clone, Args)]
@@ -39,7 +39,7 @@ pub fn run(args: &ExplainArgs) -> Result<u8, CliError> {
         .with_help(format!("The rules are: {}.", known.join(", "))));
     };
     let text = match args.format {
-        Format::Json => pretty(&rule)?,
+        Format::Json => report_text(&rule)?,
         _ => human(&rule),
     };
     console::write_stdout(text.trim_end()).map_err(|err| CliError::output(&err))?;
@@ -60,6 +60,7 @@ fn human(rule: &Explanation) -> String {
 mod tests {
     use std::collections::BTreeSet;
 
+    use crate::finding::Severity;
     use crate::registry::*;
 
     #[test]
@@ -183,8 +184,9 @@ mod tests {
         for rule in crate::deps::report::Rule::ALL {
             let row = find(rule.as_str()).expect("each deps rule has a row");
             let expected = match rule.severity() {
-                crate::deps::report::Severity::Error => DefaultLevel::Error,
-                crate::deps::report::Severity::Warning => DefaultLevel::Warn,
+                Severity::Error => DefaultLevel::Error,
+                Severity::Warn => DefaultLevel::Warn,
+                other => panic!("no rule has the severity {other:?}"),
             };
             assert_eq!(row.level, expected, "{}", rule.as_str());
         }

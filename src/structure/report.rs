@@ -111,10 +111,12 @@ impl Action {
 pub fn shared_actions(actions: &[Action]) -> Vec<crate::finding::Action> {
     actions
         .iter()
-        .map(|action| crate::finding::Action {
-            kind: action.kind.to_owned(),
-            auto_fixable: action.auto_fixable,
-            description: action.description.clone(),
+        .map(|action| {
+            crate::finding::Action::new(
+                action.kind,
+                action.auto_fixable,
+                action.description.as_str(),
+            )
         })
         .collect()
 }

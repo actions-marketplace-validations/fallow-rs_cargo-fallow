@@ -35,7 +35,7 @@ use crate::report::{PROTOCOL_VERSION, TOOL_VERSION};
 use crate::runner::spec::RunSpec;
 use crate::runner::{self, CheckName, ResolvedRun};
 use crate::scope::{Scope, ScopeArgs};
-use crate::section::pretty;
+use crate::section::report_text;
 use crate::visibility::config::VisibilityOptions;
 use crate::workspace::{self, Workspace};
 
@@ -268,7 +268,7 @@ pub fn run(args: &FixArgs) -> Result<u8, CliError> {
         skipped_packages: plan.skipped_packages,
     };
     let text = match args.format {
-        Format::Json => pretty(&report)?,
+        Format::Json => report_text(&report)?,
         _ => human(&report),
     };
     console::write_stdout(text.trim_end()).map_err(|err| CliError::output(&err))?;

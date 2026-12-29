@@ -363,7 +363,7 @@ pub fn rows(report: &Report) -> Vec<Row> {
     survivors(report)
         .map(|row| Row {
             rule: RustGateName::SurvivingMutants.as_str().to_owned(),
-            level: SURVIVOR_SEVERITY.sarif_level(),
+            level: crate::finding::sarif_level(SURVIVOR_SEVERITY),
             message: survivor_message(row),
             place: Some(Place {
                 path: row.file.clone(),
@@ -596,7 +596,7 @@ mod tests {
     #[test]
     fn a_survivor_and_its_gate_are_in_each_format() {
         let report = report(vec![survivor()]);
-        let json = crate::section::pretty(&report).unwrap_or_default();
+        let json = crate::section::report_text(&report).unwrap_or_default();
         let single = Single::plain(checked(report));
         let text = |format| crate::render::single::text(&single, format).unwrap_or_default();
         let message = "Each test passed when `+` became `-` (binary).";

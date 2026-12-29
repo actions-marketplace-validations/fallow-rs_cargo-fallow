@@ -18,8 +18,9 @@ use serde::Serialize;
 /// fallow refuses a report with another version, or with none.
 pub const PROTOCOL_VERSION: u32 = fallow_report_protocol::REPORT_PROTOCOL_VERSION;
 
-/// The version of the report shape of `mutants`. A change that removes a
-/// member or changes its type increments it.
+/// The version of the report shape of `mutants`, and of each report with no
+/// version of its own. A change that removes a member or changes its type
+/// increments it.
 pub const SCHEMA_VERSION: u32 = 1;
 
 /// The package version, written to the report.

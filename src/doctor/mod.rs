@@ -23,7 +23,7 @@ use crate::error::{CliError, ErrorCode};
 use crate::format::Format;
 use crate::hooks::install as hooks_install;
 use crate::report::TOOL_VERSION;
-use crate::section::pretty;
+use crate::section::report_text;
 use crate::workspace::Workspace;
 
 /// Exit code when `--fail-on-warnings` is set and `doctor` reports a warning.
@@ -178,7 +178,7 @@ pub fn run(args: &DoctorArgs) -> Result<u8, CliError> {
     };
 
     let text = match args.format {
-        Format::Json => pretty(&report)?,
+        Format::Json => report_text(&report)?,
         _ => render_human(&report),
     };
     console::write_report(text.trim_end()).map_err(|err| CliError::output(&err))?;

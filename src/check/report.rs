@@ -23,7 +23,7 @@ use crate::report::RustGateName;
 use crate::report::{PROTOCOL_VERSION, TOOL_VERSION};
 use crate::rules::Rules;
 use crate::runner::CheckName;
-use crate::section::pretty;
+use crate::section::{pretty, report_text};
 use crate::workspace::{Member, Workspace};
 
 /// The version of the report shape of `check`. A change that removes a member
@@ -263,7 +263,7 @@ impl CheckReport {
     pub fn text(&self, format: Format) -> Result<String, CliError> {
         Ok(match format {
             Format::Human => self.human(),
-            Format::Json => pretty(self)?,
+            Format::Json => report_text(self)?,
             Format::Sarif => pretty(&self.log().to_value())?,
             Format::Codeclimate => pretty(&codeclimate(&self.findings))?,
             Format::Compact => render::compact::lines(&self.findings),

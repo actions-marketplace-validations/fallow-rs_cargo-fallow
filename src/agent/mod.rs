@@ -25,7 +25,7 @@ use crate::hooks::files::{self, Outcome, ScriptState};
 use crate::hooks::install::{self as hooks, FileOutcome, file_error};
 use crate::hooks::settings::{self, Harness};
 use crate::report::TOOL_VERSION;
-use crate::section::pretty;
+use crate::section::report_text;
 
 /// The skill text, from `skills/cargo-fallow/SKILL.md`.
 const SKILL: &str = include_str!("../../skills/cargo-fallow/SKILL.md");
@@ -320,7 +320,7 @@ pub fn status(args: &StatusArgs) -> Result<u8, CliError> {
     let root = hooks::install_root(args.manifest_path.as_deref())?;
     let report = status_report(&root.root);
     let text = if args.format == Format::Json {
-        pretty(&report)?
+        report_text(&report)?
     } else {
         report.human()
     };
@@ -386,7 +386,7 @@ impl AgentReport {
 
     fn write(&self, format: Format) -> Result<u8, CliError> {
         let text = if format == Format::Json {
-            pretty(self)?
+            report_text(self)?
         } else {
             let mut text = String::new();
             for file in &self.files {

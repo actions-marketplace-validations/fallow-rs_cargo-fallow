@@ -61,7 +61,6 @@ mod workspace;
 mod golden_tests;
 
 use std::ffi::OsString;
-use std::io;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -115,7 +114,7 @@ fn run_cli(args: Vec<OsString>) -> ExitCode {
         }
         Parsed::Hooks(command) => hooks::run(&command),
         Parsed::Agent(command) => agent::run(&command),
-        Parsed::Tests(command) => exit_code(affected::run(&command), command.format()),
+        Parsed::Tests(command) => exit_code(run_tests(&command), command.format()),
         Parsed::Schema => write_schema(),
         Parsed::Exit(code) => code,
     };
@@ -167,6 +166,17 @@ fn exit_code(result: Result<u8, CliError>, format: Format) -> u8 {
         render::error::emit(&err, format);
         EXIT_INVALID_INPUT
     })
+}
+
+/// Runs a `tests` command and writes its output.
+fn run_tests(command: &affected::Command) -> Result<u8, CliError> {
+    let text = match affected::run(command)? {
+        affected::Output::Json(report) => section::pretty(&section::with_header(report)?)?,
+        affected::Output::Text(text) => text,
+        affected::Output::Exit(code) => return Ok(code),
+    };
+    console::write_report(&text).map_err(|err| CliError::output(&err))?;
+    Ok(EXIT_OK)
 }
 
 /// Runs a command with one check and writes its report.
@@ -375,7 +385,7 @@ fn replay_report(options: &mutation::run::Options, path: &Path) -> Result<u8, Cl
             )
         })?;
     let text = match options.format {
-        Format::Json => to_json(&replay.report)?,
+        Format::Json => section::report_text(&replay.report)?,
         _ => render::mutants::replay_human(&replay),
     };
     console::write_stdout(text.trim_end()).map_err(|err| CliError::output(&err))?;
@@ -386,7 +396,7 @@ fn inspect_report(options: &mutation::run::Options, id: &str) -> Result<u8, CliE
     human_or_json(options.format, "--inspect")?;
     let report = mutation::run::inspect(options, id)?;
     let text = match options.format {
-        Format::Json => to_json(&report)?,
+        Format::Json => section::report_text(&report)?,
         _ => render::mutants::inspect_human(&report),
     };
     console::write_stdout(text.trim_end()).map_err(|err| CliError::output(&err))?;
@@ -414,8 +424,4 @@ fn human_or_json(format: Format, flag: &str) -> Result<(), CliError> {
         .with_help("Use `--format human` or `--format json`."));
     }
     Ok(())
-}
-
-fn to_json(value: &impl serde::Serialize) -> Result<String, CliError> {
-    serde_json::to_string_pretty(value).map_err(|err| CliError::output(&io::Error::other(err)))
 }

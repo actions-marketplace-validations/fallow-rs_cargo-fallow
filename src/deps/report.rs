@@ -6,6 +6,7 @@ use std::fmt::Write as _;
 use fallow_report_protocol::GateOutcome;
 use serde::Serialize;
 
+use crate::finding::Severity;
 use crate::report::RustGateName;
 use crate::report::{PROTOCOL_VERSION, TOOL_VERSION};
 
@@ -100,7 +101,7 @@ impl Rule {
             Self::UnusedOptionalDependency
             | Self::FeatureOnlyDependency
             | Self::RedundantIgnore
-            | Self::UnusedFeature => Severity::Warning,
+            | Self::UnusedFeature => Severity::Warn,
         }
     }
 
@@ -135,18 +136,6 @@ impl Rule {
             }
         }
     }
-}
-
-/// The severity of a finding.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
-#[serde(rename_all = "lowercase")]
-#[schemars(rename = "DepsSeverity")]
-pub enum Severity {
-    /// Counts for the `error-severity-findings` gate.
-    Error,
-    /// Does not count for a gate. The JSON value is `warn`.
-    #[serde(rename = "warn")]
-    Warning,
 }
 
 /// One finding. The field order is the wire order.
@@ -282,7 +271,7 @@ impl DepsReport {
                 &a.platform,
                 a.rule,
                 &a.package,
-                a.severity,
+                a.severity != Severity::Error,
             )
                 .cmp(&(
                     &b.manifest_path,
@@ -292,7 +281,7 @@ impl DepsReport {
                     &b.platform,
                     b.rule,
                     &b.package,
-                    b.severity,
+                    b.severity != Severity::Error,
                 ))
         });
         let mut gate_outcomes = BTreeMap::new();
@@ -381,16 +370,17 @@ fn identity<'a>(finding: &'a Finding, package: &'a str, platform: &'a str) -> Ve
 /// One finding in the shared shape.
 pub fn shared_finding(finding: &Finding) -> crate::finding::Finding {
     use crate::finding::{Action, Category, Draft, Finding as Shared, Impact, Location};
-    let (severity, impact) = match finding.severity {
-        Severity::Error => (crate::finding::Severity::Error, Impact::Major),
-        Severity::Warning => (crate::finding::Severity::Warning, Impact::Minor),
+    let impact = if finding.severity == Severity::Error {
+        Impact::Major
+    } else {
+        Impact::Minor
     };
     let platform = finding.platform.as_deref().unwrap_or_default();
     let package = finding.package.as_deref().unwrap_or_default();
     Shared::new(Draft {
         check: "deps",
         rule: finding.rule.as_str(),
-        severity,
+        severity: finding.severity,
         message: message(finding),
         location: Location {
             path: finding.manifest_path.clone(),
@@ -464,7 +454,7 @@ mod tests {
         let all = vec![
             finding(Some("b"), Severity::Error),
             finding(None, Severity::Error),
-            finding(Some("a"), Severity::Warning),
+            finding(Some("a"), Severity::Warn),
             finding(Some("a"), Severity::Error),
         ];
         let mut reversed = all.clone();

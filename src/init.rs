@@ -25,7 +25,7 @@ use crate::report::TOOL_VERSION;
 use crate::runner::spec::RunSpec;
 use crate::runner::{self, CheckName};
 use crate::scope::ScopeArgs;
-use crate::section::pretty;
+use crate::section::report_text;
 
 /// The name of the baseline file in the workspace root.
 pub const BASELINE_FILE: &str = "fallow-baseline.json";
@@ -165,7 +165,7 @@ pub fn run(args: &InitArgs) -> Result<u8, CliError> {
         written,
     };
     let text = match args.format {
-        Format::Json => pretty(&report)?,
+        Format::Json => report_text(&report)?,
         _ => human(&report, args.write),
     };
     console::write_stdout(text.trim_end()).map_err(|err| CliError::output(&err))?;

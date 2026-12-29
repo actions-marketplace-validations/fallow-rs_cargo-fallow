@@ -1,6 +1,10 @@
 {
   "protocol_version": 1,
   "schema_version": 1,
+  "type_aware": {
+    "enabled": false,
+    "version": null
+  },
   "version": "[VERSION]",
   "kind": "check",
   "language": "rust",
@@ -136,6 +140,10 @@
     "deps": {
       "protocol_version": 1,
       "schema_version": 1,
+      "type_aware": {
+        "enabled": false,
+        "version": null
+      },
       "version": "[VERSION]",
       "kind": "deps",
       "language": "rust",
@@ -155,6 +163,10 @@
     "files": {
       "protocol_version": 1,
       "schema_version": 1,
+      "type_aware": {
+        "enabled": false,
+        "version": null
+      },
       "version": "[VERSION]",
       "kind": "files",
       "language": "rust",
@@ -179,6 +191,10 @@
     "visibility": {
       "protocol_version": 1,
       "schema_version": 1,
+      "type_aware": {
+        "enabled": false,
+        "version": null
+      },
       "version": "[VERSION]",
       "kind": "visibility",
       "language": "rust",
@@ -259,6 +275,10 @@
     "boundaries": {
       "protocol_version": 1,
       "schema_version": 1,
+      "type_aware": {
+        "enabled": false,
+        "version": null
+      },
       "version": "[VERSION]",
       "kind": "boundaries",
       "language": "rust",
@@ -288,6 +308,10 @@
     "size": {
       "protocol_version": 1,
       "schema_version": 1,
+      "type_aware": {
+        "enabled": false,
+        "version": null
+      },
       "version": "[VERSION]",
       "kind": "size",
       "language": "rust",
@@ -314,6 +338,10 @@
     "complexity": {
       "protocol_version": 1,
       "schema_version": 1,
+      "type_aware": {
+        "enabled": false,
+        "version": null
+      },
       "version": "[VERSION]",
       "kind": "complexity",
       "language": "rust",
@@ -341,6 +369,10 @@
     "dupes": {
       "protocol_version": 1,
       "schema_version": 1,
+      "type_aware": {
+        "enabled": false,
+        "version": null
+      },
       "version": "[VERSION]",
       "kind": "dupes",
       "language": "rust",
