@@ -21,11 +21,14 @@ use crate::mutation::process::{
     Exit, cargo_with_flags, offline, run_to_files, stay_offline, with_active_mutant,
 };
 use crate::mutation::status::{Status, Verdict};
+use crate::mutation::wrapper;
 
 /// The exit code of nextest when tests ran and one failed.
 pub const NEXTEST_TESTS_FAILED: i32 = 100;
-/// The time limit of one `cargo metadata` call and of one listing.
-const LIST_LIMIT: Duration = Duration::from_secs(600);
+/// The time limit of one compile.
+pub const BUILD_LIMIT: Duration = Duration::from_hours(1);
+/// The time limit of one `cargo metadata` call.
+const METADATA_LIMIT: Duration = Duration::from_secs(600);
 
 /// How a test suite ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, schemars::JsonSchema)]
@@ -35,7 +38,7 @@ pub enum SuiteStatus {
     Completed,
     /// The suite passed the time limit.
     TimedOut,
-    /// The runner or the build failed before the tests ended.
+    /// The command skipped the suite, or the runner or build failed before the tests ended.
     DidNotRun,
 }
 
@@ -71,7 +74,7 @@ pub struct Suite {
 }
 
 impl Suite {
-    fn new(status: SuiteStatus) -> Self {
+    pub(super) fn new(status: SuiteStatus) -> Self {
         Self {
             status,
             pass: 0,
@@ -347,9 +350,45 @@ pub fn build_targets(
     flags
 }
 
-/// Builds the tests and lists the binaries. Returns the stderr text of a build
-/// that failed.
-pub fn prepare(tree: TestTree<'_>, label: &str) -> io::Result<Result<BuildMeta, String>> {
+/// A step of [`prepare`] that failed: why it ended, and its stderr text.
+#[derive(Debug)]
+pub struct ListFailure {
+    /// Why the step ended, for example the time limit or the memory guard.
+    reason: String,
+    /// The stderr text of the step.
+    pub stderr: String,
+    /// True when the step ended with an exit code, so the code is its result.
+    pub ended: bool,
+}
+
+impl ListFailure {
+    pub fn new(step: &str, exit: &Exit, limit: Duration, stderr: String) -> Self {
+        let reason = match exit {
+            Exit::TimedOut => format!(
+                "`{step}` passed the time limit of {} seconds",
+                limit.as_secs_f64()
+            ),
+            Exit::Killed(why) => format!("the memory guard stopped `{step}`: {why}"),
+            Exit::Code(Some(code)) => format!("`{step}` ended with exit code {code}"),
+            Exit::Code(None) => format!("a signal stopped `{step}`"),
+        };
+        Self {
+            reason,
+            stderr,
+            ended: matches!(exit, Exit::Code(Some(_))),
+        }
+    }
+}
+
+impl std::fmt::Display for ListFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+/// Builds the tests and lists the binaries. Returns why a step failed, with
+/// its stderr text.
+pub fn prepare(tree: TestTree<'_>, label: &str) -> io::Result<Result<BuildMeta, ListFailure>> {
     let binaries = tree.logs.join(format!("{label}-binaries.json"));
     let err = tree.logs.join(format!("{label}-binaries.err"));
     let mut command = tree.cargo();
@@ -363,16 +402,10 @@ pub fn prepare(tree: TestTree<'_>, label: &str) -> io::Result<Result<BuildMeta, 
     ]);
     command.args(tree.cargo_flags);
     command.args(tree.select);
-    let exit = run_to_files(
-        command,
-        &binaries,
-        &err,
-        LIST_LIMIT,
-        tree.guard,
-        Scope::Build,
-    )?;
-    if exit != Exit::Code(Some(0)) {
-        return Ok(Err(fs::read_to_string(err)?));
+    let step = "cargo nextest list";
+    // This step builds each test binary, and the first one builds each dependency.
+    if let Err(failure) = list_step(command, step, &binaries, &err, BUILD_LIMIT, tree.guard)? {
+        return Ok(Err(failure));
     }
     let meta = tree.logs.join(format!("{label}-metadata.json"));
     let err = tree.logs.join(format!("{label}-metadata.err"));
@@ -384,14 +417,32 @@ pub fn prepare(tree: TestTree<'_>, label: &str) -> io::Result<Result<BuildMeta, 
         "--no-deps",
     ]);
     command.args(tree.cargo_flags);
-    let exit = run_to_files(command, &meta, &err, LIST_LIMIT, tree.guard, Scope::Build)?;
-    if exit != Exit::Code(Some(0)) {
-        return Ok(Err(fs::read_to_string(err)?));
+    let step = "cargo metadata";
+    if let Err(failure) = list_step(command, step, &meta, &err, METADATA_LIMIT, tree.guard)? {
+        return Ok(Err(failure));
     }
     Ok(Ok(BuildMeta {
         binaries,
         cargo: meta,
     }))
+}
+
+/// Runs one step of [`prepare`] with its output in two files.
+fn list_step(
+    command: Command,
+    step: &str,
+    out: &Path,
+    err: &Path,
+    limit: Duration,
+    guard: &Guard,
+) -> io::Result<Result<(), ListFailure>> {
+    let exit = run_to_files(command, out, err, limit, guard, Scope::Build)?;
+    if exit != Exit::Code(Some(0)) {
+        // A stop at the limit can cut a character in two.
+        let stderr = String::from_utf8_lossy(&fs::read(err)?).into_owned();
+        return Ok(Err(ListFailure::new(step, &exit, limit, stderr)));
+    }
+    Ok(Ok(()))
 }
 
 /// Runs nextest on the prepared binaries. The call runs no build and no cargo
@@ -431,7 +482,7 @@ pub fn run_nextest(
         command.env("LLVM_PROFILE_FILE", profile);
     }
     // This run builds nothing, and a test that starts cargo gets a plain compiler.
-    command.env("RUSTC_WRAPPER", "");
+    wrapper::remove(&mut command);
     activate(&mut command, tree, spec)?;
     let out = tree.logs.join(format!("{}-nextest.json", spec.label));
     let err = tree.logs.join(format!("{}-nextest.err", spec.label));
@@ -837,12 +888,15 @@ pub fn failures(run: &TestRun) -> BTreeSet<String> {
 }
 
 /// Compares the two runs.
-pub fn compare(clean: &TestRun, schema: &TestRun) -> Comparison {
+pub fn compare(clean: &TestRun, schema: &TestRun, doctests: bool) -> Comparison {
     let mut regressions = lost_passes(&clean.nextest, &schema.nextest);
-    regressions.extend(lost_passes(&clean.doc, &schema.doc));
-    let completed = [&clean.nextest, &clean.doc, &schema.nextest, &schema.doc]
-        .iter()
-        .all(|suite| suite.status == SuiteStatus::Completed);
+    if doctests {
+        regressions.extend(lost_passes(&clean.doc, &schema.doc));
+    }
+    let completed = [clean, schema].iter().all(|run| {
+        run.nextest.status == SuiteStatus::Completed
+            && (!doctests || run.doc.status == SuiteStatus::Completed)
+    });
     Comparison {
         tests_pass_with_schema: completed && regressions.is_empty(),
         regressions,
@@ -877,6 +931,53 @@ mod tests {
             nextest,
             doc: Suite::new(SuiteStatus::Completed),
         }
+    }
+
+    /// Runs `script` as one listing step and returns the text of its failure.
+    #[cfg(unix)]
+    fn failed_step(script: &str, limit: Duration) -> String {
+        let Ok(dir) = tempfile::tempdir() else {
+            panic!("a temporary directory");
+        };
+        let (out, err) = (dir.path().join("out"), dir.path().join("err"));
+        let mut command = crate::mutation::process::new_command("sh");
+        command.args(["-c", script]);
+        match list_step(command, "sh", &out, &err, limit, &Guard::disabled()) {
+            Ok(Err(failure)) => failure.to_string(),
+            Ok(Ok(())) => panic!("the step must fail"),
+            Err(err) => panic!("sh must start: {err}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_listing_step_over_the_limit_reports_the_limit() {
+        let text = failed_step("sleep 5", Duration::from_millis(200));
+        assert!(text.contains("time limit of 0.2 seconds"), "{text}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_listing_step_with_bytes_that_are_not_utf8_keeps_the_reason() {
+        let text = failed_step("printf 'boom\\377' >&2; exit 101", Duration::from_secs(30));
+        assert!(text.contains("exit code 101"), "{text}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_listing_step_reports_its_exit_code() {
+        let text = failed_step("echo boom >&2; exit 101", Duration::from_secs(30));
+        assert!(text.contains("exit code 101"), "{text}");
+    }
+
+    #[test]
+    fn a_listing_step_that_the_guard_stops_names_the_guard() {
+        let exit = Exit::Killed(KillReason::Blind);
+        let failure = ListFailure::new("cargo metadata", &exit, METADATA_LIMIT, String::new());
+        assert_eq!(
+            failure.to_string(),
+            "the memory guard stopped `cargo metadata`: memory guard: it cannot read the memory data"
+        );
     }
 
     #[test]
@@ -1163,14 +1264,14 @@ mod tests {
     fn lost_pass_is_a_regression() {
         let clean = run(suite(&[("a", Outcome::Pass), ("b", Outcome::Pass)]));
         let schema = run(suite(&[("a", Outcome::Pass), ("b", Outcome::Fail)]));
-        let result = compare(&clean, &schema);
+        let result = compare(&clean, &schema, true);
         assert_eq!(result.regressions, ["b"]);
         assert!(!result.tests_pass_with_schema);
     }
 
     #[test]
     fn missing_test_is_a_regression() {
-        let result = compare(&run(suite(&[("a", Outcome::Pass)])), &run(suite(&[])));
+        let result = compare(&run(suite(&[("a", Outcome::Pass)])), &run(suite(&[])), true);
         assert_eq!(result.regressions, ["a"]);
     }
 
@@ -1178,14 +1279,14 @@ mod tests {
     fn same_failure_in_both_runs_is_no_regression() {
         let clean = run(suite(&[("a", Outcome::Fail)]));
         let schema = run(suite(&[("a", Outcome::Fail)]));
-        assert!(compare(&clean, &schema).tests_pass_with_schema);
+        assert!(compare(&clean, &schema, true).tests_pass_with_schema);
     }
 
     #[test]
     fn suite_that_did_not_complete_fails_the_comparison() {
         let clean = run(Suite::new(SuiteStatus::Completed));
         let schema = run(Suite::new(SuiteStatus::TimedOut));
-        let result = compare(&clean, &schema);
+        let result = compare(&clean, &schema, true);
         assert!(result.regressions.is_empty());
         assert!(!result.tests_pass_with_schema);
     }

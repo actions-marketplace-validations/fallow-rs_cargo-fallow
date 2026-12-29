@@ -295,3 +295,81 @@ fn a_failed_run_removes_the_lock_file_that_the_consumer_check_made() {
     assert_eq!(code, Some(2), "{stdout} {stderr}");
     assert!(!lock.exists(), "the consumer lock file stays");
 }
+
+fn check_with_work(dir: &TempDir, flags: &[&str]) -> (i32, Value) {
+    let output = Command::cargo_bin("cargo-fallow")
+        .expect("the binary exists")
+        .current_dir(dir.path())
+        .env("CARGO_FALLOW_WORK_COUNTERS", "1")
+        .args(["check", "--format", "json", "--quiet"])
+        .args(flags)
+        .output()
+        .expect("run the binary");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|err| panic!("stdout is JSON ({err}): {stdout}"));
+    (output.status.code().unwrap_or(-1), value)
+}
+
+#[test]
+fn a_check_run_with_a_consumer_parses_each_file_one_time() {
+    const RULES: &str = "\n[[workspace.metadata.fallow.boundaries.sources]]\nrule = \"no-todo\"\npaths = [\"core\", \"app\"]\nscope = \"production\"\ndeny = [\"todo!\"]\n\n[[workspace.metadata.fallow.boundaries.sources]]\nrule = \"no-dbg\"\npaths = [\"core\", \"app\"]\nscope = \"production\"\ndeny = [\"dbg!\"]\n";
+    let dir = workspace("fuzz", RULES);
+    let (code, report) = check_with_work(&dir, &[]);
+    assert_eq!(code, 0, "{report:#}");
+    let work = &report["_meta"]["work"];
+    assert_eq!(work["files_read"], 3, "{work:#}");
+    assert_eq!(work["parses"], 3, "{work:#}");
+}
+
+/// The workspace graph and the consumer graph share the facts of each file.
+/// The facts stay in the cache until the last graph has them, also for a file
+/// that `include!` reads a second time.
+#[test]
+fn an_included_module_file_is_parsed_one_time_for_two_graphs() {
+    const RULES: &str = "\n[[workspace.metadata.fallow.boundaries.items]]\nrule = \"r\"\nfrom = [\"app\"]\ndeny = [\"core_lib::absent\"]\n";
+    let dir = workspace("fuzz", RULES);
+    write(
+        dir.path(),
+        "core/tests/again.rs",
+        "include!(\"../src/lib.rs\");\n",
+    );
+    for flags in [
+        &[][..],
+        &[
+            "--only",
+            "visibility,boundaries,test-integrity",
+            "--preview",
+        ],
+    ] {
+        let (code, report) = check_with_work(&dir, flags);
+        assert_eq!(code, 0, "{flags:?} {report:#}");
+        let work = &report["_meta"]["work"];
+        assert_eq!(work["graph_builds"], 2, "{flags:?} {work:#}");
+        assert_eq!(work["files_read"], 4, "{flags:?} {work:#}");
+        assert_eq!(work["parses"], 4, "{flags:?} {work:#}");
+    }
+}
+
+/// `deps` builds a graph without the consumer, and `visibility` builds one with
+/// it. Each counter is the sum over both graphs.
+#[test]
+fn the_work_counters_add_the_sizes_of_the_module_graphs() {
+    let dir = workspace("fuzz", "");
+    write(
+        dir.path(),
+        "app/src/main.rs",
+        "use core_lib::used;\nfn main() {\n    used();\n}\n",
+    );
+    for (checks, builds, refs, items, imports) in
+        [("visibility", 1, 4, 6, 1), ("deps,visibility", 2, 7, 10, 2)]
+    {
+        let (code, report) = check_with_work(&dir, &["--only", checks]);
+        assert_eq!(code, 0, "{checks} {report:#}");
+        let work = &report["_meta"]["work"];
+        assert_eq!(work["graph_builds"], builds, "{checks} {work:#}");
+        assert_eq!(work["refs"], refs, "{checks} {work:#}");
+        assert_eq!(work["items"], items, "{checks} {work:#}");
+        assert_eq!(work["imports"], imports, "{checks} {work:#}");
+    }
+}

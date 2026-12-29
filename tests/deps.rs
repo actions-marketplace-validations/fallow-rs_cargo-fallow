@@ -77,12 +77,22 @@ fn path_dep(name: &str) -> String {
     format!("{name} = {{ path = \"../libs/{name}\" }}\n")
 }
 
+/// Writes the path crate `name`. `tables` is the text after its `[package]`
+/// table.
+fn add_lib(dir: &TempDir, name: &str, tables: &str, code: &str) {
+    let manifest = format!(
+        "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n\n{tables}"
+    );
+    write(dir.path(), &format!("libs/{name}/Cargo.toml"), &manifest);
+    write(dir.path(), &format!("libs/{name}/src/lib.rs"), code);
+}
+
 /// Runs `deps --format json` and returns the exit code and the report.
 fn run(dir: &TempDir, extra: &[&str]) -> (i32, Value) {
     let output = Command::cargo_bin("cargo-fallow")
         .expect("the binary exists")
         .current_dir(dir.path())
-        .args(["deps", "--format", "json", "--quiet"])
+        .args(["deps", "--format", "json", "--quiet", "--offline"])
         .args(extra)
         .output()
         .expect("run the binary");
@@ -396,6 +406,113 @@ fn derive_crate_gives_credit_to_its_runtime_crate() {
     );
 }
 
+/// `helper` has a macro whose output names `alpha` and `delta_derive`, and `gamma`
+/// re-exports it. The tokens in a test of `helper` name `beta`, and they are no
+/// output of the macro.
+#[test]
+fn the_output_of_a_workspace_proc_macro_is_code_of_the_caller() {
+    let macros = "use proc_macro::TokenStream;\n#[proc_macro]\npub fn show(_: TokenStream) -> TokenStream {\n    \
+                  quote::quote! { #[derive(delta_derive::Thing)] pub struct S; pub fn shown() { alpha::f(); } }.into()\n}\n\
+                  #[test]\nfn t() { quote::quote! { beta::f(); }; }\n";
+    let test_only = "#[cfg(test)]\nmod tests { helper::show!(); }\n";
+    let cases: [(&str, &[&str]); 4] = [
+        ("helper::show!();\n", &["unused beta", "unused gamma"]),
+        ("gamma::show!();\n", &["unused beta", "unused helper"]),
+        (
+            test_only,
+            &[
+                "misplaced alpha",
+                "misplaced delta",
+                "misplaced delta_derive",
+                "misplaced helper",
+                "unused beta",
+                "unused gamma",
+            ],
+        ),
+        (
+            "",
+            &[
+                "unused alpha",
+                "unused beta",
+                "unused delta",
+                "unused delta_derive",
+                "unused gamma",
+                "unused helper",
+            ],
+        ),
+    ];
+    let names = ["alpha", "beta", "delta", "delta_derive", "gamma", "helper"];
+    let deps = format!("[dependencies]\n{}", names.map(path_dep).concat());
+    for (code, rows) in cases {
+        let dir = workspace(&deps, &[("app/src/lib.rs", code)]);
+        add_lib(&dir, "delta_derive", "", "pub fn f() {}\n");
+        add_lib(&dir, "helper", "[lib]\nproc-macro = true\n", macros);
+        let helper = "[dependencies]\nhelper = { path = \"../helper\" }\n";
+        add_lib(&dir, "gamma", helper, "pub use helper::show;\n");
+        let (_, report) = run(&dir, &[]);
+        let row = |row: &&str| row.replace(' ', "-dependency app dependencies ");
+        let expected: BTreeSet<String> = rows.iter().map(row).collect();
+        assert_eq!(findings(&report), expected, "{code}");
+        for dep in ["alpha", "delta"] {
+            let (_, trace) = run(&dir, &["--trace", dep]);
+            assert_eq!(
+                trace["is_used"],
+                !rows.contains(&format!("unused {dep}").as_str()),
+                "{dep}: {trace}"
+            );
+        }
+    }
+}
+
+/// `beta` exports a macro that names `alpha` with no `$crate`. The last case uses
+/// `beta` and calls no macro. `delta` calls its own macro with the same name, and it
+/// does not depend on `beta`.
+#[test]
+fn a_crate_that_an_exported_macro_names_is_used_by_the_caller() {
+    let library = "pub fn f() {}\n#[macro_export]\nmacro_rules! call { () => { alpha::f() }; }\n\
+                   #[macro_export]\nmacro_rules! outer { () => { $crate::call!() }; }\n";
+    let test_only = "#[test]\nfn t() { beta::call!(); }\n";
+    let cases: [(&str, &[&str]); 4] = [
+        ("pub fn g() { beta::call!(); }\n", &["unused gamma"]),
+        (
+            "pub fn g() { assert_eq!(beta::outer!(), ()); }\n",
+            &["unused gamma"],
+        ),
+        (
+            test_only,
+            &["misplaced alpha", "misplaced beta", "unused gamma"],
+        ),
+        (
+            "pub fn g() { beta::f(); }\n",
+            &["unused alpha", "unused gamma"],
+        ),
+    ];
+    let deps = format!(
+        "[dependencies]\n{}",
+        ["alpha", "beta", "gamma"].map(path_dep).concat()
+    );
+    for (code, rows) in cases {
+        let dir = workspace(
+            &deps,
+            &[("app/src/lib.rs", code), ("libs/beta/src/lib.rs", library)],
+        );
+        let alpha = "[dependencies]\nalpha = { path = \"../alpha\" }\n";
+        add_lib(
+            &dir,
+            "delta",
+            alpha,
+            "macro_rules! call { () => {}; }\ncall!();\n",
+        );
+        let (_, report) = run(&dir, &[]);
+        let row = |row: &&str| row.replace(' ', "-dependency app dependencies ");
+        let mut expected: BTreeSet<String> = rows.iter().map(row).collect();
+        expected.insert("unused-dependency delta dependencies alpha".to_owned());
+        assert_eq!(findings(&report), expected, "{code}");
+        let (_, trace) = run(&dir, &["--trace", "alpha"]);
+        assert_eq!(trace["is_used"], !rows.contains(&"unused alpha"), "{trace}");
+    }
+}
+
 #[test]
 fn extern_crate_and_global_allocator_count() {
     let deps = format!("[dependencies]\n{}{}", path_dep("alpha"), path_dep("beta"));
@@ -431,6 +548,38 @@ fn compile_test_harness_gives_credit_to_each_dev_dependency() {
     );
     let (_, report) = run(&dir, &[]);
     assert_eq!(findings(&report), set(&[]));
+}
+
+/// A harness builds a file that no target declares. `ui_test` builds it with
+/// `[dependencies]` only, so there an entry that a unit test uses must stay too.
+#[test]
+fn a_compile_test_gives_credit_to_a_normal_dependency() {
+    let unit = "#[test]\nfn t() { alpha::f(); }\n";
+    let cases: [(&str, &str, &[&str]); 3] = [
+        ("trybuild", "", &["unused beta"]),
+        ("trybuild", unit, &["misplaced alpha", "unused beta"]),
+        ("ui_test", unit, &["unused beta"]),
+    ];
+    for (harness, code, rows) in cases {
+        let deps = format!(
+            "[dependencies]\n{}{}\n[dev-dependencies]\n{}",
+            path_dep("alpha"),
+            path_dep("beta"),
+            path_dep(harness)
+        );
+        let ui = format!("#[test]\nfn ui() {{ {harness}::f(); }}\n");
+        let files = [
+            ("app/src/lib.rs", code),
+            ("app/tests/ui.rs", ui.as_str()),
+            ("app/tests/ui/pass.rs", "fn main() { alpha::f(); }\n"),
+        ];
+        let dir = workspace(&deps, &files);
+        add_lib(&dir, harness, "", "pub fn f() {}\n");
+        let (_, report) = run(&dir, &[]);
+        let row = |row: &&str| row.replace(' ', "-dependency app dependencies ");
+        let expected: BTreeSet<String> = rows.iter().map(row).collect();
+        assert_eq!(findings(&report), expected, "{harness}: {code}");
+    }
 }
 
 #[test]
@@ -492,7 +641,7 @@ fn optional_and_feature_only_dependencies_are_warnings() {
     let sarif = Command::cargo_bin("cargo-fallow")
         .expect("the binary exists")
         .current_dir(dir.path())
-        .args(["deps", "--quiet", "--format", "sarif"])
+        .args(["deps", "--quiet", "--offline", "--format", "sarif"])
         .output()
         .expect("run the binary");
     let log: Value = serde_json::from_slice(&sarif.stdout).expect("SARIF is JSON");
@@ -501,6 +650,26 @@ fn optional_and_feature_only_dependencies_are_warnings() {
     assert!(
         results.iter().all(|result| result["level"] == "warning"),
         "{log:#}"
+    );
+}
+
+/// Without the entry, the feature value `alpha/std` is an error.
+#[test]
+fn a_dev_dependency_that_a_feature_configures_is_a_warning() {
+    let deps = format!(
+        "[features]\nfast-tests = [\"alpha/std\"]\n\n[dev-dependencies]\n{}{}",
+        path_dep("alpha"),
+        path_dep("beta")
+    );
+    let dir = workspace(&deps, &[]);
+    add_lib(&dir, "alpha", "[features]\nstd = []\n", "");
+    let (_, report) = run(&dir, &[]);
+    assert_eq!(
+        findings(&report),
+        set(&[
+            "feature-only-dependency app dev-dependencies alpha",
+            "unused-dev-dependency app dev-dependencies beta",
+        ])
     );
 }
 
@@ -570,6 +739,73 @@ fn generated_include_gives_credit_to_the_names_of_the_build_script() {
         findings(&report),
         set(&["unused-dependency app dependencies beta"])
     );
+}
+
+/// The build script does not name the crates that the generated code uses.
+#[test]
+fn generated_code_uses_the_runtime_crates_of_its_generator() {
+    let runtimes = ["tonic-prost", "tonic", "prost", "prost-types"];
+    let deps = format!(
+        "[build-dependencies]\n{}\n[dependencies]\n{}{}",
+        path_dep("tonic-prost-build"),
+        runtimes.map(path_dep).concat(),
+        path_dep("alpha")
+    );
+    let code = "include!(concat!(env!(\"OUT_DIR\"), \"/part.rs\"));\n";
+    let build = "fn main() { tonic_prost_build::f(); }\n";
+    let dir = workspace(&deps, &[("app/src/lib.rs", code), ("app/build.rs", build)]);
+    for name in runtimes.iter().chain(&["tonic-prost-build"]) {
+        add_lib(&dir, name, "", "pub fn f() {}\n");
+    }
+    let (_, report) = run(&dir, &[]);
+    assert_eq!(
+        findings(&report),
+        set(&["unused-dependency app dependencies alpha"])
+    );
+}
+
+/// The code of the file is in the package with the call, also when a macro has
+/// the `include!`. A definition without a call includes no file.
+#[test]
+fn an_include_in_a_macro_counts_at_the_call() {
+    let library = "#[macro_export]\nmacro_rules! generated {\n    ($name:literal) => { \
+                   include!(concat!(env!(\"OUT_DIR\"), \"/\", $name)); };\n}\n";
+    let build = "fn main() { std::fs::write(\"part.rs\", \"fn f() { alpha::f(); }\").unwrap(); }\n";
+    let define = "macro_rules! code { ($file:literal) => { include!($file); }; }\n";
+    let local = format!("{define}code!(\"part.rs\");\n");
+    let nested =
+        format!("{define}macro_rules! pb {{ () => {{ code!(\"part.rs\"); }}; }}\npb!();\n");
+    // The code, the build script and the dependencies with a finding.
+    let cases: [(&str, Option<&str>, &[&str]); 5] = [
+        (
+            "mod part { beta::generated!(\"part.rs\"); }\n",
+            Some(build),
+            &["gamma"],
+        ),
+        (
+            "tonic::include_proto!(\"part\");\n",
+            Some(build),
+            &["beta", "gamma"],
+        ),
+        (&local, None, &[]),
+        (&nested, None, &[]),
+        (define, None, &["alpha", "beta", "gamma"]),
+    ];
+    let deps = format!(
+        "[dependencies]\n{}",
+        ["alpha", "beta", "gamma"].map(path_dep).concat()
+    );
+    for (code, script, unused) in cases {
+        let mut files = vec![("app/src/lib.rs", code), ("libs/beta/src/lib.rs", library)];
+        files.extend(script.map(|text| ("app/build.rs", text)));
+        let dir = workspace(&deps, &files);
+        let (_, report) = run(&dir, &[]);
+        let row = |name: &&str| format!("unused-dependency app dependencies {name}");
+        let expected: BTreeSet<String> = unused.iter().map(row).collect();
+        assert_eq!(findings(&report), expected, "{code}");
+        let (_, trace) = run(&dir, &["--trace", "alpha"]);
+        assert_eq!(trace["is_used"], !unused.contains(&"alpha"), "{trace}");
+    }
 }
 
 #[test]
@@ -716,13 +952,48 @@ fn file_that_does_not_parse_skips_its_package() {
     assert_eq!(report["skipped"][0]["package"], "app");
 }
 
+/// The package that declares the file is skipped, not the package whose folder
+/// holds the file.
+#[test]
+fn an_unread_file_skips_the_package_that_declares_it() {
+    let text = "(".repeat(20_000);
+    for path in ["shared/deep.rs", "libs/beta/src/deep.rs"] {
+        let declaration = format!("#[path = \"../../{path}\"]\nmod deep;\n");
+        let dir = workspace(
+            &format!("[dependencies]\n{}", path_dep("alpha")),
+            &[("app/src/lib.rs", &declaration), (path, &text)],
+        );
+        let (_, report) = run(&dir, &[]);
+        assert_eq!(findings(&report), set(&[]), "{path}");
+        let skipped = report["skipped"].as_array().expect("skipped is an array");
+        assert_eq!(skipped.len(), 1, "{path}: {skipped:?}");
+        assert_eq!(skipped[0]["package"], "app", "{path}");
+    }
+}
+
+/// A module file of an `include!` file is part of the package too.
+#[test]
+fn an_unread_module_of_an_included_file_skips_the_package() {
+    let dir = workspace(
+        &format!("[dependencies]\n{}", path_dep("alpha")),
+        &[
+            ("app/src/lib.rs", "include!(\"part/list.rs\");\n"),
+            ("app/src/part/list.rs", "mod deep;\n"),
+            ("app/src/part/deep.rs", &"(".repeat(20_000)),
+        ],
+    );
+    let (_, report) = run(&dir, &[]);
+    assert_eq!(findings(&report), set(&[]));
+    assert_eq!(report["skipped"][0]["package"], "app");
+}
+
 #[test]
 fn human_and_sarif_forms_name_the_finding() {
     let dir = workspace(&format!("[dependencies]\n{}", path_dep("alpha")), &[]);
     let human = Command::cargo_bin("cargo-fallow")
         .expect("the binary exists")
         .current_dir(dir.path())
-        .args(["deps", "--quiet"])
+        .args(["deps", "--quiet", "--offline"])
         .output()
         .expect("run the binary");
     let text = String::from_utf8_lossy(&human.stdout);
@@ -730,7 +1001,7 @@ fn human_and_sarif_forms_name_the_finding() {
     let sarif = Command::cargo_bin("cargo-fallow")
         .expect("the binary exists")
         .current_dir(dir.path())
-        .args(["deps", "--quiet", "--format", "sarif"])
+        .args(["deps", "--quiet", "--offline", "--format", "sarif"])
         .output()
         .expect("run the binary");
     let log: Value = serde_json::from_slice(&sarif.stdout).expect("SARIF is JSON");
@@ -800,6 +1071,88 @@ fn local_include_of_a_missing_file_gives_credit_to_each_dependency() {
     let dir = workspace(&deps, &[("app/src/lib.rs", "include!(\"missing.rs\");\n")]);
     let (_, report) = run(&dir, &[]);
     assert_eq!(findings(&report), set(&[]));
+}
+
+/// rustdoc tests the code blocks of a README that the library includes through
+/// the folder of the package.
+#[test]
+fn readme_doctest_through_the_package_folder_gives_credit() {
+    let deps = format!(
+        "[dev-dependencies]\n{}{}",
+        path_dep("alpha"),
+        path_dep("beta")
+    );
+    let dir = workspace(
+        &deps,
+        &[
+            (
+                "app/src/lib.rs",
+                "#![doc = include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/README.md\"))]\n",
+            ),
+            ("app/README.md", "# App\n\n```\nalpha::f();\n```\n"),
+        ],
+    );
+    let (_, report) = run(&dir, &[]);
+    assert_eq!(
+        findings(&report),
+        set(&["unused-dev-dependency app dev-dependencies beta"])
+    );
+}
+
+/// rustc loads the module files that an `include!` file declares, also in the
+/// tokens of a macro call. A test file and a production file can have one
+/// module name.
+#[test]
+fn a_module_file_that_an_included_file_declares_gives_credit() {
+    let deps: String = ["alpha", "beta", "gamma", "delta"].map(path_dep).concat();
+    let dir = workspace(
+        &format!("[dependencies]\n{deps}"),
+        &[
+            ("app/src/lib.rs", "include!(\"inc.rs\");\n"),
+            (
+                "app/src/inc.rs",
+                "#[cfg(test)]\n#[path = \"t.rs\"]\nmod imp;\n#[cfg(not(test))]\n#[path = \"p.rs\"]\nmod imp;\n\
+                 items! { mod child; }\n",
+            ),
+            ("app/src/p.rs", "pub fn g() { alpha::f(); }\n"),
+            ("app/src/t.rs", "pub fn g() { beta::f(); }\n"),
+            ("app/src/child.rs", "pub fn g() { gamma::f(); }\n"),
+        ],
+    );
+    let (_, report) = run(&dir, &[]);
+    assert_eq!(
+        findings(&report),
+        set(&[
+            "misplaced-dependency app dependencies beta",
+            "unused-dependency app dependencies delta",
+        ])
+    );
+}
+
+/// Only an `env!` call moves the folder of the path, not a comment with the
+/// name of the variable.
+#[test]
+fn a_comment_does_not_change_the_folder_of_a_readme() {
+    let deps = format!(
+        "[dev-dependencies]\n{}{}",
+        path_dep("alpha"),
+        path_dep("beta")
+    );
+    let dir = workspace(
+        &deps,
+        &[
+            (
+                "app/src/lib.rs",
+                "#![doc = include_str!(/* CARGO_MANIFEST_DIR */ \"../README.md\")]\n",
+            ),
+            ("app/README.md", "```\nalpha::f();\n```\n"),
+        ],
+    );
+    let (_, report) = run(&dir, &[]);
+    assert_eq!(
+        findings(&report),
+        set(&["unused-dev-dependency app dev-dependencies beta"])
+    );
 }
 
 /// A lock file that names no package. Cargo rewrites it when it resolves.
@@ -889,6 +1242,146 @@ fn each_cfg_attr_path_of_a_module_is_part_of_the_graph() {
     assert_eq!(
         findings(&report),
         set(&["unused-dependency app dependencies delta"])
+    );
+}
+
+/// A test build can load a mock file for a module of the production code. The
+/// removal of a dependency of the production file then breaks the build.
+#[test]
+fn a_mock_file_for_a_test_build_does_not_make_the_module_test_code() {
+    let deps = format!("[dependencies]\n{}{}", path_dep("alpha"), path_dep("beta"));
+    let dir = workspace(
+        &deps,
+        &[
+            (
+                "app/src/lib.rs",
+                "#[cfg(not(test))]\nmod imp;\n#[cfg(test)]\n#[path = \"mock.rs\"]\nmod imp;\n",
+            ),
+            ("app/src/imp.rs", "pub fn f() { alpha::f(); }\n"),
+            ("app/src/mock.rs", "pub fn f() { beta::f(); }\n"),
+        ],
+    );
+    let (_, report) = run(&dir, &[]);
+    assert_eq!(
+        findings(&report),
+        set(&["misplaced-dependency app dependencies beta"]),
+        "{report}"
+    );
+}
+
+/// Without the module declarations of a macro call, each dependency that only
+/// such a module uses gets a false finding.
+#[test]
+fn a_module_that_a_macro_call_declares_is_part_of_the_graph() {
+    let deps = format!(
+        "[dependencies]\n{}{}{}{}{}\n[dev-dependencies]\n{}{}{}",
+        path_dep("alpha"),
+        path_dep("beta"),
+        path_dep("gamma"),
+        path_dep("theta"),
+        path_dep("delta"),
+        path_dep("epsilon"),
+        path_dep("zeta"),
+        path_dep("eta"),
+    );
+    let dir = workspace(
+        &deps,
+        &[
+            (
+                "app/src/lib.rs",
+                "cfg_rt! {\n    /// Docs.\n    pub(crate) mod runtime;\n    pub mod outer { mod inner; }\n}\n\
+                 cfg_if::cfg_if! {\n    if #[cfg(unix)] {\n        #[path = \"sys/unix.rs\"]\n        mod imp;\n    }\n}\n\
+                 cfg_rt! { #[cfg(test)] mod mocks; }\n\
+                 #[path = \"moved\"]\nmod named { cfg_rt! { mod below; } }\n",
+            ),
+            ("app/src/runtime.rs", "pub fn f() { alpha::f(); }\n"),
+            ("app/src/outer/inner.rs", "pub fn f() { beta::f(); }\n"),
+            ("app/src/sys/unix.rs", "pub fn f() { gamma::f(); }\n"),
+            ("app/src/moved/below.rs", "pub fn f() { theta::f(); }\n"),
+            ("app/src/mocks.rs", "pub fn f() { epsilon::f(); }\n"),
+            (
+                "app/tests/suite/main.rs",
+                "automod::dir!(\"tests/suite\");\n",
+            ),
+            (
+                "app/tests/suite/one-case.rs",
+                "#[test]\nfn t() { zeta::f(); }\n",
+            ),
+        ],
+    );
+    let (_, report) = run(&dir, &[]);
+    assert_eq!(
+        findings(&report),
+        set(&[
+            "unused-dependency app dependencies delta",
+            "unused-dev-dependency app dev-dependencies eta",
+        ]),
+        "{report}"
+    );
+}
+
+/// The graph does not expand a macro, so the definition gives the name of the
+/// module, or shows that the call gives it.
+#[test]
+fn a_module_that_a_macro_definition_declares_is_part_of_the_graph() {
+    let deps: String = ["alpha", "beta", "gamma", "theta", "iota", "kappa", "delta"]
+        .map(path_dep)
+        .concat();
+    let dir = workspace(
+        &format!("[dependencies]\n{deps}"),
+        &[
+            (
+                "app/src/lib.rs",
+                "#[macro_use]\nmod macros;\nplatform!(\"zz\");\nmodels!(user, order);\nhelpers!();\n",
+            ),
+            (
+                "app/src/macros.rs",
+                "macro_rules! platform {\n    ($f:literal) => {\n        \
+                 #[cfg(not(feature = $f))]\n        \
+                 #[cfg_attr(windows, path = \"sys/windows.rs\")]\n        mod sys;\n        \
+                 #[cfg(windows)] #[path = \"win\"] mod plat { pub mod imp; }\n        \
+                 #[cfg(unix)] #[path = \"nix\"] mod plat { pub mod imp; }\n    };\n}\n\
+                 macro_rules! test_helpers {\n    () => { #[cfg(test)] mod helpers; };\n}\n\
+                 macro_rules! helpers {\n    () => { mod helpers; };\n}\n\
+                 macro_rules! models {\n    ($($mod:ident),*) => { $(mod $mod;)* };\n}\n",
+            ),
+            ("app/src/sys.rs", "pub fn f() { alpha::f(); }\n"),
+            ("app/src/sys/windows.rs", "pub fn f() { beta::f(); }\n"),
+            ("app/src/user.rs", "pub fn f() { gamma::f(); }\n"),
+            ("app/src/order.rs", "mod line;\n"),
+            ("app/src/order/line.rs", "pub fn f() { theta::f(); }\n"),
+            ("app/src/nix/imp.rs", "pub fn f() { iota::f(); }\n"),
+            ("app/src/helpers.rs", "pub fn f() { kappa::f(); }\n"),
+            ("app/src/orphan.rs", "pub fn f() { delta::f(); }\n"),
+        ],
+    );
+    let (_, report) = run(&dir, &[]);
+    assert_eq!(
+        findings(&report),
+        set(&["unused-dependency app dependencies delta"]),
+        "{report}"
+    );
+}
+
+#[test]
+fn a_module_file_that_a_function_declares_is_part_of_the_graph() {
+    let deps: String = ["alpha", "beta"].map(path_dep).concat();
+    let dir = workspace(
+        &format!("[dependencies]\n{deps}"),
+        &[
+            (
+                "app/src/lib.rs",
+                "pub fn run() {\n    #[path = \"sys/lazy.rs\"]\n    mod lazy;\n    lazy::f();\n}\n",
+            ),
+            ("app/src/sys/lazy.rs", "pub fn f() { alpha::f(); }\n"),
+            ("app/src/sys/orphan.rs", "pub fn f() { beta::f(); }\n"),
+        ],
+    );
+    let (_, report) = run(&dir, &[]);
+    assert_eq!(
+        findings(&report),
+        set(&["unused-dependency app dependencies beta"]),
+        "{report}"
     );
 }
 
@@ -1050,6 +1543,30 @@ fn a_cfg_attr_path_that_no_build_loads_is_not_part_of_the_graph() {
     assert_eq!(
         findings(&report),
         set(&["unused-dependency app dependencies alpha"]),
+        "{report}"
+    );
+}
+
+#[test]
+fn cfg_test_include_import_is_reported_as_misplaced_dependency() {
+    let deps = format!("[dependencies]\n{}", path_dep("alpha"));
+    let dir = workspace(
+        &deps,
+        &[
+            (
+                "app/src/lib.rs",
+                "#[cfg(test)]\ninclude!(\"test_part.rs\");\n",
+            ),
+            (
+                "app/src/test_part.rs",
+                "use alpha::f;\n#[test]\nfn t() { f(); }\n",
+            ),
+        ],
+    );
+    let (_, report) = run(&dir, &[]);
+    assert_eq!(
+        findings(&report),
+        set(&["misplaced-dependency app dependencies alpha"]),
         "{report}"
     );
 }

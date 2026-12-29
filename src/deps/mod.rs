@@ -9,14 +9,20 @@
 //! syntax does not show:
 //! - a dependency with a `links` key, which can link a native library or give
 //!   its build script facts to the build script of the package,
-//! - in a target with an `include!` call that the graph cannot read, each
-//!   `name::` in the text of the build script and the runtime crate of an
-//!   `X-build` build dependency, or each dependency when the package has no
-//!   build script. The graph reads the file of `include!("path")`,
+//! - in a target with an `include!` call that the graph cannot read, or a call
+//!   of a macro with an `include!`, each `name::` in the text of the build script
+//!   and the runtime crate of an `X-build` build dependency, or each dependency
+//!   when the package has no build script. The graph reads the file of
+//!   `include!("path")`,
 //! - each dependency of a package with a file that did not parse,
 //! - a dev-dependency that repeats a normal dependency,
 //! - each dev-dependency of a package with a compile-test harness, such as
-//!   `trybuild`, because the harness builds files that no target declares.
+//!   `trybuild`, and each normal dependency that only a file in `tests/` names,
+//!   because the harness builds files that no target declares,
+//! - each crate that the `quote!` output of a workspace proc-macro names, in a
+//!   package that uses the macro or a re-export of it,
+//! - each crate that an exported `macro_rules!` macro of the workspace names
+//!   without `$crate`, in a package that calls the macro.
 //!
 //! An optional dependency and a dependency that a feature configures give a
 //! warning, not an error.
@@ -34,13 +40,12 @@ use std::path::PathBuf;
 use fallow_report_protocol::{GateOutcome, GateStatus};
 
 use crate::baseline::Entry;
-use crate::cli::Format;
-use crate::error::CliError;
-use crate::graph::{self, Production};
-use crate::render;
+use crate::finding::Severity;
+use crate::format::Format;
+use crate::graph;
 use crate::scope::Scope;
 use crate::workspace;
-use report::{DepsReport, Severity};
+use report::DepsReport;
 
 /// The rule severity that the gate counts.
 const ERROR_SEVERITY: &str = "error";
@@ -64,46 +69,24 @@ pub struct Options {
     pub trace: Option<String>,
 }
 
-/// Runs the analysis and builds the section of the report.
-pub fn run(options: &Options) -> Result<crate::section::Section, CliError> {
-    let progress = render::Progress::new(options.quiet);
-    progress.step("Resolving the workspace with cargo metadata");
-    let (workspace, metadata) =
-        workspace::load_resolved(options.manifest_path.as_deref(), &options.cargo_flags)?;
-    progress.step("Building the module graph");
-    let module_graph = graph::build(&workspace, &Production::default());
-    let scope = Scope::load(&workspace, &options.scope)?;
-    progress.step("Checking the dependencies");
-    let drift = feature_drift(
-        &workspace,
-        &metadata,
-        options.manifest_path.as_deref(),
-        &options.cargo_flags,
-    )?;
-    let report = report_with(
-        &workspace,
-        &metadata,
-        &module_graph,
-        options.fail_on_issues,
-        &scope,
-        &drift,
-    );
-    scope.annotate(section(&report)?)
-}
-
-/// Runs the `feature-unification-drift` rule for the members that
-/// `unify-features` names. An invalid list is an error.
-pub fn feature_drift(
+/// Runs the `feature-unification-drift` rule for validated `members` under
+/// one shared `Cargo.lock` guard.
+pub fn run_feature_drift(
     workspace: &workspace::Workspace,
-    metadata: &cargo_metadata::Metadata,
+    members: &[String],
     manifest_path: Option<&std::path::Path>,
     cargo_flags: &[String],
-) -> Result<drift::Drift, CliError> {
-    let members = drift::members(workspace, &metadata.workspace_metadata)?;
+) -> drift::Drift {
+    if members.is_empty() {
+        return drift::Drift::default();
+    }
     let root = workspace.root.as_std_path();
-    Ok(drift::check(workspace, &members, |scope| {
-        workspace::cargo_tree(manifest_path, root, cargo_flags, scope)
-    }))
+    workspace::with_lock_guard(root, || {
+        drift::check(workspace, members, |scope| {
+            workspace::cargo_tree(manifest_path, root, cargo_flags, scope)
+        })
+    })
+    .unwrap_or_else(|reason| drift::skipped_all(members, &reason))
 }
 
 /// Checks the dependencies of a resolved workspace. The graph can have any
@@ -136,31 +119,54 @@ pub fn report_with(
     scope: &Scope,
     drift: &drift::Drift,
 ) -> DepsReport {
-    let mut analysis = analyze::analyze(workspace, metadata, module_graph);
-    analysis.findings.extend(drift.findings.iter().cloned());
-    analysis.skipped.extend(drift.skipped.iter().cloned());
-    analysis
-        .findings
-        .retain(|finding| scope.keeps(&finding.manifest_path));
-    analysis.findings.retain(|finding| {
+    let classify = |finding: &report::Finding| {
+        if !scope.keeps(&finding.manifest_path) {
+            if scope.rules().is_off(&[finding.rule.as_str()]) {
+                return analyze::Visibility::Hidden;
+            }
+            if scope
+                .packages
+                .as_ref()
+                .is_some_and(|packages| !packages.keeps(&finding.manifest_path))
+            {
+                return analyze::Visibility::OutOfPackage;
+            }
+            return analyze::Visibility::OutOfChanged;
+        }
         let lines = finding.line.map(|line| line..=line);
-        !scope.hides(
+        if scope.hides(
             "deps",
             finding.rule.as_str(),
             &finding.manifest_path,
             lines.as_ref(),
-        ) && scope.keeps_entry_of(|| Entry::of(&render::deps::shared_finding(finding)))
-    });
+        ) || scope.rules().is_off(&[finding.rule.as_str()])
+        {
+            return analyze::Visibility::Hidden;
+        }
+        analyze::Visibility::Keep
+    };
+    let mut analysis = analyze::analyze_with(workspace, metadata, module_graph, classify);
+    analysis.findings.extend(
+        drift
+            .findings
+            .iter()
+            .filter(|finding| classify(finding) == analyze::Visibility::Keep)
+            .cloned(),
+    );
+    analysis.skipped.extend(drift.skipped.iter().cloned());
+    analysis
+        .findings
+        .retain(|finding| scope.keeps_entry_of(|| Entry::of(&report::shared_finding(finding))));
     // A configured level sets the severity, so the gate counts it.
     for finding in &mut analysis.findings {
         match scope.rules().level(&[finding.rule.as_str()]) {
             Some(crate::rules::Level::Error) => finding.severity = Severity::Error,
-            Some(crate::rules::Level::Warn) => finding.severity = Severity::Warning,
+            Some(crate::rules::Level::Warn) => finding.severity = Severity::Warn,
             _ => {}
         }
     }
     for skipped in &analysis.skipped {
-        render::warn(&format!(
+        crate::console::warn(&format!(
             "the `deps` command does not judge the package `{}`: {}",
             skipped.package, skipped.reason
         ));
@@ -185,12 +191,23 @@ pub fn report_with(
 }
 
 /// The section of a report.
-pub fn section(report: &DepsReport) -> Result<crate::section::Section, CliError> {
-    Ok(crate::section::Section {
-        human: render::deps::human(report),
-        json: crate::section::to_value(report)?,
-        sarif: render::deps::sarif(report),
-        findings: render::deps::findings(report),
-        gates: report.gate_outcomes.clone(),
-    })
+pub fn section(report: DepsReport) -> crate::section::Checked<DepsReport> {
+    let findings = report::findings(&report);
+    let facts = crate::section::Facts {
+        skipped_packages: report
+            .skipped
+            .iter()
+            .map(|entry| entry.package.clone())
+            .collect(),
+        ..crate::section::Facts::new(report.kind, report.total_issues)
+    };
+    let gates = report.gate_outcomes.clone();
+    crate::section::Checked {
+        report,
+        section: crate::section::Section {
+            findings,
+            facts,
+            gates,
+        },
+    }
 }

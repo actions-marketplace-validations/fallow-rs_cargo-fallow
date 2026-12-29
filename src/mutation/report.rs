@@ -5,11 +5,11 @@ use std::collections::BTreeMap;
 use fallow_report_protocol::{GateFile, GateOutcome, GateStatus};
 use serde::Serialize;
 
-use crate::gates::RustGateName;
 use crate::mutation::kill_matrix::KillMatrix;
 use crate::mutation::removal::{RoundRecord, Via};
 use crate::mutation::status::{Status, Tier, score};
 use crate::mutation::testrun::TestRun;
+use crate::report::RustGateName;
 
 /// The `kind` of a run report.
 pub const KIND: &str = "mutants";
@@ -325,13 +325,14 @@ pub struct SchemaInfo {
     /// The result of the build.
     pub status: SchemaStatus,
     /// The mutants that ran as a rebuild, because the schema build changes the result
-    /// of a test that can see them.
+    /// of a test that can see them, or because the schema never compiled in the build
+    /// of the workspace.
     pub moved_to_rebuild: usize,
     /// The compile rounds, or -1 when the schema never compiled.
     pub rounds: i64,
     /// The size of the source files.
     pub source_bytes: usize,
-    /// The size of the schema files.
+    /// The size of the schema files in the build of the package.
     pub schema_bytes: usize,
     /// The mutants that the walk found.
     pub candidates: usize,
@@ -339,14 +340,16 @@ pub struct SchemaInfo {
     pub kept: usize,
     /// The kept mutants under a `cfg` attribute.
     pub kept_under_cfg: usize,
-    /// The kept mutants that a build reads, from the probe builds.
+    /// The kept mutants that a build reads, from the probe builds. With
+    /// `--test-workspace`, the build of the workspace also counts.
     pub kept_compile_checked: usize,
     /// False when a probe build had another error, so the probe proves nothing.
     /// Then each mutant runs, and a survivor can be code that no build reads.
     pub probe_verified: bool,
     /// The removed mutants.
     pub removed: Vec<RemovedMutant>,
-    /// One record for each compile round.
+    /// One record for each compile round. With `--test-workspace`, the rounds of the
+    /// workspace build come after the rounds of the package build.
     pub round_log: Vec<RoundRecord>,
     /// The errors of the last failed round.
     pub last_errors: Vec<ErrorSummary>,
@@ -447,7 +450,8 @@ pub struct SelectionInfo {
     pub mapped_tests: Vec<String>,
     /// The mutants with no coverage data on their lines, so they ran each test.
     pub mutants_without_line_data: usize,
-    /// The mutants that the journal gave. These mutants did not run again.
+    /// The mutants that the journal gave. The package tests did not run again for
+    /// these mutants.
     pub resumed: usize,
     /// The sum of `tests_run` over the mutants.
     pub tests_run: u64,
@@ -504,6 +508,8 @@ pub struct DiffInfo {
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 #[schemars(rename = "MutantsReport")]
 pub struct Report {
+    /// The version of the shared report protocol.
+    pub protocol_version: u32,
     /// The version of the report shape.
     pub schema_version: u32,
     /// The version of cargo-fallow.
@@ -621,6 +627,8 @@ pub struct InspectCoverage {
 /// The report of `--inspect`.
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct InspectReport {
+    /// The version of the shared report protocol.
+    pub protocol_version: u32,
     /// The version of the report shape.
     pub schema_version: u32,
     /// The version of cargo-fallow.
@@ -755,6 +763,7 @@ mod tests {
             );
             let report = Report {
                 workspace_tests: None,
+                protocol_version: crate::report::PROTOCOL_VERSION,
                 schema_version: 1,
                 version: "0",
                 kind: KIND,

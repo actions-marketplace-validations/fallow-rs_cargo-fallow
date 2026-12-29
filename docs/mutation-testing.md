@@ -19,6 +19,8 @@ cargo fallow mutants --package my-crate --list --format json
 | --- | --- |
 | `--manifest-path <PATH>` | The `Cargo.toml` of the workspace or the package. |
 | `--package <NAME>` | The package to mutate. In a workspace with one package, you can omit this flag. |
+| `--target-cache <PATH>` | A dedicated Cargo target folder to reuse dependency builds across runs. See [Target cache](#target-cache). |
+| `--work-dir <PATH>` | A new folder for the copies and the build output. It stays after the run. Without this flag, the command uses the temporary folder of the system. Both must be outside the workspace or under its `target` folder. |
 | `--in-diff <REF>` | Run only the mutants on changed lines. See [Changed code](#changed-code). |
 | `--file <PATH>` | Mutate only the code in this file or folder. Give the path from the workspace root. You can repeat the flag. A value that matches no file is an error. |
 | `--exclude <ID>` | Run no mutant with this id, and give it the status `excluded`. You can repeat the flag. See [Exclude](#exclude). |
@@ -26,7 +28,7 @@ cargo fallow mutants --package my-crate --list --format json
 | `--format human\|json\|sarif\|codeclimate\|compact\|markdown\|github-annotations\|github-summary` | The output format. The default is `human`. `--inspect` supports only `human` and `json`. |
 | `--quiet` | Hide the progress lines on stderr. |
 | `--locked`, `--offline`, `--frozen` | Give the flag to each cargo call: the `cargo metadata` call that reads the workspace, and each build, test run and `cargo metadata` call in the copies. A new lock file of a copy gets only `--offline`. With `--offline` or `--frozen`, each such call also sets `CARGO_NET_OFFLINE=true`, so a test that starts cargo does not use the network. |
-| `--jobs <N>` | The number of test processes that run at the same time. |
+| `--jobs <N>` | Set the limit for each group of parallel jobs. The command can run up to `N` tests and `N` profile conversions at once. |
 | `--max-mutants <N>` | Run at most this many mutants. The other mutants keep the status `pending`. |
 | `--timeout <SECONDS>` | The time limit of each mutant run. |
 | `--memory-limit <MIB>` | Kill a test process when its memory footprint is more than this value. The default is 4096. |
@@ -64,8 +66,9 @@ Gates:
 Inspect a mutant: cargo fallow mutants --inspect <id>
 ```
 
-The JSON report has these top-level fields: `schema_version`, `version` (the
-cargo-fallow version), `kind` (`mutants`), `language` (`rust`), `package`,
+The JSON report has these top-level fields: `protocol_version`,
+`schema_version`, `version` (the cargo-fallow version), `kind` (`mutants`),
+`language` (`rust`), `type_aware`, `package`,
 `package_version`, `total_issues` (the number of survivors), `summary`,
 `gate_outcomes`, `in_diff` (only with `--in-diff`), `stopped_by` (why the run
 stopped early, else `null`), `elapsed_ms` and `mutants`. Each part of the run also
@@ -118,13 +121,13 @@ Only a `survived` mutant fails the gate. A mutant that no test executes gets
 `no_coverage`, and that status does not fail the gate. `summary.no_coverage` gives
 the number of these mutants.
 
-When `--time-budget` or `--max-mutants` leaves mutants `pending`, the gate status
-is `warn` and the exit code is 0, because you set that limit. A stop for low
-memory is not a limit that you set. If the run stops for low memory with
-`--fail-on-survivors` and no survivor, the exit code is 2, because the gate has
-no pass or fail result. In each of these cases,
-the next run reads the finished results from the journal. See
-[Cache and journal](#cache-and-journal).
+If `--time-budget` or `--max-mutants` leaves mutants `pending` and none
+survived, the gate reports `warn`. The command exits 0 because you set the
+limit. A survivor still gives `fail`.
+
+A low-memory stop causes exit code 2 only if you set `--fail-on-survivors`
+and the gate reports `warn`. The command keeps the journal after each stop.
+See [Cache and journal](#cache-and-journal).
 
 ## Exclude
 
@@ -247,8 +250,9 @@ values are specific to `--list`:
 - The gate is `skipped`, so the exit code is 0.
 - `schema.candidates` and `rebuild.candidates` give the number of mutants in each
   tier.
-- `tier` is the planned tier. If a mutant breaks the schema build, a run moves it
-  to the rebuild tier.
+- `tier` is the planned tier. If a mutant breaks the schema build, a run of
+  both tiers moves it to the rebuild tier. With `--no-schema`, each mutant has
+  the tier `rebuild`, as in a run, and `schema.candidates` is 0.
 - A run can find that no build compiles the code of a rebuild mutant. The run then
   reports that mutant as `no_coverage`.
 - `selection.map` is `cached` when the cache has a map for this source, else
@@ -263,15 +267,15 @@ temporary folder and hash it, as a run does. The time of this copy grows with
 the size of the checkout. With `--list`, you can skip the copy with `--no-cache` or `--no-selection`.
 `selection.map` is then `none`.
 
-Both modes run `rustc -vV` for the cache key, and with `--in-diff` they also run
-`git`. Neither mode compiles the project.
+Both modes run `rustc -vV` for the cache key when they read the cache. `--list`
+with `--in-diff` also runs `git`. Neither mode compiles the project.
 
 ## Tiers
 
 | Tier | Operators | How it runs |
 | --- | --- | --- |
-| `schema` | In a run of both tiers, each operator outside a constant context. Else, only the type-safe operators. | All mutants go into one build. At run time, a switch selects one mutant in each test process, so a mutant needs no compile of its own. If a mutant breaks the build, the removal loop removes it, and that mutant then runs as a rebuild. |
-| `rebuild` | A mutant in a constant context, a deleted arm with a `let` guard, a deleted struct field, a return value of an `impl Trait` type, and each mutant that the removal loop removed | Each mutant gets its own rebuild of one scratch copy that the command uses again for each mutant. The rebuild compiles only the test binaries of the selected tests. |
+| `schema` | In a run of both tiers, each operator outside a constant context. Else, only the type-safe operators. | All mutants go into one build. At run time, a switch selects one mutant in each test process, so a mutant needs no compile of its own. If a mutant breaks the build, the removal loop removes it, and that mutant then runs as a rebuild. With `--tier schema`, it gets `compile_error`. |
+| `rebuild` | A mutant in a constant context of an operator that is not type-safe, a deleted arm with a `let` guard, a deleted struct field, a return value of an `impl Trait` type, and each mutant that the removal loop removed | Each mutant gets its own rebuild of one scratch copy that the command uses again for each mutant. The rebuild compiles only the test binaries of the selected tests. |
 
 `relational-operator`, `logical-operator` and `negate-condition` are type-safe by
 construction. `arithmetic-operator`, `unary-operator`, `return-value`,
@@ -281,6 +285,11 @@ also go into the schema build. If one of them breaks the build, the removal loop
 finds it (from the compiler error, or by bisection) and moves it to the rebuild
 tier. In the rebuild tier, a mutant that does not compile gets the status
 `compile_error`.
+
+The removal loop allows 15 full builds. If no error points to a mutant, the
+loop compiles prefixes of the candidate list to find the cause. These builds
+count only toward the total limit of 64 builds per loop. The report includes
+both types of build in `schema.round_log`.
 
 `--tier schema` keeps only the type-safe operators. `--tier rebuild` runs only the
 other operators, as rebuilds. `--no-schema` runs each mutant as a rebuild.
@@ -306,7 +315,8 @@ expression does not compile without the field.
 
 A switch reads a value at run time, but code in a constant context cannot read a
 run-time value. For that reason, a mutant in a `const fn` or in a `const` item
-stays in the rebuild tier. The body of a closure in a `const` or a `static` is
+stays in the rebuild tier. The type-safe operators get no mutant there, and
+`gaps.const_context` counts them. The body of a closure in a `const` or a `static` is
 not a constant context, because the compiler does not call the closure. Its
 mutants can go into the schema build. The body of a `const` closure is a
 constant context when the code around it is a constant context.
@@ -316,11 +326,11 @@ constant context when the code around it is a constant context.
 | Status | Meaning |
 | --- | --- |
 | `killed` | A test failed with the mutant. The test failed again in a second check with no other test process of the run. `killed_by` names the test. |
-| `survived` | Each test passed, also in the retry. A test can fail while other tests run in parallel, and then pass when it runs alone. Such a failure also gives this status, and `reason` says so. This applies to a failure in the first run and to a failure in the retry. With `-j 1`, no other test runs in parallel with the mutant, so such a failure in the retry gives `flaky`. |
-| `timeout` | The tests did not finish within the time limit of cargo-fallow, or the nextest config of the project stopped a test at its limit. When the limit is at most 10 times the baseline, the mutant gets a retry with twice the limit, because host load can explain the timeout. If a test fails in that retry and the failure does not repeat when the test runs alone, the status stays `timeout`. |
+| `survived` | The tests did not detect the mutant. A test can fail while other tests run in parallel, and then pass when it runs alone. Such a failure also gives this status, and `reason` says so. This applies to a failure in the first run and to a failure in the retry. With `-j 1`, no other test runs in parallel with the mutant, so such a failure gives `flaky`, in the first run and in the retry. When the retry reaches the time limit, the status stays `survived`. |
+| `timeout` | The tests did not finish within the time limit of cargo-fallow, or the nextest config of the project stopped a test at its limit. When the limit is at most 10 times the baseline, the mutant gets a retry with twice the limit, because host load can explain the timeout. If a test fails in that retry and the failure does not repeat when the test runs alone, the status stays `timeout`. With `-j 1`, the status is then `flaky`. |
 | `flaky` | Two runs of the mutant gave different results. |
 | `no_coverage` | No test executes the mutant, no build compiles it (for example, it is under a `cfg` that is off), or the package has no test that passes. `reason` says which. |
-| `compile_error` | The mutant does not compile, or its compile took longer than the limit. The limit is 3 times the clean build, with a minimum of 30 seconds. A mutant in a `const fn` can loop in the compiler. |
+| `compile_error` | The mutant does not compile, or its compile took longer than the limit. The limit is 3 times the clean build, with a minimum of 30 seconds and a maximum of 1 hour. A mutant in a `const fn` can loop in the compiler. |
 | `runtime_error` | The run gave no test result. `reason` says why, for example a kill by the memory guard. |
 | `pending` | The run stopped before this mutant, because of `--time-budget`, `--max-mutants`, `--no-run` or low memory. `--list` gives each non-excluded mutant this status. |
 | `excluded` | `--exclude` names the id of the mutant, so no test ran with it. No gate counts it. |
@@ -505,7 +515,8 @@ also gives the time of each side.
 
 ### Saved report
 
-`--from-report <PATH>` reads the JSON report of a `--kill-matrix` run. It makes
+`--from-report <PATH>` reads the JSON report of a `--kill-matrix` run.
+Use a regular UTF-8 file of at most 128 MiB. The command makes
 the proposal again with the `--keep` and `--weight` values that you give. The
 command reads no workspace, compiles nothing and runs no test, so a new
 `--keep` value needs no new run.
@@ -548,14 +559,16 @@ the machine from it. The memory guard is on by default, and it does these steps:
 - When `cargo fallow` dies, a watchdog process kills the process trees and removes
   the temporary work folder. This also works after a signal or a panic.
 
-On macOS, the guard reads the footprint from `top`, because RSS does not count
-compressed pages. On Linux, it reads RSS plus swap from `/proc`, and the free
-memory from the cgroup limit or `/proc/meminfo`. Other systems have no memory
-probe, so the command stops unless you pass `--no-memory-guard`.
+On macOS, the guard reads the footprint from the `footprint` tool, because RSS
+does not count compressed pages. If that tool fails, the guard reads `top`. On
+Linux, it reads RSS plus swap from `/proc`, and the free memory from the cgroup
+limit or `/proc/meminfo`. Other systems have no memory probe, so the command
+stops unless you pass `--no-memory-guard`.
 
 `--jobs` defaults to a quarter of the cores, with a minimum of 1 and a maximum of
 2. The time limit of each mutant run is 5 times the baseline of the tests that it
-runs, with a minimum of 20 seconds. `--timeout` sets another limit.
+runs, with a minimum of 20 seconds. `--timeout` sets another limit. Each build has
+a time limit of 1 hour.
 
 ## Test selection
 
@@ -573,8 +586,13 @@ The command builds the coverage map in three steps:
    To install them, run `rustup component add llvm-tools`.
 2. Each test that passes in the baseline runs alone through nextest, with its own
    profile folder.
-3. The command converts the profiles of each test to line ranges immediately, and
-   then deletes the profiles.
+3. Separate workers convert the profiles to line ranges while other tests run.
+   Each worker deletes the profile folder after conversion.
+
+The command uses one conversion worker per core, up to 8. An explicit
+`--jobs N` sets both the test limit and the conversion limit to `N`.
+The queue holds up to two profile folders per conversion worker.
+When the queue is full, test workers wait for space.
 
 When coverage data is missing, the command adds tests to the selection. A test
 runs for each mutant when it wrote no usable data, or when its name is not plain
@@ -589,10 +607,10 @@ another test. In a run of selected tests, the command cannot use the result of
 such a test, so that result does not set the status of a mutant.
 `selection.tests_fail_alone` and the human report name these tests.
 
-With `--file` or `--in-diff`, the map keeps line data only for the selected files,
-and the command does not write that map to the cache. The command still runs each
-test one time to build the map, because no other data shows which test executes a
-line.
+`--file` and `--in-diff` limit the mutants. When the command builds a coverage
+map, it keeps line data for the whole package. It saves the complete map in
+the cache unless you pass `--no-cache`. A later run or `--inspect` can reuse
+the map, even for files outside the filter.
 
 The command adds the coverage flag only to the crates of the selected package.
 The other crates compile without coverage counters, and the map has no data on
@@ -622,14 +640,18 @@ not apply to doctests, with these results:
 - When the selected tests do not kill a mutant, the command still runs all
   doctests against it, as a run without selection does. A doctest can then kill
   the mutant.
+- When a mutant survives and all doctests pass, only nextest runs again.
+  The command still repeats doctests to confirm a kill or retry a timeout.
 - When no nextest test executes a mutant, the command also runs all doctests
   against it. A failed doctest gives `killed`. When the doctests pass, the mutant
   gets `no_coverage`, with a reason that says so. The map has no data on
   doctests, so the command cannot know if a doctest executed the mutant. For
   that reason, the status is not `survived`. Without selection,
   the same mutant gets `survived`.
-- `--no-doctests` skips the doctests, and the `gaps` part of the report records
-  this.
+- `--no-doctests` skips doctests for each baseline and each mutant. The report
+  sets `gaps.doctests` to `false`. Each baseline reports `doc.status` as
+  `did_not_run` with zero counts and zero elapsed time. Only nextest results
+  count toward the baseline comparison.
 
 ### Cache and journal
 
@@ -637,22 +659,62 @@ The command stores two files in `target/fallow-mutation/<package>/` of the
 workspace, so `cargo clean` removes them. `--no-cache` disables both files.
 
 - The coverage map has a key that is a hash of each file in the workspace copy,
-  the compiler version, `RUSTFLAGS` and the cargo-fallow version. Any change to a
-  source file or a test gives a new map.
+  the compiler version, the cargo-fallow version and the build settings. The
+  build settings are the Cargo config files above the workspace and in the Cargo
+  home, and these variables: `RUSTFLAGS`, `RUSTDOCFLAGS`, their `CARGO_ENCODED_`
+  forms, `NEXTEST_PROFILE`, `CARGO_BUILD_*`, `CARGO_PROFILE_*` and
+  `CARGO_TARGET_*`. Any change to a source file, a test or a setting gives a new map.
 - The journal has one line for each mutant with a result. Its key also includes
-  the options that can change a status. When a run stops (`--time-budget`,
-  `--max-mutants`, low memory, a crash), the journal stays on disk. The next run
+  the options that can change a status. If a limit or low memory stops
+  the run, the command keeps the journal.
+  The journal also stays on disk after a crash. The next run
   with the same key reports those results and runs only the other mutants.
   `--max-mutants` then counts only the new runs. A mutant with `runtime_error` runs
   again, because the state of the machine can cause that status. The command
-  deletes the journal when each mutant has a result.
+  deletes the journal when nothing stopped the run and each mutant has a result.
+  The journal holds only the results of the package tests. After a stop in the
+  `--test-workspace` stage, the next run repeats that complete stage.
+
+### Target cache
+
+Each run builds up to three variants of the selected package: clean, coverage,
+and schema. All three builds share one Cargo target folder, so external
+dependencies compile once per run. Before the coverage build, before the schema
+build and before a rebuild after one of them, the command runs `cargo clean -p`
+on the selected package.
+
+With `--target-cache <PATH>`, consecutive runs of different packages in one
+workspace reuse the same Cargo target folder:
+
+```bash
+cargo fallow mutants --package crate-a --target-cache ~/.cache/cargo-fallow/target
+cargo fallow mutants --package crate-b --target-cache ~/.cache/cargo-fallow/target
+```
+
+- Use a dedicated folder that only `cargo fallow mutants` writes to. A folder
+  that equals, contains or is inside the workspace `target/` folder is an error.
+- The command creates the folder when it does not exist. On Unix, only
+  the owner can access the new folder. The current user must own an
+  existing folder. The group and other users must have no write permission.
+  The command rejects symlinks and paths to files that are not folders.
+- An exclusive file lock guards the folder. A second run that targets the same
+  folder exits with code 2.
+- The folder records the tool version, the workspace root, the source tree
+  hash, and any dirty packages. When the source tree changes, the next run
+  cleans all workspace members and keeps external dependencies.
+- At the end of a run, the command cleans the mutated package and any tested
+  workspace dependents from the cache. If a run stops early or the clean fails, the
+  next run cleans them before its first build.
+- Using `--target-cache` with `--list`, `--from-report`, or
+  `--inspect --no-build` is an error.
 
 ## Limits
 
 The `gaps` part of the report counts the code that a run does not test:
 
 - The command compiles only the default features. A mutant under another feature
-  set gets `no_coverage`.
+  set gets `no_coverage`. With `--test-workspace`, the features that a workspace
+  member enables also count.
 - The command makes no mutants in macro bodies or macro arguments. The report
   counts the operator tokens in them.
 - The command makes no mutants in a file behind a module that a macro declares.
@@ -681,9 +743,19 @@ The `gaps` part of the report counts the code that a run does not test:
   workspace member that depends on the package can also detect a mutant. A
   mutant can therefore survive without the flag and be killed with it.
   `gaps.untested_dependents` and the human report name those members. With the
-  flag, each `survived` and `no_coverage` mutant runs each test of the workspace.
+  flag, each `survived` mutant runs each test of the workspace. A `no_coverage`
+  mutant also runs them, unless no build compiles it. A member can enable a
+  feature of the package. A mutant in the code of such a feature also runs these
+  tests. Such a mutant can break only the build of the workspace. This stage then
+  removes it from the schema and runs it as a rebuild, also with `--tier schema`.
   This stage uses no test selection, and a test that passes does not run a second
-  time. If a run stops in this stage, the next run repeats the stage.
+  time. If the run reaches `--time-budget` or memory runs low in this stage,
+  the command keeps the journal. The next run reads the package results from the
+  journal and repeats only this stage. A mutant that did not run in this stage
+  keeps its package result. For example, suppose all mutants have
+  `no_coverage` after the package tests. If low memory stops the run before
+  the first workspace job, all mutants keep `no_coverage`. The enforced gate
+  passes and the command exits 0. `stopped_by` shows that the run is not complete.
   `workspace_tests` has the counts.
 - A `.cargo/config.toml` above the workspace root also applies to the copy. But a
   relative path in that file then starts at the work folder.

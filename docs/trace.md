@@ -5,9 +5,10 @@ before you change or delete the item.
 
 A trace has no gate. The command exits 0 when the item exists, and exits 2
 for an unknown item. Only `--format human` and `--format json` are available.
-The trace ignores the baseline, `--changed-since` and `--fail-on-issues`. For
-`visibility --trace`, the `kinds` list of the configuration table still
-limits the finding kinds in the result.
+The baseline, `--changed-since` and `--fail-on-issues` do not change the result.
+`visibility --trace` still reads the baseline and the ref, so it exits 2 when one
+of them is not valid. For `visibility --trace`, the `kinds` list of the
+configuration table still limits the finding kinds in the result.
 
 ```bash
 cargo fallow visibility --trace my_crate::module::Type::method
@@ -27,8 +28,8 @@ The `credit` field tells how the code names the item:
 
 | `credit` | Meaning |
 | --- | --- |
-| `import` | A `use` item or an `extern crate` item. |
-| `glob-import` | A `use path::*` item. |
+| `import` | A `use` item or an `extern crate` item. In macro tokens, the line is the line where the call starts. |
+| `glob-import` | A `use path::*` item. In macro tokens, the line is the line where the call starts. |
 | `path` | A path that resolves to the item. |
 | `name-match` | A path that does not resolve, so each item with its last name gets credit. |
 | `method-name` | A method call. The type of the receiver is unknown. |
@@ -46,9 +47,10 @@ type is not known from the syntax). `--precise` mode checks only the
 candidates that have no use other than an `untyped` one. `holds` lists the
 reasons other than a use that the check does not report the item:
 `excluded-crate`, `published-crate`, `glob-reexport`,
-`module-with-reexports`, `macro-export`, `attribute-macro`, `allow-dead-code`,
-`external-symbol`, `trait-impl`, `trait-item`, `proc-macro`, `test-function`,
-`derive`, `main-function`, `generated-file` and `opaque-include`.
+`module-with-reexports`, `macro-export`, `attribute-macro`, `macro-module`,
+`doc-test-item`, `allow-dead-code`, `external-symbol`, `trait-impl`,
+`trait-item`, `proc-macro`, `test-function`, `derive`, `main-function`,
+`generated-file` and `graph-gap`.
 `published-crate` names a library whose exported items are an external API:
 a library that a registry can publish, or with `public-crates` a library
 that the list names.
@@ -59,12 +61,14 @@ name. The JSON document has the `kind` `deps-trace`. `declarations` lists each
 declaring package that uses the dependency. An entry has `context` (the names
 of `used_by`) and `via`, which is one of these values:
 `import`, `path`, `macro-tokens`, `attribute`, `doc-code`, `doc-link`,
-`macro-crate` (the
-output of a macro crate such as `serde_derive` uses the dependency) or
-`include` (an `include!` call that cargo-fallow cannot read). The `used`
+`macro-crate` (the output of a macro crate such as `serde_derive`, or of an
+exported macro of the workspace, uses the dependency) or
+`include` (an `include!` call that cargo-fallow cannot read, or a call of a
+macro with an `include!`). The `used`
 field of a declaration is `true` when the code of its package uses the
-dependency. `findings` lists the `deps` findings of the dependency.
-`skipped` lists the declaring packages that the check skipped.
+dependency. `findings` lists the `deps` findings of the dependency, except
+`feature-unification-drift`. `skipped` lists the declaring packages that the
+check skipped.
 
 For `dupes --trace <FINGERPRINT>`, give the `fingerprint` of a clone group.
 Use the same `--mode`, `--min-tokens` and `--min-lines` as the run that

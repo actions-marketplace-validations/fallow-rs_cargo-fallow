@@ -6,11 +6,20 @@
 //! because the syntax tree cannot leave the sized stack of the parse.
 
 use ra_ap_syntax::ast::{self, HasAttrs, HasName, HasVisibility, VisibilityKind};
-use ra_ap_syntax::{AstNode, AstToken, SyntaxKind, SyntaxNode, WalkEvent};
+use ra_ap_syntax::{AstNode, AstToken, SyntaxKind, SyntaxNode, TextSize, WalkEvent};
 
-use crate::attrs::{AttrClass, attr_body, attributes_of, plain_name};
+use crate::attrs::{
+    AttrClass, applied_bodies, attr_body, attributes_of, plain_name, start_after_comments,
+};
+use crate::graph::ImportScope;
+use crate::graph::item_attrs::{UnknownAttrs, allows_dead, is_builtin_attribute, read_attribute};
+use crate::graph::shared_list::SharedList;
 use crate::graph::tokens::{
     OUTPUT_MACROS, TokenPath, paths_in_code, paths_in_tree, rust_code_blocks_at,
+};
+use crate::graph::use_tree::{flatten_use, leaf_name_offset};
+use crate::macro_modules::{
+    DefinedModules, automod_visibility, folders, token_declarations, token_modules, token_uses,
 };
 use crate::modules::ModuleDecl;
 use crate::parse::{Edition, ParseOutcome, with_parsed};
@@ -118,6 +127,12 @@ pub struct ItemFlags {
     /// A derive that is not in the standard library is on the item. Only such
     /// a derive can declare helper attributes, for example `#[serde(..)]`.
     pub helper_derive: bool,
+    /// The same as `helper_derive`, for a derive inside `cfg_attr`. A build can
+    /// leave it out.
+    pub cfg_helper_derive: bool,
+    /// The item is a struct or an enum variant with named fields in braces. It
+    /// has no constructor in the value namespace.
+    pub record: bool,
     /// The item is in an `impl Trait for Type` block.
     pub trait_impl: bool,
     /// The item is in a `trait` block.
@@ -127,6 +142,9 @@ pub struct ItemFlags {
     /// An attribute macro is on the item, for example `#[wasm_bindgen]`. Its
     /// output can use the item from any place.
     pub attr_macro: bool,
+    /// The item is a `mod` item that a macro call declares. The macro can need
+    /// its visibility.
+    pub in_macro: bool,
 }
 
 /// A range of text, with one-based lines and columns in characters. The end
@@ -153,7 +171,7 @@ pub struct RawItem {
     /// The written visibility.
     pub vis: Vis,
     /// The inline modules around the item, outermost first.
-    pub inline: Vec<String>,
+    pub inline: SharedList,
     /// The index of the enclosing item: the struct of a field, the enum of a
     /// variant, the `impl` or `trait` block of a method.
     pub parent: Option<usize>,
@@ -169,6 +187,9 @@ pub struct RawItem {
     pub end_line: u32,
     /// The written visibility keyword, when the item has one.
     pub vis_span: Option<Span>,
+    /// True for a name in a `use` with a `{...}` group. The visibility keyword
+    /// applies to each name of the group.
+    pub in_use_group: bool,
     /// True when the item exists only in test builds.
     pub test_only: bool,
     /// True when a `cfg` attribute other than a test condition is on the item
@@ -176,7 +197,7 @@ pub struct RawItem {
     pub under_cfg: bool,
     /// The `cfg` conditions on the item and on each enclosing node of the
     /// file. See [`cfg_conditions`].
-    pub cfg: Vec<String>,
+    pub cfg: SharedList,
     /// The root facts.
     pub flags: ItemFlags,
 }
@@ -196,7 +217,7 @@ pub enum Binding {
 #[derive(Debug, Clone)]
 pub struct RawUse {
     /// The inline modules around the import.
-    pub inline: Vec<String>,
+    pub inline: SharedList,
     /// The visibility of the `use` item.
     pub vis: Vis,
     /// The path segments. Keywords stay as text: `crate`, `self`, `super`.
@@ -207,14 +228,17 @@ pub struct RawUse {
     pub binding: Binding,
     /// The index of the item of a named `pub` re-export.
     pub item: Option<usize>,
-    /// The one-based line of the `use` item.
+    /// The one-based line of the first attribute or keyword of the `use` item.
+    /// In macro tokens, it is the line where the call starts.
     pub line: u32,
     /// The `cfg` conditions on the `use` item and on each enclosing node of
     /// the file.
-    pub cfg: Vec<String>,
+    pub cfg: SharedList,
     /// True for `#[macro_use] extern crate`, which brings the macros of the
     /// crate into scope by one name.
     pub macro_use: bool,
+    /// Where the name is in scope.
+    pub scope: ImportScope,
 }
 
 /// The way that code names something.
@@ -257,6 +281,9 @@ pub enum Origin {
     Body,
     /// In a signature: parameter and return types, field types, bounds.
     Signature,
+    /// A bare identifier in a pattern, which can name a constant, a unit
+    /// struct or a unit variant in scope.
+    Pattern,
     /// In the tokens of a macro call or a `macro_rules!` body.
     Macro,
     /// In the tokens of a macro call or a macro body that can write a `pub`
@@ -304,7 +331,7 @@ fn on_item(path: &ast::Path) -> bool {
 #[derive(Debug, Clone)]
 pub struct RawRef {
     /// The inline modules around the reference.
-    pub inline: Vec<String>,
+    pub inline: SharedList,
     /// The index of the item that holds the reference.
     pub owner: Option<usize>,
     /// The reference.
@@ -316,12 +343,13 @@ pub struct RawRef {
     /// True when a `cfg` that can be off in a build with all features and
     /// tests is on an enclosing node.
     pub under_cfg: bool,
-    /// The one-based line where the syntax node of the reference starts: the
-    /// path, the method call, the macro call or the attribute owner. Zero when
+    /// The one-based line where the syntax node of the reference starts, after
+    /// the comments above it: the path, the method call, the macro call or the
+    /// attribute owner. Zero when
     /// the place is not known, for a code block of an included Markdown file.
     pub line: u32,
     /// The `cfg` conditions on each enclosing node of the file.
-    pub cfg: Vec<String>,
+    pub cfg: SharedList,
     /// True for a name in the tokens of an output macro such as `quote!`,
     /// but not for a `#name` variable.
     pub output: bool,
@@ -331,6 +359,10 @@ pub struct RawRef {
     /// A one-name call in the place of an item, for example `name!(..);`,
     /// marks its [`RefKind::Macro`] reference.
     pub invocation: bool,
+    /// True for the code of a file that the graph reads only for its
+    /// references: an `include!` file or a module file of a macro call. The
+    /// graph has no imports of such a file.
+    pub included: bool,
 }
 
 /// The facts of one file.
@@ -342,10 +374,14 @@ pub struct FileFacts {
     pub uses: Vec<RawUse>,
     /// The references.
     pub refs: Vec<RawRef>,
-    /// The `mod name;` declarations, also in test code.
+    /// The `mod name;` declarations, also in test code and in macro calls.
     pub modules: Vec<ModuleDecl>,
-    /// The files that `#[doc = include_str!(..)]` reads, relative to this file.
-    pub doc_includes: Vec<String>,
+    /// One `mod` item and its declaration, both with no real name, for each
+    /// module folder of an `automod::dir!` call. The call declares such an item
+    /// for each file of the folder.
+    pub module_folders: Vec<(RawItem, ModuleDecl)>,
+    /// The files that `#[doc = include_str!(..)]` reads, for their code blocks.
+    pub doc_includes: Vec<DocPath>,
     /// True when an inner attribute of the file allows the `dead_code` lint.
     pub allow_dead: bool,
     /// The `include!("path")` calls with one string literal.
@@ -353,17 +389,30 @@ pub struct FileFacts {
     /// The files that `#[doc = include_str!(..)]` reads, for their intra-doc
     /// links.
     pub doc_link_includes: Vec<DocInclude>,
+    /// The module files that the macro definitions of the file can declare.
+    pub defined: DefinedModules,
+    /// The module files that a block declares, each with a reference at its
+    /// place. The modules are no items of the graph.
+    pub block_modules: Vec<(ModuleDecl, RawRef)>,
+}
+
+/// The path of a documentation file in an `include_str!` call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocPath {
+    /// The path in the string literals.
+    pub path: String,
+    /// True when the path is relative to the folder of the package, through
+    /// `env!("CARGO_MANIFEST_DIR")`. Else it is relative to the file with the
+    /// attribute.
+    pub from_package: bool,
 }
 
 /// A documentation file that an item includes. Its intra-doc links resolve
 /// from the module of the item.
 #[derive(Debug, Clone)]
 pub struct DocInclude {
-    /// The path in the string literal, relative to the file of the item.
-    pub path: String,
-    /// True when the path is relative to the folder of the package, through
-    /// `env!("CARGO_MANIFEST_DIR")`.
-    pub from_package: bool,
+    /// The path of the file.
+    pub path: DocPath,
     /// The reference of each link, without its path.
     pub site: RawRef,
 }
@@ -381,23 +430,29 @@ pub struct CodeInclude {
 
 /// Reads the facts of one file.
 pub fn extract(source: &str, edition: Edition) -> Result<FileFacts, ParseOutcome> {
-    extract_and(source, edition, |_| ()).map(|(facts, ())| facts)
+    extract_and(source, edition, |_, _| ()).map(|(facts, ())| facts)
 }
 
-/// The facts of a file, and the result of `also` on the same syntax tree. A
-/// second reader of the file then needs no second parse.
+/// Reads the facts of one parsed syntax tree.
+pub fn facts_of(file: &ast::SourceFile, text: &str, edition: Edition) -> FileFacts {
+    let mut walker = Walker::new(text, edition);
+    walker.walk(file.syntax());
+    walker.docs(file.syntax());
+    walker.facts.allow_dead = inner_allows_dead(file.syntax());
+    walker.facts
+}
+
+/// The facts of a file, and the result of `also` on the same syntax tree and
+/// its text. A second reader of the file then needs no second parse.
 pub fn extract_and<T: Send>(
     source: &str,
     edition: Edition,
-    also: impl FnOnce(&ast::SourceFile) -> T + Send,
+    also: impl FnOnce(&ast::SourceFile, &str) -> T + Send,
 ) -> Result<(FileFacts, T), ParseOutcome> {
     with_parsed(source, edition, |file, text| {
-        let mut walker = Walker::new(text, edition);
-        walker.walk(file.syntax());
-        walker.docs(file.syntax());
-        walker.facts.allow_dead = inner_allows_dead(file.syntax());
-        let other = also(file);
-        (walker.facts, other)
+        let facts = facts_of(file, text, edition);
+        let other = also(file, text);
+        (facts, other)
     })
 }
 
@@ -429,16 +484,17 @@ fn doc_ref(path: TokenPath, line: u32) -> Vec<RawRef> {
     token_ref_kinds(path, false)
         .into_iter()
         .map(|kind| RawRef {
-            inline: Vec::new(),
+            inline: SharedList::default(),
             owner: None,
             kind,
             origin: Origin::Doc,
             test_only: true,
             under_cfg: false,
             line,
-            cfg: Vec::new(),
+            cfg: SharedList::default(),
             output: false,
             invocation: false,
+            included: false,
         })
         .collect()
 }
@@ -468,8 +524,8 @@ fn output_path(path: &mut TokenPath, quoted: bool) -> Option<(bool, Option<RefKi
     Some((true, method))
 }
 
-/// The references of one token path: the path, and a member reference for a
-/// name that can be a field or a method.
+/// The references of one token path: the path, a member reference for a name that can
+/// be a field or a method, and a reference to all fields for a struct base.
 ///
 /// In the output tokens of a proc-macro (`output` true), a name in a
 /// `::{..}` group, as in `use a::{b, c}`, is no member. A method call
@@ -499,17 +555,24 @@ fn token_ref_kinds(path: TokenPath, output: bool) -> Vec<RefKind> {
                 RefKind::Member(name)
             }
         });
+    let spread = path.spread.then(|| RefKind::RecordField {
+        segments: path.segments.clone(),
+        global: path.global,
+        field: ALL_FIELDS.to_owned(),
+    });
     let mut kinds = vec![RefKind::Path {
         segments: path.segments,
         global: path.global,
     }];
     kinds.extend(member);
+    kinds.extend(spread);
     kinds
 }
 
 #[derive(Debug, Clone)]
 enum Frame {
-    Module(String),
+    /// An inline module, with the module list outside it.
+    Module(SharedList),
     Owner(usize),
     Impl(Option<Vec<String>>),
     Body,
@@ -517,8 +580,8 @@ enum Frame {
     Cfg,
     /// A `cfg` that can be off in a build with all features and tests.
     CfgUnsure,
-    /// The `cfg` conditions of a node.
-    Conditions(Vec<String>),
+    /// A node with `cfg` conditions, with the condition list outside it.
+    Conditions(SharedList),
     LocalItems,
 }
 
@@ -528,6 +591,10 @@ struct Walker<'a> {
     text: &'a str,
     edition: Edition,
     frames: Vec<(SyntaxNode, Frame)>,
+    /// The inline modules around the node, outermost first.
+    inline: SharedList,
+    /// The `cfg` conditions of each enclosing node, outermost first.
+    conditions: SharedList,
     /// The start offset of the node that the walk is in.
     cursor: usize,
 }
@@ -542,6 +609,8 @@ impl<'a> Walker<'a> {
             text,
             edition,
             frames: Vec::new(),
+            inline: SharedList::default(),
+            conditions: SharedList::default(),
             cursor: 0,
         }
     }
@@ -551,8 +620,12 @@ impl<'a> Walker<'a> {
             match event {
                 WalkEvent::Enter(node) => self.enter(&node),
                 WalkEvent::Leave(node) => {
-                    while self.frames.last().is_some_and(|(owner, _)| *owner == node) {
-                        self.frames.pop();
+                    while let Some((_, frame)) = self.frames.pop_if(|(owner, _)| *owner == node) {
+                        match frame {
+                            Frame::Module(outer) => self.inline = outer,
+                            Frame::Conditions(outer) => self.conditions = outer,
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -564,7 +637,7 @@ impl<'a> Walker<'a> {
     }
 
     fn enter(&mut self, node: &SyntaxNode) {
-        self.cursor = usize::from(node.text_range().start());
+        self.cursor = usize::from(start_after_comments(node));
         let first_item = self.facts.items.len();
         if let Some(owner) = ast::AnyHasAttrs::cast(node.clone()) {
             self.attr_frames(node, &owner);
@@ -589,7 +662,9 @@ impl<'a> Walker<'a> {
         }
         let conditions = cfg_conditions(owner);
         if !conditions.is_empty() {
-            self.push(node, Frame::Conditions(conditions));
+            let inside = self.conditions.extended(&conditions);
+            let outer = std::mem::replace(&mut self.conditions, inside);
+            self.push(node, Frame::Conditions(outer));
         }
         self.attr_refs(owner);
     }
@@ -605,6 +680,7 @@ impl<'a> Walker<'a> {
             SyntaxKind::RECORD_FIELD | SyntaxKind::TUPLE_FIELD => self.field(node),
             SyntaxKind::VARIANT => self.variant(node),
             SyntaxKind::PATH => self.path(node),
+            SyntaxKind::IDENT_PAT => self.ident_pat(node),
             SyntaxKind::METHOD_CALL_EXPR => self.method_call(node),
             SyntaxKind::FIELD_EXPR => self.field_access(node),
             SyntaxKind::RECORD_EXPR_FIELD | SyntaxKind::RECORD_PAT_FIELD => self.record_field(node),
@@ -635,17 +711,18 @@ impl<'a> Walker<'a> {
             return;
         }
         let scopes = self.doc_scopes(node);
-        let site = |inline: &[String], line: u32, kind: RefKind| RawRef {
-            inline: inline.to_vec(),
+        let site = |inline: &SharedList, line: u32, kind: RefKind| RawRef {
+            inline: inline.clone(),
             owner,
             kind,
             origin: Origin::DocLink,
             test_only: self.test_only(),
             under_cfg: self.cfg_off(),
             line,
-            cfg: self.conditions(),
+            cfg: self.conditions.clone(),
             output: false,
             invocation: false,
+            included: false,
         };
         let self_path = self.doc_self_path(node);
         let mut refs = Vec::new();
@@ -665,7 +742,7 @@ impl<'a> Walker<'a> {
             }
         }
         let mut includes = Vec::new();
-        for (path, line, from_package) in docs.includes {
+        for (path, line) in docs.includes {
             for scope in &scopes {
                 let kind = RefKind::Path {
                     segments: Vec::new(),
@@ -673,7 +750,6 @@ impl<'a> Walker<'a> {
                 };
                 includes.push(DocInclude {
                     path: path.clone(),
-                    from_package,
                     site: site(scope, line, kind),
                 });
             }
@@ -685,20 +761,20 @@ impl<'a> Walker<'a> {
     /// The inline module paths that the doc links of the node resolve from.
     /// The syntax cannot show if the documentation of a module resolves from
     /// the module or from its parent, so each scope gets the links.
-    fn doc_scopes(&self, node: &SyntaxNode) -> Vec<Vec<String>> {
-        let here = self.inline();
+    fn doc_scopes(&self, node: &SyntaxNode) -> Vec<SharedList> {
         let Some(name) = ast::Module::cast(node.clone()).and_then(|module| module.name()) else {
-            return vec![here];
+            return vec![self.inline.clone()];
         };
-        let mut base = here;
-        if self.frames.last().is_some_and(|(frame_node, frame)| {
-            frame_node == node && matches!(frame, Frame::Module(_))
-        }) {
-            base.pop();
+        let here = self.inline.clone();
+        match self.frames.last() {
+            Some((frame_node, Frame::Module(outer))) if frame_node == node => {
+                vec![outer.clone(), here]
+            }
+            _ => {
+                let inside = here.extended(&[plain_name(&name)]);
+                vec![here, inside]
+            }
         }
-        let mut inside = base.clone();
-        inside.push(plain_name(&name));
-        vec![base, inside]
     }
 
     /// The path of `Self` in the doc links of the node: the self type of the
@@ -754,16 +830,6 @@ impl<'a> Walker<'a> {
             .is_some_and(|item| item.body().is_some_and(|body| body.syntax() == node))
     }
 
-    fn inline(&self) -> Vec<String> {
-        self.frames
-            .iter()
-            .filter_map(|(_, frame)| match frame {
-                Frame::Module(name) => Some(name.clone()),
-                _ => None,
-            })
-            .collect()
-    }
-
     fn test_only(&self) -> bool {
         self.frames
             .iter()
@@ -775,18 +841,6 @@ impl<'a> Walker<'a> {
         self.frames
             .iter()
             .any(|(_, frame)| matches!(frame, Frame::CfgUnsure))
-    }
-
-    /// The `cfg` conditions of each enclosing node, outermost first.
-    fn conditions(&self) -> Vec<String> {
-        self.frames
-            .iter()
-            .filter_map(|(_, frame)| match frame {
-                Frame::Conditions(list) => Some(list.iter().cloned()),
-                _ => None,
-            })
-            .flatten()
-            .collect()
     }
 
     fn under_cfg(&self) -> bool {
@@ -854,7 +908,7 @@ impl<'a> Walker<'a> {
             .children()
             .find(|child| child.kind() == SyntaxKind::NAME)
             .map_or_else(
-                || node.text_range().start(),
+                || start_after_comments(node),
                 |child| child.text_range().start(),
             );
         self.add_item_at(node, usize::from(name_offset), name, kind, vis)
@@ -891,7 +945,7 @@ impl<'a> Walker<'a> {
             name,
             kind,
             vis,
-            inline: self.inline(),
+            inline: self.inline.clone(),
             parent,
             impl_self: None,
             impl_trait: None,
@@ -899,35 +953,36 @@ impl<'a> Walker<'a> {
             column,
             end_line,
             vis_span,
+            in_use_group: ast::Use::cast(node.clone())
+                .and_then(|item| item.use_tree())
+                .is_some_and(|tree| tree.use_tree_list().is_some()),
             test_only: self.test_only(),
             under_cfg: self.under_cfg(),
-            cfg: self.conditions(),
+            cfg: self.conditions.clone(),
             flags,
         });
         index
     }
 
     fn flags_of(&self, node: &SyntaxNode) -> ItemFlags {
-        let mut flags = ItemFlags::default();
-        let mut unknown_attr = false;
-        if let Some(owner) = ast::AnyHasAttrs::cast(node.clone()) {
-            for attr in owner.attrs() {
-                let body = attr_body(&attr);
-                let name = body.split(['(', '=']).next().unwrap_or(&body);
-                let last = name.rsplit("::").next().unwrap_or(name);
-                flags.test_fn |= crate::attrs::is_test_attribute(&body);
-                flags.external |= matches!(last, "no_mangle" | "export_name" | "used")
-                    || body.starts_with("unsafe(no_mangle")
-                    || body.starts_with("unsafe(export_name");
-                flags.allow_dead |= allows_dead(&body);
-                flags.macro_export |= last == "macro_export";
-                flags.derive |= last == "derive";
-                flags.helper_derive |= last == "derive" && derive_has_helpers(&body);
-                flags.proc_macro |= matches!(
-                    last,
-                    "proc_macro" | "proc_macro_derive" | "proc_macro_attribute"
-                );
-                unknown_attr |= !is_builtin_attribute(name);
+        let mut flags = ItemFlags {
+            record: ast::Struct::cast(node.clone()).is_some_and(|item| {
+                matches!(item.field_list(), Some(ast::FieldList::RecordFieldList(_)))
+            }) || ast::Variant::cast(node.clone()).is_some_and(|item| {
+                matches!(item.field_list(), Some(ast::FieldList::RecordFieldList(_)))
+            }),
+            ..ItemFlags::default()
+        };
+        let mut unknown = UnknownAttrs::default();
+        for attr in ast::AnyHasAttrs::cast(node.clone())
+            .into_iter()
+            .flat_map(|owner| owner.attrs())
+        {
+            let own = attr_body(&attr);
+            flags.test_fn |= crate::attrs::is_test_attribute(&own);
+            let conditional = own.starts_with("cfg_attr(");
+            for body in applied_bodies(&attr) {
+                read_attribute(&body, conditional, &mut flags, &mut unknown);
             }
         }
         // A derive helper such as `#[serde(..)]` needs a derive on the item or
@@ -941,14 +996,10 @@ impl<'a> Walker<'a> {
                 | SyntaxKind::TUPLE_FIELD
                 | SyntaxKind::VARIANT
         );
-        // A derive of the standard library declares no helper, so an unknown
-        // attribute next to it is an attribute macro, for example
-        // `#[napi(object)]` with `#[derive(Default)]`.
-        let parent_helpers = self
+        let parent = self
             .owner()
-            .is_some_and(|parent| self.facts.items[parent].flags.helper_derive);
-        flags.attr_macro =
-            unknown_attr && !(can_have_helpers && (flags.helper_derive || parent_helpers));
+            .map_or_default(|parent| self.facts.items[parent].flags);
+        flags.attr_macro = unknown.has_macro(can_have_helpers, &flags, &parent);
         if let Some(list) = ast::Module::cast(node.clone()).and_then(|module| module.item_list()) {
             flags.allow_dead |= inner_allows_dead(list.syntax());
         }
@@ -1013,23 +1064,46 @@ impl<'a> Walker<'a> {
         };
         let name = plain_name(&name);
         if self.in_local_scope() {
+            if module.item_list().is_none() {
+                self.block_module(name, &module);
+            }
             return;
         }
         self.add_item(node, name.clone(), ItemKind::Module, vis_of(node));
         if module.item_list().is_some() {
-            self.push(node, Frame::Module(name));
+            let inside = self.inline.extended(&[name]);
+            let outer = std::mem::replace(&mut self.inline, inside);
+            self.push(node, Frame::Module(outer));
             return;
         }
-        let decl = ModuleDecl {
+        let decl = self.declaration(name);
+        self.facts.modules.extend(decl.for_module(&module));
+    }
+
+    /// A module declaration in the current context.
+    fn declaration(&self, name: String) -> ModuleDecl {
+        ModuleDecl {
             name,
-            inline_path: self.inline(),
+            inline_path: self.inline.to_vec(),
             inline_folder: None,
             path_attr: None,
             under_cfg: self.under_cfg(),
             cfg_off: self.cfg_off(),
-            test_only: false,
-        };
-        self.facts.modules.extend(decl.for_module(&module));
+            test_only: self.test_only(),
+        }
+    }
+
+    /// Adds the files of a `mod name;` item in a block. The place is a
+    /// reference in the item that holds the block.
+    fn block_module(&mut self, name: String, module: &ast::Module) {
+        let decls = self.declaration(name.clone()).for_module(module);
+        let segments = vec![name];
+        let global = false;
+        self.add_ref(RefKind::Path { segments, global }, Origin::Body);
+        if let Some(place) = self.facts.refs.pop() {
+            let files = decls.into_iter().map(|decl| (decl, place.clone()));
+            self.facts.block_modules.extend(files);
+        }
     }
 
     fn impl_block(&mut self, node: &SyntaxNode) {
@@ -1104,15 +1178,20 @@ impl<'a> Walker<'a> {
                 _ => None,
             };
             self.facts.uses.push(RawUse {
-                inline: self.inline(),
+                inline: self.inline.clone(),
                 vis: vis.clone(),
                 path,
                 global,
                 binding,
                 item: item_index,
                 line: self.line_at(self.cursor),
-                cfg: self.conditions(),
+                cfg: self.conditions.clone(),
                 macro_use: false,
+                scope: if local {
+                    ImportScope::Block
+                } else {
+                    ImportScope::Module
+                },
             });
         }
     }
@@ -1141,15 +1220,20 @@ impl<'a> Walker<'a> {
             None => Binding::Name(name),
         };
         self.facts.uses.push(RawUse {
-            inline: self.inline(),
+            inline: self.inline.clone(),
             vis: vis_of(node),
             path,
             global,
             binding,
             item: None,
             line: self.line_at(self.cursor),
-            cfg: self.conditions(),
+            cfg: self.conditions.clone(),
             macro_use: item.attrs().any(|attr| loads_macros(&attr_body(&attr))),
+            scope: if self.in_local_scope() {
+                ImportScope::Block
+            } else {
+                ImportScope::Crate
+            },
         });
     }
 
@@ -1159,16 +1243,17 @@ impl<'a> Walker<'a> {
             other => other,
         };
         self.facts.refs.push(RawRef {
-            inline: self.inline(),
+            inline: self.inline.clone(),
             owner: self.owner(),
             kind,
             origin,
             test_only: self.test_only(),
             under_cfg: self.cfg_off(),
             line: self.line_at(self.cursor),
-            cfg: self.conditions(),
+            cfg: self.conditions.clone(),
             output: false,
             invocation: false,
+            included: false,
         });
     }
 
@@ -1201,6 +1286,33 @@ impl<'a> Walker<'a> {
         }
     }
 
+    /// A bare identifier in a pattern without `ref`, `mut` or `@` can name a
+    /// constant, a unit struct or a unit variant in scope.
+    fn ident_pat(&mut self, node: &SyntaxNode) {
+        let Some(pat) = ast::IdentPat::cast(node.clone()) else {
+            return;
+        };
+        if pat.ref_token().is_some() || pat.mut_token().is_some() || pat.at_token().is_some() {
+            return;
+        }
+        // In `S { a }`, `a` is a shorthand field binding, never a constant.
+        if node.parent().is_some_and(|parent| {
+            ast::RecordPatField::cast(parent).is_some_and(|field| field.colon_token().is_none())
+        }) {
+            return;
+        }
+        let Some(name) = pat.name() else {
+            return;
+        };
+        self.add_ref(
+            RefKind::Path {
+                segments: vec![plain_name(&name)],
+                global: false,
+            },
+            Origin::Pattern,
+        );
+    }
+
     /// The path of an attribute, for example `#[tokio::main]`, is a reference
     /// when it has a crate prefix. A single name needs an import, which is a
     /// reference already, so a single name on an item is only an
@@ -1231,6 +1343,7 @@ impl<'a> Walker<'a> {
             && let Some(self_ty) = self.impl_self()
         {
             segments.splice(0..1, self_ty);
+            segments.shrink_to_fit();
         }
         (segments, global)
     }
@@ -1363,6 +1476,10 @@ impl<'a> Walker<'a> {
         let Some(call) = ast::MacroCall::cast(node.clone()) else {
             return;
         };
+        if is_item_position(node) && !self.in_local_scope() && self.owner().is_none() {
+            self.call_modules(&call);
+            self.call_uses(&call);
+        }
         let quoted = self.macro_name_refs(node, &call);
         if let Some(tree) = call.token_tree() {
             let origin = if writes_pub(tree.syntax()) {
@@ -1372,6 +1489,90 @@ impl<'a> Walker<'a> {
             };
             self.token_refs(tree.syntax(), origin, quoted);
         }
+    }
+
+    /// Adds the modules that a macro call in the place of an item declares.
+    fn call_modules(&mut self, call: &ast::MacroCall) {
+        let inline = self.inline.clone();
+        for folder in folders(call, &inline) {
+            let source = format!("{} mod files;", automod_visibility(call));
+            let at = call
+                .path()
+                .map_or_else(|| call.syntax().clone(), |path| path.syntax().clone());
+            let items = self.macro_items(&source, &[at.text_range().start()], &[]);
+            let folder = ModuleDecl {
+                under_cfg: self.under_cfg() || folder.under_cfg,
+                cfg_off: self.cfg_off() || folder.cfg_off,
+                test_only: self.test_only() || folder.test_only,
+                ..folder
+            };
+            let entries = items.into_iter().map(|item| (item, folder.clone()));
+            self.facts.module_folders.extend(entries);
+        }
+        if let Some(modules) = token_modules(call) {
+            // The macro can add a `cfg` that the syntax does not show.
+            let items =
+                self.macro_items(&modules.source, &modules.names, &[UNKNOWN_CFG.to_owned()]);
+            self.facts.items.extend(items);
+            let mut decls = token_declarations(call, &inline, self.edition);
+            for decl in &mut decls {
+                decl.test_only |= self.test_only();
+            }
+            self.facts.modules.extend(decls);
+        }
+    }
+
+    /// Adds the imports in the tokens of a macro call in the place of an item.
+    /// Such an import is no item, because the macro can need its keyword.
+    fn call_uses(&mut self, call: &ast::MacroCall) {
+        let Some(source) = token_uses(call) else {
+            return;
+        };
+        let facts = extract(&source, self.edition).unwrap_or_default();
+        // The macro can add a `cfg` that the syntax does not show.
+        let conditions = self.conditions.extended(&[UNKNOWN_CFG.to_owned()]);
+        let uses: Vec<RawUse> = facts
+            .uses
+            .into_iter()
+            .map(|import| RawUse {
+                inline: self.inline.joined(&import.inline),
+                item: None,
+                line: self.line_at(self.cursor),
+                cfg: conditions.joined(&import.cfg),
+                scope: ImportScope::Macro,
+                ..import
+            })
+            .collect();
+        self.facts.uses.extend(uses);
+    }
+
+    /// The items of the modules in `source`, in the context of the macro call
+    /// that the walk is in. `names` holds the offset of the name of each module
+    /// in this file, and `cfg` the conditions that the macro can add.
+    fn macro_items(&self, source: &str, names: &[TextSize], cfg: &[String]) -> Vec<RawItem> {
+        let Ok(facts) = extract(source, self.edition) else {
+            return Vec::new();
+        };
+        let conditions = self.conditions.extended(cfg);
+        let items = facts.items.into_iter().zip(names).map(|(item, &name)| {
+            let (line, column) = self.line_col(usize::from(name));
+            RawItem {
+                inline: self.inline.joined(&item.inline),
+                line,
+                column,
+                end_line: line,
+                vis_span: None,
+                test_only: self.test_only() || item.test_only,
+                under_cfg: !cfg.is_empty() || self.under_cfg() || item.under_cfg,
+                cfg: conditions.joined(&item.cfg),
+                flags: ItemFlags {
+                    in_macro: true,
+                    ..item.flags
+                },
+                ..item
+            }
+        });
+        items.collect()
     }
 
     fn macro_def(&mut self, node: &SyntaxNode) {
@@ -1386,6 +1587,7 @@ impl<'a> Walker<'a> {
             .filter(|child| child.kind() == SyntaxKind::TOKEN_TREE)
             .collect::<Vec<_>>();
         for tree in tree {
+            self.facts.defined.read(&tree, self.edition);
             let origin = if writes_pub(&tree) {
                 Origin::PublicMacro
             } else {
@@ -1461,15 +1663,7 @@ impl<'a> Walker<'a> {
             return;
         };
         if is_doc && let ast::Expr::MacroExpr(call) = &expr {
-            let include = call.macro_call().and_then(|call| {
-                let name = call.path()?.segment()?.name_ref()?;
-                (name.text() == "include_str").then_some(call.token_tree()?)
-            });
-            if let Some(tree) = include {
-                self.facts
-                    .doc_includes
-                    .extend(string_literals(tree.syntax()));
-            }
+            self.facts.doc_includes.extend(doc_include(call));
             return;
         }
         self.token_refs(expr.syntax(), Origin::Attr, false);
@@ -1564,49 +1758,14 @@ fn cfg_can_be_off(owner: &ast::AnyHasAttrs) -> bool {
 /// the struct: struct update syntax reads them all.
 pub const ALL_FIELDS: &str = "..";
 
-/// The derives of the standard library. None of them declares a helper
-/// attribute, except `#[default]`, which is a built-in attribute here.
-const STD_DERIVES: [&str; 9] = [
-    "Debug",
-    "Clone",
-    "Copy",
-    "PartialEq",
-    "Eq",
-    "PartialOrd",
-    "Ord",
-    "Hash",
-    "Default",
-];
-
-/// True when the body of a `derive` attribute names a derive outside the
-/// standard library.
-fn derive_has_helpers(body: &str) -> bool {
-    let Some(list) = body
-        .split_once('(')
-        .and_then(|(_, rest)| rest.strip_suffix(')'))
-    else {
-        return true;
-    };
-    list.split(',')
-        .map(|name| name.rsplit("::").next().unwrap_or(name))
-        .filter(|name| !name.is_empty())
-        .any(|name| !STD_DERIVES.contains(&name))
-}
-
-/// True when the attribute body allows or expects the `dead_code` lint.
-fn allows_dead(body: &str) -> bool {
-    let name = body.split(['(', '=']).next().unwrap_or(body);
-    let last = name.rsplit("::").next().unwrap_or(name);
-    (last == "allow" || last == "expect") && (body.contains("dead_code") || body.contains("unused"))
-}
-
 /// True when an inner attribute that is a direct child of `node` allows the
 /// `dead_code` lint: `#![allow(dead_code)]` at the top of a file or a module.
 fn inner_allows_dead(node: &SyntaxNode) -> bool {
     node.children()
         .filter_map(ast::Attr::cast)
         .filter(|attr| attr.excl_token().is_some())
-        .any(|attr| allows_dead(&attr_body(&attr)))
+        .flat_map(|attr| applied_bodies(&attr))
+        .any(|body| allows_dead(&body))
 }
 
 /// True when the body of an attribute on `extern crate` can be `macro_use`.
@@ -1617,61 +1776,8 @@ fn loads_macros(body: &str) -> bool {
         || (body.starts_with("cfg_attr(") && body.contains("macro_use"))
 }
 
-/// True for an attribute that the compiler or a tool defines, not a macro.
-fn is_builtin_attribute(path: &str) -> bool {
-    const BUILTIN: [&str; 45] = [
-        "cfg",
-        "default",
-        "cfg_attr",
-        "derive",
-        "doc",
-        "allow",
-        "warn",
-        "deny",
-        "forbid",
-        "expect",
-        "inline",
-        "cold",
-        "must_use",
-        "deprecated",
-        "path",
-        "test",
-        "bench",
-        "ignore",
-        "should_panic",
-        "repr",
-        "non_exhaustive",
-        "macro_export",
-        "macro_use",
-        "automatically_derived",
-        "track_caller",
-        "no_mangle",
-        "export_name",
-        "link_section",
-        "link",
-        "link_name",
-        "used",
-        "unsafe",
-        "target_feature",
-        "proc_macro",
-        "proc_macro_derive",
-        "proc_macro_attribute",
-        "global_allocator",
-        "panic_handler",
-        "diagnostic",
-        "no_implicit_prelude",
-        "naked",
-        "collapse_debuginfo",
-        "instruction_set",
-        "debugger_visualizer",
-        "no_link",
-    ];
-    let first = path.split("::").next().unwrap_or(path);
-    BUILTIN.contains(&first) || matches!(first, "rustfmt" | "clippy" | "rustdoc")
-}
-
-/// The value of a token tree with one string literal and no other token,
-/// for example `("inc.rs")`.
+/// The value of a token tree with one string literal and an optional trailing
+/// comma, for example `("inc.rs")`, `("inc.rs",)` or `{"inc.rs"}`.
 fn single_string(tree: &ast::TokenTree) -> Option<String> {
     let mut tokens = tree
         .syntax()
@@ -1679,10 +1785,21 @@ fn single_string(tree: &ast::TokenTree) -> Option<String> {
         .filter_map(ra_ap_syntax::NodeOrToken::into_token)
         .filter(|token| {
             !token.kind().is_trivia()
-                && !matches!(token.kind(), SyntaxKind::L_PAREN | SyntaxKind::R_PAREN)
+                && !matches!(
+                    token.kind(),
+                    SyntaxKind::L_PAREN
+                        | SyntaxKind::R_PAREN
+                        | SyntaxKind::L_CURLY
+                        | SyntaxKind::R_CURLY
+                        | SyntaxKind::L_BRACK
+                        | SyntaxKind::R_BRACK
+                )
         });
     let token = tokens.next()?;
-    if tokens.next().is_some() || tree.syntax().children().next().is_some() {
+    let trailing = tokens.next();
+    let valid_end = trailing.is_none()
+        || (trailing.is_some_and(|tok| tok.kind() == SyntaxKind::COMMA) && tokens.next().is_none());
+    if !valid_end || tree.syntax().children().next().is_some() {
         return None;
     }
     let literal = ast::String::cast(token)?;
@@ -1707,9 +1824,8 @@ fn string_literals(node: &SyntaxNode) -> Vec<String> {
 struct DocText {
     text: String,
     lines: Vec<u32>,
-    /// The path, the line and true when the path is relative to the folder
-    /// of the package.
-    includes: Vec<(String, u32, bool)>,
+    /// The path and the line of each file.
+    includes: Vec<(DocPath, u32)>,
 }
 
 impl DocText {
@@ -1734,7 +1850,8 @@ fn doc_meta(meta: ast::Meta, line: u32, docs: &mut DocText) {
                 return;
             };
             if let ast::Expr::MacroExpr(call) = &expr {
-                doc_include(call, line, docs);
+                docs.includes
+                    .extend(doc_include(call).map(|path| (path, line)));
                 return;
             }
             for text in string_literals(expr.syntax()) {
@@ -1753,29 +1870,29 @@ fn doc_meta(meta: ast::Meta, line: u32, docs: &mut DocText) {
     }
 }
 
-/// Adds the file of a `doc = include_str!(..)` attribute. The literals of a
+/// The file of a `doc = include_str!(..)` attribute. The literals of a
 /// `concat!` form one path, and `env!("CARGO_MANIFEST_DIR")` makes the path
 /// relative to the folder of the package.
-fn doc_include(call: &ast::MacroExpr, line: u32, docs: &mut DocText) {
-    let include = call.macro_call().and_then(|call| {
-        let name = call.path()?.segment()?.name_ref()?;
-        (name.text() == "include_str").then_some(call.token_tree()?)
-    });
-    let Some(tree) = include else {
-        return;
-    };
-    let manifest = tree
-        .syntax()
-        .text()
-        .to_string()
-        .contains("CARGO_MANIFEST_DIR");
-    let path: String = string_literals(tree.syntax())
-        .into_iter()
-        .filter(|part| part != "CARGO_MANIFEST_DIR")
-        .collect();
-    if !path.is_empty() {
-        docs.includes.push((path, line, manifest));
+fn doc_include(call: &ast::MacroExpr) -> Option<DocPath> {
+    let call = call.macro_call()?;
+    let name = call.path()?.segment()?.name_ref()?;
+    if name.text() != "include_str" {
+        return None;
     }
+    let tree = call.token_tree()?;
+    // A comment can have the name of the variable, so only an `env` token and
+    // a literal count.
+    let calls_env = tree
+        .syntax()
+        .descendants_with_tokens()
+        .any(|part| part.kind() == SyntaxKind::IDENT && part.to_string() == "env");
+    let literals = string_literals(tree.syntax());
+    let from_package = calls_env && literals.iter().any(|part| part == "CARGO_MANIFEST_DIR");
+    let path: String = literals
+        .into_iter()
+        .filter(|part| !(from_package && part == "CARGO_MANIFEST_DIR"))
+        .collect();
+    (!path.is_empty()).then_some(DocPath { path, from_package })
 }
 
 /// True when macro tokens can write a `pub` item: they hold the `pub`
@@ -1814,7 +1931,9 @@ fn vis_of(node: &SyntaxNode) -> Vis {
 /// The segments of a path, as text, and whether it starts with `::`. A
 /// qualified segment such as `<T as Trait>` ends the path before it.
 pub fn path_segments(path: &ast::Path) -> (Vec<String>, bool) {
-    let mut segments = Vec::new();
+    // Most paths have one segment. The graph keeps the list, so it has no
+    // spare capacity.
+    let mut segments = Vec::with_capacity(1);
     let global = path
         .first_segment()
         .is_some_and(|segment| segment.coloncolon_token().is_some());
@@ -1835,6 +1954,7 @@ pub fn path_segments(path: &ast::Path) -> (Vec<String>, bool) {
                 .map_or_else(|| text.clone(), str::to_owned),
         );
     }
+    segments.shrink_to_fit();
     (segments, global)
 }
 
@@ -1847,64 +1967,4 @@ fn type_path(ty: &ast::Type) -> Option<Vec<String>> {
         }
         _ => None,
     }
-}
-
-/// The offset of the name that a leaf of a use tree binds: the name after
-/// `as`, else the last segment of the path.
-fn leaf_name_offset(leaf: &ast::UseTree) -> usize {
-    let name = leaf
-        .rename()
-        .and_then(|rename| rename.name())
-        .map(|name| name.syntax().text_range().start())
-        .or_else(|| {
-            leaf.path()
-                .and_then(|path| path.segment())
-                .map(|segment| segment.syntax().text_range().start())
-        });
-    usize::from(name.unwrap_or_else(|| leaf.syntax().text_range().start()))
-}
-
-/// One flat import: the path, the `::` flag, the binding and the leaf tree.
-type FlatUse = (Vec<String>, bool, Binding, ast::UseTree);
-
-fn flatten_use(
-    tree: &ast::UseTree,
-    prefix: &[String],
-    prefix_global: bool,
-    out: &mut Vec<FlatUse>,
-) {
-    let mut path = prefix.to_vec();
-    let mut global = prefix_global;
-    if let Some(own) = tree.path() {
-        let (segments, own_global) = path_segments(&own);
-        global |= prefix.is_empty() && own_global;
-        path.extend(segments);
-    } else if prefix.is_empty() && tree.coloncolon_token().is_some() {
-        global = true;
-    }
-    if let Some(list) = tree.use_tree_list() {
-        for child in list.use_trees() {
-            flatten_use(&child, &path, global, out);
-        }
-        return;
-    }
-    if tree.star_token().is_some() {
-        out.push((path, global, Binding::Glob, tree.clone()));
-        return;
-    }
-    if path.last().is_some_and(|last| last == "self") {
-        path.pop();
-    }
-    let binding = match tree.rename() {
-        Some(rename) if rename.underscore_token().is_some() => Binding::Underscore,
-        Some(rename) => match rename.name() {
-            Some(name) => Binding::Name(plain_name(&name)),
-            None => return,
-        },
-        None => match path.last() {
-            Some(last) => Binding::Name(last.clone()),
-            None => return,
-        },
-    };
-    out.push((path, global, binding, tree.clone()));
 }

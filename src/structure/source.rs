@@ -14,13 +14,15 @@ use ra_ap_syntax::{AstNode, SyntaxKind, TextSize};
 use serde::Serialize;
 
 use crate::attrs::{AttrClass, attributes_of, plain_name};
-use crate::gates::parse_edition;
+use crate::macro_modules;
 use crate::modules::{ModuleDecl, SkippedFile, TargetRoot, Visit, walk};
-use crate::parse::{ParseOutcome, with_parsed};
+use crate::parse::{Edition, ParseOutcome, with_parsed};
+use crate::source_set::{Failure, has_generated_marker, is_generated};
 use crate::structure::complexity::{Function, functions};
 use crate::structure::config::Mode;
-use crate::structure::dupes::tokens::{Token, is_test_item, test_lines, tokens};
+use crate::structure::dupes::tokens::{Token, is_test_item, tokens_and_test_lines};
 use crate::workspace::Workspace;
+use crate::workspace::parse_edition;
 
 /// What a load computes for each file.
 #[derive(Debug, Clone, Copy, Default)]
@@ -63,8 +65,89 @@ pub struct Loaded {
     pub skipped: Vec<SkippedFile>,
 }
 
-/// Walks the module tree of each target of each member.
+/// The lightweight facts of one source file for the source walk.
+#[derive(Debug, Clone)]
+pub struct SourceFacts {
+    /// The lines of the test items in the file, when the load asked for tokens.
+    pub test_lines: u32,
+    /// True when the file has an inner `#![cfg(test)]` attribute.
+    pub test_item: bool,
+    /// The `mod name;` declarations of the file, including macro token calls.
+    pub modules: Vec<ModuleDecl>,
+    /// The folders declared by `automod::dir!` calls.
+    pub module_folders: Vec<ModuleDecl>,
+}
+
+/// The per-file functions and tokens of the source walk.
+#[derive(Debug, Clone, Default)]
+pub struct Heavy {
+    /// The functions, when the load asked for them.
+    pub functions: Vec<Function>,
+    /// The tokens, when the load asked for them.
+    pub tokens: Vec<Token>,
+}
+
+/// Extracts the source walk facts and heavy metrics from one parsed tree.
+pub fn source_facts_of(
+    file: &ast::SourceFile,
+    text: &str,
+    edition: Edition,
+    needs: Needs,
+    skip_metrics: bool,
+) -> (SourceFacts, Heavy) {
+    let index = LineIndex::new(text);
+    let functions = if needs.functions && !skip_metrics {
+        functions(file.syntax(), &index)
+    } else {
+        Vec::new()
+    };
+    let (tokens, test_lines) =
+        needs
+            .tokens
+            .filter(|_| !skip_metrics)
+            .map_or_default(|(mode, ignore_imports)| {
+                tokens_and_test_lines(file.syntax(), &index, mode, ignore_imports)
+            });
+    let test_item = is_test_item(file.syntax());
+    let (modules, module_folders) = declarations(file, edition);
+    (
+        SourceFacts {
+            test_lines,
+            test_item,
+            modules,
+            module_folders,
+        },
+        Heavy { functions, tokens },
+    )
+}
+
+/// The data of one source file returned by a [`Files`] reader.
+pub struct SourceFileData {
+    /// The line count of the file.
+    pub lines: u32,
+    /// True when the file has a generator header or an `@generated` marker.
+    pub generated: bool,
+    /// The lightweight source walk facts.
+    pub facts: SourceFacts,
+    /// The functions and tokens, when requested and still available.
+    pub heavy: Option<Heavy>,
+}
+
+/// Supplies source facts for one `(path, edition)` key during [`load_from`].
+/// The third argument is true when the caller wants functions or tokens.
+pub type Files<'a> = dyn Fn(&str, Edition, bool) -> Result<SourceFileData, Failure> + Sync + 'a;
+
+/// Walks the module tree of each target of each member by reading files directly.
 pub fn load(workspace: &Workspace, needs: Needs) -> Loaded {
+    let root = workspace.root.as_std_path();
+    load_from(workspace, needs, &|path, edition, _| {
+        read_direct(root, path, edition, needs)
+    })
+}
+
+/// Walks the module tree of each target of each member using `files` to load
+/// each file.
+pub fn load_from(workspace: &Workspace, needs: Needs, files: &Files<'_>) -> Loaded {
     let root = workspace.root.as_std_path();
     let roots: Vec<TargetRoot> = workspace
         .members
@@ -78,55 +161,77 @@ pub fn load(workspace: &Workspace, needs: Needs) -> Loaded {
         .collect();
     // The walk visits test code last, so a file that a test target and
     // another target both reach does not count as test code.
-    let walked = walk(root, &roots, |visit| load_file(root, visit, needs));
+    let walked = walk(root, &roots, |visit, skipped| {
+        load_file(root, visit, needs, files, skipped)
+    });
     Loaded {
         files: walked.files,
         skipped: walked.skipped,
     }
 }
 
-fn load_file(root: &Path, visit: &Visit, needs: Needs) -> Result<(File, Vec<ModuleDecl>), String> {
-    let (path, edition) = (visit.path.as_str(), visit.edition);
-    let source = fs::read_to_string(root.join(path))
-        .map_err(|err| format!("cannot read the file: {err}"))?;
+fn read_direct(
+    root: &Path,
+    path: &str,
+    edition: Edition,
+    needs: Needs,
+) -> Result<SourceFileData, Failure> {
+    let source = fs::read_to_string(root.join(path))?;
     let lines = count_lines(&source);
-    let skip_metrics = is_generated(&source) || has_generated_marker(&source);
-    let (functions, (tokens, test_lines), (test_only, modules)) =
-        with_parsed(&source, edition, |file, text| {
-            let index = LineIndex::new(text);
-            let functions = if needs.functions && !skip_metrics {
-                functions(file.syntax(), &index)
-            } else {
-                Vec::new()
-            };
-            let tokens =
-                needs
-                    .tokens
-                    .filter(|_| !skip_metrics)
-                    .map_or_default(|(mode, ignore_imports)| {
-                        (
-                            tokens(file.syntax(), &index, mode, ignore_imports),
-                            test_lines(file.syntax(), &index),
-                        )
-                    });
-            // An inner `#![cfg(test)]` makes the whole file test code.
-            let test_only = visit.test_only || is_test_item(file.syntax());
-            (
-                functions,
-                tokens,
-                (test_only, declarations(file, test_only)),
-            )
-        })
-        .map_err(parse_reason)?;
+    let generated = is_generated(&source) || has_generated_marker(&source);
+    let (facts, heavy) = with_parsed(&source, edition, |file, text| {
+        source_facts_of(file, text, edition, needs, generated)
+    })
+    .map_err(Failure::Parse)?;
+    Ok(SourceFileData {
+        lines,
+        generated,
+        facts,
+        heavy: Some(heavy),
+    })
+}
+
+fn format_failure(failure: Failure) -> String {
+    match failure {
+        Failure::Read(err) => format!("cannot read the file: {err}"),
+        Failure::Parse(outcome) => parse_reason(outcome),
+    }
+}
+
+fn load_file(
+    root: &Path,
+    visit: &Visit,
+    needs: Needs,
+    files: &Files<'_>,
+    skipped: &mut Vec<SkippedFile>,
+) -> Result<(File, Vec<ModuleDecl>), String> {
+    let (path, edition) = (visit.path.as_str(), visit.edition);
+    let want_heavy = needs.functions || needs.tokens.is_some();
+    let mut loaded = files(path, edition, want_heavy).map_err(format_failure)?;
+    if want_heavy && loaded.heavy.is_none() {
+        loaded = read_direct(root, path, edition, needs).map_err(format_failure)?;
+    }
+    let heavy = loaded.heavy.unwrap_or_default();
+    // An inner `#![cfg(test)]` makes the whole file test code.
+    let test_only = visit.test_only || loaded.facts.test_item;
+    let mut modules = loaded.facts.modules;
+    for folder in &loaded.facts.module_folders {
+        modules.extend(macro_modules::folder_files(root, visit, folder, skipped));
+    }
+    if test_only {
+        for decl in &mut modules {
+            decl.test_only = true;
+        }
+    }
     Ok((
         File {
             path: path.to_owned(),
-            lines,
-            skip_metrics,
+            lines: loaded.lines,
+            skip_metrics: loaded.generated,
             test_only,
-            functions,
-            tokens,
-            test_lines,
+            functions: heavy.functions,
+            tokens: heavy.tokens,
+            test_lines: loaded.facts.test_lines,
         },
         modules,
     ))
@@ -187,55 +292,6 @@ pub fn count_lines(text: &str) -> u32 {
     u32::try_from(newlines + partial).unwrap_or(u32::MAX)
 }
 
-/// The number of first lines that can hold a generator header.
-const GENERATED_HEADER_LINES: usize = 10;
-
-/// True when one of the first lines is a generator header line:
-/// `AUTOGENERATED FILE. DO NOT EDIT.` or `Generated from|by <x>. Do not edit.`
-/// after a comment opener. A comment that only names the words does not match.
-pub fn is_generated(text: &str) -> bool {
-    text.split('\n')
-        .take(GENERATED_HEADER_LINES)
-        .any(is_generated_header)
-}
-
-/// True when a comment in the first lines holds `@generated`, the marker that
-/// code generators for Rust write.
-pub fn has_generated_marker(text: &str) -> bool {
-    text.split('\n').take(GENERATED_HEADER_LINES).any(|line| {
-        let line = line.trim_start();
-        (line.starts_with("//") || line.starts_with("/*") || line.starts_with('*'))
-            && line.contains("@generated")
-    })
-}
-
-fn is_generated_header(line: &str) -> bool {
-    let line = line.trim();
-    let rest = if let Some(block) = line.strip_prefix("/*") {
-        block.trim_start_matches('*')
-    } else if let Some(rest) = ["//", "*", "#"]
-        .iter()
-        .find_map(|opener| line.strip_prefix(opener))
-    {
-        rest
-    } else {
-        return false;
-    };
-    let rest = rest.trim();
-    let rest = rest.strip_suffix("*/").map_or(rest, str::trim_end);
-    if rest == "AUTOGENERATED FILE. DO NOT EDIT." {
-        return true;
-    }
-    let Some(tail) = rest
-        .strip_prefix("Generated from ")
-        .or_else(|| rest.strip_prefix("Generated by "))
-    else {
-        return false;
-    };
-    tail.strip_suffix(". Do not edit.")
-        .is_some_and(|source| source.chars().next().is_some_and(|c| !c.is_whitespace()))
-}
-
 /// The line and column of each offset in a text. Both start at 1, and the
 /// column counts characters.
 pub struct LineIndex<'a> {
@@ -271,17 +327,20 @@ impl<'a> LineIndex<'a> {
     pub fn position(&self, offset: TextSize) -> (u32, u32) {
         let offset = usize::from(offset);
         let line = self.starts.partition_point(|&start| start <= offset);
-        let start = self
-            .starts
-            .get(line.saturating_sub(1))
-            .copied()
-            .unwrap_or(0);
-        let column = if self
-            .ascii
-            .get(line.saturating_sub(1))
-            .copied()
-            .unwrap_or(false)
-        {
+        self.position_on_line(line.saturating_sub(1), offset)
+    }
+
+    /// A monotonic cursor for reading positions in non-decreasing offset order.
+    pub fn cursor(&self) -> LineCursor<'_> {
+        LineCursor {
+            index: self,
+            line: 0,
+        }
+    }
+
+    fn position_on_line(&self, line_index: usize, offset: usize) -> (u32, u32) {
+        let start = self.starts.get(line_index).copied().unwrap_or(0);
+        let column = if self.ascii.get(line_index).copied().unwrap_or(false) {
             offset.saturating_sub(start)
         } else {
             self.text
@@ -289,7 +348,7 @@ impl<'a> LineIndex<'a> {
                 .map_or(0, |part| part.chars().count())
         };
         (
-            u32::try_from(line).unwrap_or(u32::MAX),
+            u32::try_from(line_index + 1).unwrap_or(u32::MAX),
             u32::try_from(column + 1).unwrap_or(u32::MAX),
         )
     }
@@ -301,24 +360,81 @@ impl<'a> LineIndex<'a> {
     }
 }
 
-/// The `mod name;` declarations of a file, also in inline modules.
-fn declarations(file: &ast::SourceFile, test_only: bool) -> Vec<ModuleDecl> {
-    let mut found = Vec::new();
-    collect_declarations(file.items(), &mut Vec::new(), test_only, &mut found);
-    found
+/// A cursor over a [`LineIndex`] that avoids binary searches on monotonic
+/// offsets.
+pub struct LineCursor<'a> {
+    index: &'a LineIndex<'a>,
+    line: usize,
 }
 
-/// Collects the `mod name;` declarations. `test_only` is true inside an
-/// inline module that exists only in a test build.
+impl LineCursor<'_> {
+    /// The line and the column of `offset`.
+    pub fn position(&mut self, offset: TextSize) -> (u32, u32) {
+        let offset = usize::from(offset);
+        let starts = &self.index.starts;
+        if offset < starts[self.line] {
+            self.line = starts
+                .partition_point(|&start| start <= offset)
+                .saturating_sub(1);
+        } else {
+            while self.line + 1 < starts.len() && starts[self.line + 1] <= offset {
+                self.line += 1;
+            }
+        }
+        self.index.position_on_line(self.line, offset)
+    }
+}
+
+/// The `mod name;` declarations and `automod::dir!` folders of a file, also
+/// in inline modules and in macro calls.
+fn declarations(file: &ast::SourceFile, edition: Edition) -> (Vec<ModuleDecl>, Vec<ModuleDecl>) {
+    let mut modules = Vec::new();
+    let mut folders = Vec::new();
+    let in_call = |call: &ast::MacroCall, inline: &[String], test_only: bool| {
+        let mut decls = macro_modules::token_declarations(call, inline, edition);
+        let mut dirs = macro_modules::folders(call, inline);
+        if test_only {
+            for decl in &mut decls {
+                decl.test_only = true;
+            }
+            for dir in &mut dirs {
+                dir.test_only = true;
+            }
+        }
+        (decls, dirs)
+    };
+    collect_declarations(
+        file.items(),
+        &in_call,
+        &mut Vec::new(),
+        false,
+        &mut modules,
+        &mut folders,
+    );
+    (modules, folders)
+}
+
+/// Collects the `mod name;` declarations and macro folders. `test_only` is
+/// true inside an inline module that exists only in a test build.
 fn collect_declarations(
     items: impl Iterator<Item = ast::Item>,
+    in_call: &impl Fn(&ast::MacroCall, &[String], bool) -> (Vec<ModuleDecl>, Vec<ModuleDecl>),
     inline: &mut Vec<String>,
     test_only: bool,
     found: &mut Vec<ModuleDecl>,
+    folders: &mut Vec<ModuleDecl>,
 ) {
     for item in items {
-        let ast::Item::Module(module) = item else {
-            continue;
+        let module = match item {
+            ast::Item::Module(module) => module,
+            ast::Item::MacroCall(call) => {
+                let test_only = test_only || attributes_of(call.syntax()) == AttrClass::Test;
+                let (decls, dirs) = in_call(&call, inline, test_only);
+                found.extend(decls);
+                folders.extend(dirs);
+                continue;
+            }
+            _ => continue,
         };
         let Some(name) = module.name() else {
             continue;
@@ -329,7 +445,7 @@ fn collect_declarations(
             // An inner `#![cfg(test)]` of an inline module is on its item list.
             let test_only = test_only || is_test_item(list.syntax());
             inline.push(name);
-            collect_declarations(list.items(), inline, test_only, found);
+            collect_declarations(list.items(), in_call, inline, test_only, found, folders);
             inline.pop();
             continue;
         }
@@ -349,6 +465,7 @@ fn collect_declarations(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parse::Edition;
 
     #[test]
     fn line_count_matches_wc_and_counts_a_last_partial_line() {
@@ -360,40 +477,45 @@ mod tests {
     }
 
     #[test]
-    fn generated_header_needs_the_exact_line_in_the_first_ten_lines() {
-        assert!(is_generated(
-            "// AUTOGENERATED FILE. DO NOT EDIT.\nfn a() {}\n"
-        ));
-        assert!(is_generated("/* Generated by build.rs. Do not edit. */\n"));
-        assert!(is_generated(
-            "//! x\n// Generated from schema.json. Do not edit.\n"
-        ));
-        assert!(!is_generated(
-            "// This file is not generated. Do not edit it by hand.\n"
-        ));
-        assert!(!is_generated("// Generated by . Do not edit.\n"));
-        assert!(!is_generated("//* AUTOGENERATED FILE. DO NOT EDIT.\n"));
-        assert!(!is_generated("/// AUTOGENERATED FILE. DO NOT EDIT.\n"));
-        assert!(is_generated("/** AUTOGENERATED FILE. DO NOT EDIT. */\n"));
-        let late = format!("{}// AUTOGENERATED FILE. DO NOT EDIT.\n", "\n".repeat(10));
-        assert!(!is_generated(&late));
-    }
-
-    #[test]
-    fn the_generated_marker_must_be_in_a_comment_in_the_first_lines() {
-        assert!(has_generated_marker(
-            "// This file is @generated by x.\nfn a() {}\n"
-        ));
-        assert!(!has_generated_marker("const A: &str = \"@generated\";\n"));
-        let late = format!("{}// @generated\n", "\n".repeat(10));
-        assert!(!has_generated_marker(&late));
-    }
-
-    #[test]
     fn positions_start_at_one_and_count_characters() {
         let index = LineIndex::new("ab\n\u{e9}x\n");
         assert_eq!(index.position(TextSize::from(0)), (1, 1));
         assert_eq!(index.position(TextSize::from(5)), (2, 2));
         assert_eq!(index.end_line(TextSize::from(3)), 1);
+        let mut cursor = index.cursor();
+        assert_eq!(cursor.position(TextSize::from(5)), (2, 2));
+        assert_eq!(cursor.position(TextSize::from(0)), (1, 1));
+        assert_eq!(cursor.position(TextSize::from(1)), (1, 2));
+    }
+
+    /// Without the declarations in a macro call, the metrics leave out each
+    /// file behind `cfg_x! { mod name; }` with no message.
+    #[test]
+    fn a_macro_call_declares_modules_with_the_test_state_of_its_place() {
+        let text = "cfg_x! { mod plain; }\n#[cfg(test)]\nmod tests { cfg_x! { mod inner; } }\n\
+                    fn f() { call! { mod local; } }\n";
+        let found = with_parsed(text, Edition::CURRENT, |file, _| {
+            declarations(file, Edition::CURRENT).0
+        });
+        let Ok(found) = found else {
+            panic!("the text parses");
+        };
+        let rows: Vec<(&str, &[String], bool)> = found
+            .iter()
+            .map(|decl| {
+                (
+                    decl.name.as_str(),
+                    decl.inline_path.as_slice(),
+                    decl.test_only,
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("plain", [].as_slice(), false),
+                ("inner", ["tests".to_owned()].as_slice(), true),
+            ]
+        );
     }
 }

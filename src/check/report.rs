@@ -9,18 +9,21 @@ use fallow_report_protocol::{GateOutcome, GateStatus};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use super::CheckName;
 use crate::baseline;
-use crate::cli::Format;
 use crate::diff::ChangedFiles;
 use crate::error::CliError;
 use crate::finding::{Finding, codeclimate};
-use crate::gates::RustGateName;
+use crate::format::Format;
 use crate::health::Health;
+use crate::part::Part;
+use crate::policy::RunPolicy;
 use crate::render;
-use crate::report::TOOL_VERSION;
-use crate::scope::Scope;
-use crate::section::{Section, pretty};
+use crate::render::sarif::{Log, Note};
+use crate::report::RustGateName;
+use crate::report::{PROTOCOL_VERSION, TOOL_VERSION};
+use crate::rules::Rules;
+use crate::runner::CheckName;
+use crate::section::{pretty, report_text};
 use crate::workspace::{Member, Workspace};
 
 /// The version of the report shape of `check`. A change that removes a member
@@ -30,6 +33,8 @@ pub const SCHEMA_VERSION: u32 = 1;
 /// The report of a `check` run. The field order is the wire order.
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct CheckReport {
+    /// The version of the shared report protocol.
+    pub protocol_version: u32,
     /// The version of the report shape.
     pub schema_version: u32,
     /// The version of cargo-fallow.
@@ -85,13 +90,15 @@ pub struct CheckReport {
     /// report of its own.
     #[schemars(with = "Sections")]
     pub sections: Map<String, Value>,
-    /// The text and SARIF forms of each section. They are not part of the
-    /// JSON report.
+    /// The typed parts of each section. They are not part of the JSON report.
     #[serde(skip)]
-    parts: Vec<(CheckName, Section)>,
+    parts: Vec<(CheckName, Part)>,
     /// True for a run with `--save-baseline`, which enforces no gate.
     #[serde(skip)]
     saved: bool,
+    /// Configured rule severity levels for rendering SARIF.
+    #[serde(skip)]
+    levels: Rules,
 }
 
 /// The schema of the `sections` member: the report of each check that ran.
@@ -141,6 +148,14 @@ struct Sections {
             crate::structure::dupes::CloneGroup,
         >,
     >,
+    /// The report of the preview `test-integrity` check.
+    #[schemars(rename = "test-integrity", skip_serializing_if = "Option::is_none")]
+    test_integrity: Option<
+        crate::structure::report::Report<
+            crate::test_integrity::Summary,
+            crate::test_integrity::Finding,
+        >,
+    >,
 }
 
 /// The workspace part of the report.
@@ -154,24 +169,25 @@ impl CheckReport {
     /// Joins the sections of one run.
     pub fn new(
         workspace: Workspace,
-        parts: Vec<(CheckName, Section)>,
+        parts: Vec<(CheckName, Part)>,
         health: Option<Health>,
-    ) -> Self {
+    ) -> Result<Self, CliError> {
         let mut gate_outcomes = BTreeMap::new();
         let mut findings = Vec::new();
         let mut sections = Map::new();
-        for (name, section) in &parts {
-            for (gate, outcome) in &section.gates {
+        for (name, part) in &parts {
+            for (gate, outcome) in &part.section.gates {
                 // Each gate name belongs to one check.
                 debug_assert!(!gate_outcomes.contains_key(gate), "{gate:?} repeats");
                 gate_outcomes.insert(*gate, outcome.clone());
             }
-            findings.extend(section.findings.iter().cloned());
-            if !section.json.is_null() {
-                sections.insert(name.as_str().to_owned(), section.json.clone());
+            findings.extend(part.section.findings.iter().cloned());
+            if *name != CheckName::Parse {
+                sections.insert(name.as_str().to_owned(), part.json(None)?);
             }
         }
-        Self {
+        Ok(Self {
+            protocol_version: PROTOCOL_VERSION,
             schema_version: SCHEMA_VERSION,
             version: TOOL_VERSION,
             kind: "check",
@@ -195,35 +211,37 @@ impl CheckReport {
             sections,
             parts,
             saved: false,
-        }
+            levels: Rules::default(),
+        })
     }
 
-    /// The report with the changed files and the baseline of the run. A run
-    /// with `--save-baseline` writes the file here, and enforces no gate.
-    pub fn with_scope(mut self, scope: &Scope) -> Result<Self, CliError> {
-        self.changed_since.clone_from(&scope.changed);
-        self.meta = scope.meta(&self.findings)?;
-        self.packages = scope
-            .packages
-            .as_ref()
-            .map(|packages| packages.names.clone());
-        let checks: Vec<&str> = self.checks.iter().map(|name| name.as_str()).collect();
-        if let Some(summary) = scope.baseline_summary(&checks) {
-            self.gate_outcomes
-                .insert(RustGateName::StaleBaseline, scope.stale_gate(&summary));
+    /// The report with the policy results of the run.
+    pub fn with_policy(mut self, policy: RunPolicy) -> Self {
+        self.changed_since = policy.changed_since;
+        self.meta = policy.meta;
+        self.packages = policy.packages;
+        if let Some((summary, gate)) = policy.baseline {
+            self.gate_outcomes.insert(RustGateName::StaleBaseline, gate);
             self.baseline = Some(summary);
         }
-        if scope.saves() {
-            scope.save("check")?;
-            self.saved = true;
-            for gate in self.gate_outcomes.values_mut() {
-                gate.enforced = false;
-            }
-            for section in self.sections.values_mut() {
-                crate::scope::unenforce(section);
-            }
-        }
-        Ok(self)
+        self.saved = policy.saved;
+        self.levels = policy.levels;
+        self
+    }
+
+    /// The report with an unmatched scoped baseline attached.
+    #[must_use]
+    pub fn with_unmatched_baseline(mut self, path: &std::path::Path) -> Self {
+        self.baseline = Some(baseline::Summary {
+            path: path.display().to_string(),
+            matched: 0,
+            stale: Vec::new(),
+        });
+        self.gate_outcomes.insert(
+            RustGateName::StaleBaseline,
+            GateOutcome::new(GateStatus::Skipped, false),
+        );
+        self
     }
 
     /// True when an enforced gate of a check failed.
@@ -231,17 +249,27 @@ impl CheckReport {
         self.gate_outcomes.values().any(GateOutcome::fails_run)
     }
 
-    /// Writes the report to stdout and returns the exit code.
-    pub fn write(&self, format: Format) -> Result<u8, CliError> {
-        let text = match format {
+    /// The exit code of the report in `format`.
+    pub fn exit_code(&self, format: Format) -> u8 {
+        // A badge job uploads the badge, so a failed gate does not stop it.
+        if self.fails_run() && format != Format::Badge {
+            EXIT_GATE_FAILED
+        } else {
+            EXIT_OK
+        }
+    }
+
+    /// The text of the report in `format`.
+    pub fn text(&self, format: Format) -> Result<String, CliError> {
+        Ok(match format {
             Format::Human => self.human(),
-            Format::Json => pretty(self)?,
-            Format::Sarif => pretty(&self.sarif())?,
+            Format::Json => report_text(self)?,
+            Format::Sarif => pretty(&self.log().to_value())?,
             Format::Codeclimate => pretty(&codeclimate(&self.findings))?,
             Format::Compact => render::compact::lines(&self.findings),
             Format::Markdown => self.markdown(),
             Format::GithubAnnotations => {
-                render::github::annotations(&self.sarif(), render::github::path_prefix())
+                render::github::annotations(&self.log().rows, render::github::path_prefix())
             }
             Format::GithubSummary => render::github::summary(
                 &render::github::Summary {
@@ -254,19 +282,19 @@ impl CheckReport {
                     },
                     mutants_line: None,
                     gates: &self.gate_outcomes,
-                    sarif: &self.sarif(),
+                    rows: &self.log().rows,
                 },
                 render::github::path_prefix(),
             ),
             Format::Badge => render::badge::health(self.health.as_ref()),
-        };
-        render::write_report(text.trim_end()).map_err(|err| CliError::output(&err))?;
-        // A badge job uploads the badge, so a failed gate does not stop it.
-        Ok(if self.fails_run() && format != Format::Badge {
-            EXIT_GATE_FAILED
-        } else {
-            EXIT_OK
         })
+    }
+
+    /// Writes the report to stdout and returns the exit code.
+    pub fn write(&self, format: Format) -> Result<u8, CliError> {
+        let text = self.text(format)?;
+        crate::console::write_report(text.trim_end()).map_err(|err| CliError::output(&err))?;
+        Ok(self.exit_code(format))
     }
 
     /// The report as markdown: the health score, the gate table and one table
@@ -275,21 +303,13 @@ impl CheckReport {
     pub fn markdown(&self) -> String {
         let mut notes = Vec::new();
         if let Some(changed) = &self.changed_since {
-            notes.push(crate::scope::changed_line(changed).trim_end().to_owned());
+            notes.push(render::human::changed_line(changed).trim_end().to_owned());
         }
         if let Some(names) = &self.packages {
-            notes.push(format!(
-                "Scope: {} {}",
-                if names.len() == 1 {
-                    "package"
-                } else {
-                    "packages"
-                },
-                names.join(", ")
-            ));
+            notes.push(render::human::packages_line(names).trim_end().to_owned());
         }
         if let Some(summary) = &self.baseline {
-            notes.push(crate::scope::baseline_line(summary).trim_end().to_owned());
+            notes.push(render::human::baseline_line(summary).trim_end().to_owned());
         }
         if let Some(line) = self.health_line() {
             notes.push(line);
@@ -297,10 +317,10 @@ impl CheckReport {
         let groups = self
             .parts
             .iter()
-            .filter(|(name, section)| *name != CheckName::Parse || !section.findings.is_empty())
-            .map(|(name, section)| render::markdown::Group {
+            .filter(|(name, part)| *name != CheckName::Parse || !part.section.findings.is_empty())
+            .map(|(name, part)| render::markdown::Group {
                 check: name.as_str(),
-                findings: &section.findings,
+                findings: &part.section.findings,
             })
             .collect();
         render::markdown::render(&render::markdown::Document {
@@ -359,28 +379,19 @@ impl CheckReport {
         let names: Vec<&str> = self.checks.iter().map(|name| name.as_str()).collect();
         let _ = writeln!(text, "Checks: {}", names.join(", "));
         if let Some(changed) = &self.changed_since {
-            text.push_str(&crate::scope::changed_line(changed));
+            text.push_str(&render::human::changed_line(changed));
         }
         if let Some(names) = &self.packages {
-            let _ = writeln!(
-                text,
-                "Scope: {} {}",
-                if names.len() == 1 {
-                    "package"
-                } else {
-                    "packages"
-                },
-                names.join(", ")
-            );
+            text.push_str(&render::human::packages_line(names));
         }
         if let Some(summary) = &self.baseline {
-            text.push_str(&crate::scope::baseline_line(summary));
+            text.push_str(&render::human::baseline_line(summary));
         }
         if let Some(line) = self.health_line() {
             text.push_str(&line);
             text.push('\n');
         }
-        text.push_str(&crate::hotspots::human(self));
+        text.push_str(&super::hotspots::human(self));
         if self.total_issues == 0 {
             text.push_str("No issues found\n");
         } else {
@@ -391,11 +402,11 @@ impl CheckReport {
                 plural(self.total_issues, "issue", "issues")
             );
         }
-        for (name, section) in &self.parts {
+        for (name, part) in &self.parts {
             if *name == CheckName::Parse {
                 continue;
             }
-            let body = without_gates(&section.human);
+            let body = render::part::human_body(part);
             let _ = write!(text, "\n== {} ==\n{}\n", name.as_str(), body.trim_end());
         }
         text.push('\n');
@@ -454,67 +465,20 @@ impl CheckReport {
     }
 
     /// One SARIF log with one run: the results, the rules and the gate
-    /// notifications of the SARIF log of each check.
-    pub fn sarif(&self) -> Value {
-        let mut log = render::empty_sarif();
-        let mut rules: Vec<Value> = Vec::new();
-        let mut results: Vec<Value> = Vec::new();
-        let mut notes: Vec<Value> = Vec::new();
-        let mut successful = true;
-        for (_, section) in &self.parts {
-            let run = &section.sarif["runs"][0];
-            for rule in array(&run["tool"]["driver"]["rules"]) {
-                if !rules.iter().any(|known| known["id"] == rule["id"]) {
-                    rules.push(rule.clone());
-                }
-            }
-            results.extend(array(&run["results"]).iter().cloned());
-            let invocation = &run["invocations"][0];
-            notes.extend(
-                array(&invocation["toolExecutionNotifications"])
-                    .iter()
-                    .cloned(),
-            );
-            successful &= invocation["executionSuccessful"] != Value::Bool(false);
+    /// notifications of each check and of the run.
+    fn log(&self) -> Log {
+        let mut log = Log::empty();
+        for (_, part) in &self.parts {
+            log.merge(render::part::log(part, &self.levels));
         }
-        let run = &mut log["runs"][0];
-        run["tool"]["driver"]["rules"] = Value::Array(rules);
-        run["results"] = Value::Array(results);
-        let invocation = &mut run["invocations"][0];
-        invocation["executionSuccessful"] = Value::Bool(successful);
-        if !notes.is_empty() {
-            invocation["toolExecutionNotifications"] = Value::Array(notes);
+        if let Some(gate) = self.gate_outcomes.get(&RustGateName::StaleBaseline) {
+            log.notes
+                .extend(Note::of_gate(RustGateName::StaleBaseline, gate));
         }
         log
     }
 }
 
-fn array(value: &Value) -> &[Value] {
-    value.as_array().map_or(&[], Vec::as_slice)
-}
-
-/// The text of a check without its gate block. The block starts at the last
-/// line `Gates:` and goes to the end.
-fn without_gates(text: &str) -> &str {
-    match text.rfind("Gates:") {
-        Some(start) if text[..start].is_empty() || text[..start].ends_with('\n') => &text[..start],
-        _ => text,
-    }
-}
-
 const fn plural<'a>(count: usize, one: &'a str, many: &'a str) -> &'a str {
     if count == 1 { one } else { many }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_gate_block_goes_and_the_body_stays() {
-        assert_eq!(without_gates("a\nb\n\nGates:\n  x: pass\n"), "a\nb\n\n");
-        assert_eq!(without_gates("Gates:\n  x: pass"), "");
-        assert_eq!(without_gates("no block"), "no block");
-        assert_eq!(without_gates("text Gates: inline"), "text Gates: inline");
-    }
 }

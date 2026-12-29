@@ -25,6 +25,7 @@ use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use fallow_report_protocol::TypeAwareStatus;
 use fallow_report_protocol::exit_code::{EXIT_INVALID_INPUT, EXIT_OK};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -35,6 +36,9 @@ use crate::mutation::guard::{self, Guard, Scope};
 use crate::mutation::process::{self, Exit};
 use crate::visibility::{Analysis, Finding, FindingKind};
 
+/// The version of the `ra_ap_*` crates, as `Cargo.toml` pins them. A report
+/// names it as the version of the analysis backend.
+const ANALYZER_VERSION: &str = "0.0.358";
 /// The default time limit of the mode, in seconds.
 pub const DEFAULT_TIMEOUT_SECONDS: u64 = 1200;
 /// The default memory limit of the worker, in MiB. The worker needs about
@@ -50,6 +54,19 @@ const STOP_GRACE: Duration = Duration::from_secs(30);
 const STDERR_LINES: usize = 20;
 /// The most bytes at the end of the worker's stderr that a failure reads.
 const STDERR_TAIL_BYTES: u64 = 8 * 1024;
+
+/// The stop grace of this process. Debug builds accept
+/// `CARGO_FALLOW_PRECISE_TEST_STOP_GRACE_SECONDS` so timeout tests do not wait
+/// for the full production grace.
+fn stop_grace() -> Duration {
+    if cfg!(debug_assertions)
+        && let Ok(raw) = std::env::var("CARGO_FALLOW_PRECISE_TEST_STOP_GRACE_SECONDS")
+        && let Ok(secs) = raw.parse::<u64>()
+    {
+        return Duration::from_secs(secs);
+    }
+    STOP_GRACE
+}
 
 /// The limits of one run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,6 +197,8 @@ pub enum Fault {
     /// The worker writes its process id to the file in
     /// `CARGO_FALLOW_PRECISE_TEST_PID_FILE` and then waits forever.
     Hang,
+    /// The worker holds 256 MiB until the memory guard stops it.
+    Grow,
     /// The load uses an empty folder as the source of the standard library.
     NoStdSource,
     /// The load starts no proc-macro server.
@@ -199,6 +218,7 @@ impl Fault {
         {
             "abort" => Some(Self::Abort),
             "hang" => Some(Self::Hang),
+            "grow" => Some(Self::Grow),
             "no-std-source" => Some(Self::NoStdSource),
             "no-proc-macro-server" => Some(Self::NoProcMacroServer),
             _ => None,
@@ -275,6 +295,18 @@ impl PreciseSummary {
     /// failure, the time limit or the memory limit.
     pub fn incomplete(&self) -> bool {
         !matches!(self.status, "complete" | "nothing_to_decide")
+    }
+
+    /// The type analysis status of the report. A worker that stopped before its
+    /// first decision changed no finding, so the report uses no type analysis.
+    pub fn type_aware(&self) -> TypeAwareStatus {
+        if self.candidates == self.left {
+            return TypeAwareStatus::default();
+        }
+        TypeAwareStatus {
+            enabled: true,
+            version: Some(ANALYZER_VERSION.to_owned()),
+        }
     }
 
     /// One line for a person.
@@ -385,7 +417,7 @@ fn candidate(graph: &Graph, id: usize, finding: &Finding) -> Candidate {
     Candidate {
         id,
         kind: finding.kind.label().to_owned(),
-        file: item.file.clone(),
+        file: graph.item_file(item).to_owned(),
         line: item.line,
         column: item.column,
         name: item.name.clone(),
@@ -418,7 +450,7 @@ fn run_worker(
         )
     })?;
     guard
-        .start_watchdog(&exe, folder.join("roots"), folder, false)
+        .start_watchdog(&exe, folder.join("roots"), folder, None, false)
         .map_err(|err| failure("start the watchdog", &err))?;
     let mut command = process::new_command(&exe);
     command
@@ -431,7 +463,7 @@ fn run_worker(
         command,
         &folder.join("stdout.log"),
         &folder.join("stderr.log"),
-        limits.timeout + STOP_GRACE,
+        limits.timeout + stop_grace(),
         &guard,
         Scope::Tests,
     )
@@ -560,12 +592,24 @@ pub fn merge(
                     analysis.undecided.push(candidate);
                     continue;
                 };
+                // The candidate knows only the uses with a type. The finding of
+                // the fast check also knows the uses by name, so its flag stays.
+                let test_only = kind != FindingKind::DeadPublic
+                    && (candidate.test_only
+                        || analysis
+                            .findings
+                            .iter()
+                            .any(|finding| same_family(finding) && finding.test_only));
                 analysis.findings.retain(|finding| !same_family(finding));
                 // A variant has no keyword, so a use in its own crate keeps it.
                 if kind == FindingKind::UnnecessaryPublic && is_variant(candidate.item) {
                     continue;
                 }
-                analysis.findings.push(Finding { kind, ..candidate });
+                analysis.findings.push(Finding {
+                    kind,
+                    test_only,
+                    ..candidate
+                });
             }
             Some(Decision::Keep { .. }) => {
                 analysis.findings.retain(|finding| !same_family(finding));
@@ -583,7 +627,7 @@ pub fn run_worker_command(args: &WorkerArgs) -> u8 {
         Ok(()) => EXIT_OK,
         Err(message) => {
             // The parent reads the stderr file. A failed write changes nothing.
-            let _ = crate::render::write_stderr(&format!("error: {message}"));
+            let _ = crate::console::write_stderr(&format!("error: {message}"));
             EXIT_INVALID_INPUT
         }
     }
@@ -593,7 +637,8 @@ pub fn run_worker_command(args: &WorkerArgs) -> u8 {
 fn worker(args: &WorkerArgs) -> Result<(), String> {
     match Fault::from_env() {
         Some(Fault::Abort) => return Err("the test fault stopped the worker".to_owned()),
-        Some(Fault::Hang) => hang(),
+        Some(Fault::Hang) => hang(0),
+        Some(Fault::Grow) => hang(256 * 1024 * 1024),
         _ => {}
     }
     let text = fs::read_to_string(&args.input).map_err(|err| format!("read the request: {err}"))?;
@@ -608,14 +653,16 @@ fn worker(_args: &WorkerArgs) -> Result<(), String> {
     Err("this build has no `precise` feature".to_owned())
 }
 
-/// Writes the process id for the test, and then waits forever.
+/// Writes the process id before the allocation so the test can check cleanup.
 #[cfg(feature = "precise")]
-fn hang() -> ! {
+fn hang(bytes: usize) -> ! {
     if let Some(path) = std::env::var_os("CARGO_FALLOW_PRECISE_TEST_PID_FILE") {
         // The test reads the file. A failed write makes the test fail.
         let _ = fs::write(path, std::process::id().to_string());
     }
+    let buffer = vec![1_u8; bytes];
     loop {
+        std::hint::black_box(&buffer);
         std::thread::sleep(Duration::from_secs(60));
     }
 }
@@ -655,6 +702,14 @@ mod tests {
             findings: vec![
                 finding(FindingKind::UnnecessaryPublic, 1),
                 finding(FindingKind::UnnecessaryPublic, 2),
+                Finding {
+                    test_only: true,
+                    ..finding(FindingKind::UnnecessaryPublic, 6)
+                },
+                Finding {
+                    test_only: true,
+                    ..finding(FindingKind::UnnecessaryPublic, 7)
+                },
             ],
             undecided: vec![
                 finding(FindingKind::DeadPublic, 1),
@@ -662,6 +717,8 @@ mod tests {
                 finding(FindingKind::UnnecessaryRestricted, 3),
                 finding(FindingKind::DeadPublic, 4),
                 finding(FindingKind::DeadPublic, 5),
+                finding(FindingKind::DeadPublic, 6),
+                finding(FindingKind::DeadPublic, 7),
             ],
             cfg_used: Vec::new(),
             opaque: Vec::new(),
@@ -691,19 +748,37 @@ mod tests {
                     kind: "unnecessary-public".to_owned(),
                 },
             ),
+            (
+                5,
+                Decision::Report {
+                    kind: "unnecessary-public".to_owned(),
+                },
+            ),
+            (
+                6,
+                Decision::Report {
+                    kind: "dead-public".to_owned(),
+                },
+            ),
         ]
         .into_iter()
         .collect();
         // Item 5 is an enum variant: it has no keyword, so only `dead_public`
         // applies to it.
         merge(&mut analysis, &decisions, |item| item == 5);
-        assert_eq!(
-            analysis.findings,
-            vec![
-                finding(FindingKind::DeadPublic, 1),
-                finding(FindingKind::UnnecessaryRestricted, 3),
-            ]
-        );
+        // Item 6 keeps the flag of the finding that it replaces. Item 7 is dead:
+        // no code uses it, so the flag says nothing.
+        let mut expected = vec![
+            finding(FindingKind::DeadPublic, 1),
+            finding(FindingKind::UnnecessaryRestricted, 3),
+            Finding {
+                test_only: true,
+                ..finding(FindingKind::UnnecessaryPublic, 6)
+            },
+            finding(FindingKind::DeadPublic, 7),
+        ];
+        expected.sort();
+        assert_eq!(analysis.findings, expected);
         assert_eq!(
             analysis.undecided,
             vec![finding(FindingKind::DeadPublic, 4)]
@@ -768,6 +843,38 @@ mod tests {
     }
 
     #[test]
+    fn the_analyzer_version_is_the_locked_version() {
+        let lock = include_str!("../../../Cargo.lock");
+        let version = lock
+            .lines()
+            .skip_while(|line| *line != "name = \"ra_ap_hir\"")
+            .nth(1);
+        assert_eq!(
+            version,
+            Some(format!("version = \"{ANALYZER_VERSION}\"").as_str())
+        );
+    }
+
+    #[test]
+    fn a_report_uses_type_analysis_when_the_worker_decided_a_candidate() {
+        let enabled = |status, candidates, left| {
+            let summary = PreciseSummary {
+                status,
+                candidates,
+                left,
+                ..PreciseSummary::default()
+            };
+            let type_aware = summary.type_aware();
+            assert_eq!(type_aware.version.is_some(), type_aware.enabled);
+            type_aware.enabled
+        };
+        assert!(enabled("complete", 3, 0));
+        assert!(enabled("time_limit", 3, 1));
+        assert!(!enabled("failed", 3, 3));
+        assert!(!enabled("nothing_to_decide", 0, 0));
+    }
+
+    #[test]
     fn a_stopped_worker_leaves_the_rest_undecided() {
         let candidates: Vec<Candidate> = (0..3)
             .map(|id| Candidate {
@@ -805,7 +912,18 @@ mod tests {
             (summary.reported, summary.kept_large_file, summary.left),
             (1, 1, 1)
         );
-        let killed = summarize(&candidates, &events[..3], &Exit::TimedOut, Path::new("."));
-        assert_eq!(killed.status, "time_limit");
+        let timed_out = summarize(&candidates, &events[..3], &Exit::TimedOut, Path::new("."));
+        assert_eq!(timed_out.status, "time_limit");
+
+        let exit = Exit::Killed(guard::KillReason::MemoryLimit {
+            footprint_kib: 65_537,
+            limit_kib: 65_536,
+        });
+        let killed = summarize(&candidates, &events[..3], &exit, Path::new("."));
+        assert_eq!(killed.status, "memory_limit");
+        assert_eq!(
+            (killed.reported, killed.kept_large_file, killed.left),
+            (1, 1, 1)
+        );
     }
 }

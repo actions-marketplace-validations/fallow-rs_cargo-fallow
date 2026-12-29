@@ -912,7 +912,7 @@ fn a_cargo_flag_reaches_each_cargo_call_in_the_copies() {
 }
 
 #[test]
-fn excluding_each_survivor_passes_the_gate_and_keeps_order() {
+fn excluding_each_survivor_passes_the_gate() {
     let source = fixture(&[("src/lib.rs", KNOWN)]);
     let survivor = id_on_line(source.path(), 8);
 
@@ -971,16 +971,25 @@ fn excluding_each_survivor_passes_the_gate_and_keeps_order() {
         human.stdout
     );
     assert!(!human.stdout.contains("Survived ("), "{}", human.stdout);
+}
 
-    // Excluding a later mutant at one site keeps the planned order and uses
-    // the rebuild tier under `--no-schema`.
+/// The exclusion of a later mutant at one site keeps the planned order.
+#[test]
+fn no_schema_gives_the_same_order_tiers_and_counts_in_a_list_and_a_run() {
     let colocated = fixture(&[(
         "src/lib.rs",
         "pub fn less(a: u8) -> bool {\n    a < 2\n}\n#[cfg(test)]\nmod t {\n    #[test]\n    fn ok() { assert!(super::less(1)); }\n}\n",
     )]);
     let listed = mutants(
         colocated.path(),
-        &["--list", "--tier", "schema", "--format", "json"],
+        &[
+            "--list",
+            "--tier",
+            "schema",
+            "--no-schema",
+            "--format",
+            "json",
+        ],
     )
     .json();
     let list_ids: Vec<&str> = listed["mutants"]
@@ -1014,6 +1023,18 @@ fn excluding_each_survivor_passes_the_gate_and_keeps_order() {
     assert_eq!(run_ids, list_ids, "{no_schema}");
     assert_eq!(rows[1]["status"], "excluded", "{no_schema}");
     assert_eq!(rows[1]["tier"], "rebuild", "{no_schema}");
+    for (row, planned) in rows
+        .iter()
+        .zip(listed["mutants"].as_array().expect("the mutants"))
+    {
+        assert_eq!(row["tier"], planned["tier"], "{listed} {no_schema}");
+    }
+    for tier in ["schema", "rebuild"] {
+        assert_eq!(
+            no_schema[tier]["candidates"], listed[tier]["candidates"],
+            "{tier}: {listed} {no_schema}"
+        );
+    }
 }
 
 const KILL_MATRIX_LIB: &str = "\
@@ -1187,6 +1208,13 @@ fn from_report_runs_outside_workspace_and_enforces_format_and_json_errors() {
     );
     let doc = by_time.json();
     assert_eq!(doc["extra_field"], "kept");
+    // The saved report has no header, as a report of an older version.
+    assert_eq!(doc["protocol_version"], 1);
+    assert_eq!(doc["schema_version"], 1);
+    assert_eq!(
+        doc["type_aware"],
+        serde_json::json!({ "enabled": false, "version": null })
+    );
     assert_eq!(
         doc["kill_matrix"]["proposal"]["keep"],
         serde_json::json!(["demo::lib fast_a", "demo::lib fast_b"])
@@ -1223,4 +1251,217 @@ fn from_report_runs_outside_workspace_and_enforces_format_and_json_errors() {
     let empty_keep_doc = empty_keep.json();
     assert_eq!(empty_keep_doc["exit_code"], 2);
     assert_eq!(empty_keep_doc["code"], "CARGO_FALLOW_INVALID_ARGUMENT");
+}
+
+fn target_cache_workspace() -> TempDir {
+    let ws = tempfile::tempdir().expect("create workspace tempdir");
+    write_files(
+        ws.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"shared\", \"crate_a\", \"crate_b\"]\nresolver = \"2\"\n",
+            ),
+            (
+                "shared/Cargo.toml",
+                "[package]\nname = \"shared\"\nversion = \"0.1.0\"\nedition = \"2021\"\npublish = false\n",
+            ),
+            (
+                "shared/src/lib.rs",
+                "pub fn offset(x: u8) -> u8 { x.wrapping_add(1) }\n",
+            ),
+            (
+                "crate_a/Cargo.toml",
+                "[package]\nname = \"crate_a\"\nversion = \"0.1.0\"\nedition = \"2021\"\npublish = false\n\
+                 [dependencies]\nshared = { path = \"../shared\" }\n",
+            ),
+            (
+                "crate_a/src/lib.rs",
+                "pub fn check_a(x: u8) -> bool { shared::offset(x) == 2 }\n\
+                 #[cfg(test)]\nmod tests {\n\
+                     #[test]\n    fn a_works() { assert!(super::check_a(1)); assert!(!super::check_a(2)); }\n\
+                 }\n",
+            ),
+            (
+                "crate_b/Cargo.toml",
+                "[package]\nname = \"crate_b\"\nversion = \"0.1.0\"\nedition = \"2021\"\npublish = false\n\
+                 [dependencies]\nshared = { path = \"../shared\" }\ncrate_a = { path = \"../crate_a\" }\n",
+            ),
+            (
+                "crate_b/src/lib.rs",
+                "pub fn check_b(x: u8) -> bool { crate_a::check_a(1) && shared::offset(x) == 3 }\n\
+                 #[cfg(test)]\nmod tests {\n\
+                     #[test]\n    fn b_works() { assert!(super::check_b(2)); assert!(!super::check_b(1)); }\n\
+                 }\n",
+            ),
+        ],
+    );
+    ws
+}
+
+fn find_rlib(cache: &Path, prefix: &str) -> (std::path::PathBuf, std::time::SystemTime) {
+    let mut stack = vec![cache.join("debug")];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).expect("read target cache dir") {
+            let entry = entry.expect("read dir entry");
+            let path = entry.path();
+            if entry.file_type().expect("read file type").is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(prefix) && name.ends_with(".rlib") {
+                let mtime = entry
+                    .metadata()
+                    .expect("read rlib metadata")
+                    .modified()
+                    .expect("read rlib mtime");
+                return (path, mtime);
+            }
+        }
+    }
+    panic!("{prefix} rlib must exist in target cache");
+}
+
+#[test]
+fn target_cache_reuses_dependencies_and_enforces_safety_contracts() {
+    let ws = target_cache_workspace();
+    let cache_root = tempfile::tempdir().expect("create cache parent tempdir");
+    let cache = cache_root.path().join("shared-target");
+    let cache_arg = cache.to_str().expect("UTF-8 cache path");
+
+    // Run 1: crate_a populates the shared target cache.
+    let first = mutants(
+        ws.path(),
+        &[
+            "--package",
+            "crate_a",
+            "--target-cache",
+            cache_arg,
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(first.code, Some(0), "{}\n{}", first.stdout, first.stderr);
+    let first_doc = first.json();
+    assert_eq!(first_doc["package"], "crate_a");
+    assert_eq!(first_doc["summary"]["killed"], 3);
+    assert_eq!(first_doc["summary"]["survived"], 0);
+
+    let (rlib_before, mtime_before) = find_rlib(&cache, "libshared-");
+
+    // Run 2: crate_b depends on both `shared` and `crate_a`. `shared` is reused
+    // untouched, while `crate_a` is cleanly rebuilt without mutated artifacts.
+    let second = mutants(
+        ws.path(),
+        &[
+            "--package",
+            "crate_b",
+            "--target-cache",
+            cache_arg,
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(second.code, Some(0), "{}\n{}", second.stdout, second.stderr);
+    let second_doc = second.json();
+    assert_eq!(second_doc["package"], "crate_b");
+    assert_eq!(second_doc["summary"]["killed"], 4);
+    assert_eq!(second_doc["summary"]["survived"], 0);
+
+    let (rlib_after, mtime_after) = find_rlib(&cache, "libshared-");
+    assert_eq!(rlib_before, rlib_after);
+    assert_eq!(
+        mtime_before, mtime_after,
+        "shared dependency must not be recompiled across runs"
+    );
+
+    assert_target_cache_rejections(ws.path(), cache_root.path(), &cache);
+}
+
+fn assert_target_cache_rejections(ws: &Path, cache_root: &Path, cache: &Path) {
+    let cache_arg = cache.to_str().expect("UTF-8 cache path");
+
+    // Concurrent lock contention fails fast with exit 2 and a clear error.
+    let lock_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(cache.join(".cargo-fallow-lock"))
+        .expect("open cache lock file");
+    lock_file.try_lock().expect("acquire exclusive lock");
+    let busy = mutants(
+        ws,
+        &[
+            "--package",
+            "crate_a",
+            "--target-cache",
+            cache_arg,
+            "--format",
+            "json",
+        ],
+    );
+    drop(lock_file);
+    assert_eq!(busy.code, Some(2), "{}\n{}", busy.stdout, busy.stderr);
+    assert!(
+        busy.json()["message"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("in use"))
+    );
+
+    // Symlink target cache and workspace `target/` overlap are refused with InvalidArgument.
+    let link = cache_root.join("cache-link");
+    std::os::unix::fs::symlink(cache, &link).expect("create symlink");
+    let sym = mutants(
+        ws,
+        &[
+            "--package",
+            "crate_a",
+            "--target-cache",
+            link.to_str().expect("UTF-8 symlink path"),
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(sym.code, Some(2), "{}\n{}", sym.stdout, sym.stderr);
+    assert_eq!(sym.json()["code"], "CARGO_FALLOW_INVALID_ARGUMENT");
+
+    let ws_target = ws.join("target");
+    let overlap = mutants(
+        ws,
+        &[
+            "--package",
+            "crate_a",
+            "--target-cache",
+            ws_target.to_str().expect("UTF-8 workspace target path"),
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(
+        overlap.code,
+        Some(2),
+        "{}\n{}",
+        overlap.stdout,
+        overlap.stderr
+    );
+    assert_eq!(overlap.json()["code"], "CARGO_FALLOW_INVALID_ARGUMENT");
+
+    // `--target-cache` conflicts with `--list` and `--from-report`.
+    let with_list = mutants(
+        ws,
+        &[
+            "--package",
+            "crate_a",
+            "--list",
+            "--target-cache",
+            cache_arg,
+        ],
+    );
+    assert_eq!(with_list.code, Some(2));
+    let with_report = mutants(
+        ws,
+        &["--from-report", "report.json", "--target-cache", cache_arg],
+    );
+    assert_eq!(with_report.code, Some(2));
 }

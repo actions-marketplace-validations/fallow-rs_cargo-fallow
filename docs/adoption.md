@@ -18,6 +18,9 @@ cargo fallow check --changed-since origin/main --fail-on-issues
 - The base is the fork point of `REF` and `HEAD`. `mutants --in-diff` uses the
   same rule. Committed, staged, unstaged and untracked changes all count.
 - The report has a finding only when the file of the finding changed.
+- `size --staged` and `check --staged` report the growth of each staged file,
+  even when its working file is equal to the base. With `--base`, `size` and
+  `check` do the same for each file that `HEAD` changed since the fork point.
 - A finding in a `Cargo.toml`, for example a `deps` finding, stays in the
   report when a file of its package changed. A file of the package is the
   manifest, or a file in the package folder that is not in a nested member.
@@ -35,9 +38,9 @@ cargo fallow check --changed-since origin/main --fail-on-issues
 - In the `dupes` summary, the counts of groups and families include only the
   groups in the report. The line, token and file counts are still for the
   whole workspace.
-- With `visibility --precise --fail-on-issues`, the run exits 2 when it leaves
-  a candidate undecided. This is also true when the candidate is outside the
-  scope.
+- With `visibility --precise --fail-on-issues`, the run exits 2 when the worker
+  fails or stops at a limit. This is also true when each candidate without a
+  decision is outside the scope.
 - A `check` run with the flag has no health score. Its `health` object has
   `scope: "changed"` and no penalties.
 - The run exits 2 for an unknown ref, a ref that starts with `-`, a shallow
@@ -134,27 +137,37 @@ cargo fallow check --baseline fallow-baseline.json --fail-on-issues
 ```
 
 - `--save-baseline <PATH>` writes the `id`, the `check` and the `rule` of
-  each finding to a JSON file. The run then exits 0. Commit the file.
+  each finding to a JSON file. The run then exits 0. Commit the file. The file
+  has no `parse-error` and no `stale-suppression` finding.
 - `--baseline <PATH>` removes each finding whose id is in the file. A removed
   finding does not count for a gate. A clone group of `dupes` has one entry,
   which is the `fingerprint` of the group and the place of each copy. After
   an edit inside a saved clone, the group still matches its entry. See
   [Clone groups in a baseline](structure.md#clone-groups-in-a-baseline).
-- The ids do not use line numbers, so an edit above a finding does not change
-  its id.
+- The entries match by id or by fingerprint, not by line number. Thus an edit
+  above a finding does not make its entry stale. One exception is an edited
+  clone outside each function, which matches by its lines.
 - The JSON report has a `baseline` field with `path`, `matched` and `stale`.
-  `matched` lists the entries that match a finding. `stale` lists the entries
+  `matched` is the number of entries that match a finding. `stale` lists the entries
   of the checks that ran that match no finding in the run. The human output
   has a `Baseline:` line.
 - The `stale-baseline` gate fails when an entry is stale. To enforce this
   gate, use `--fail-on-stale-baseline`. To remove the stale entries, save the
   baseline again.
-- A run with `--changed-since` does not look for stale entries, so the gate
-  is `skipped`. The same is true for a run with a flag that limits the
-  findings: `visibility --kind`, the `--mode`, `--min-tokens` and
-  `--min-lines` flags of `dupes`, the limit flags of `complexity`, and each
-  `size` run.
-- In a `check` run, only the entries of the checks that ran can be stale.
+- With `--changed-since`, the command skips the stale entry check and reports
+  `skipped`. Each `size` run also skips this check. These options have the
+  same effect.
+  - `dupes` with `--mode`, `--min-tokens`, `--min-lines`, `--production` or
+    `--no-production`
+  - `complexity` with a limit flag
+  - `check` with `--base` or `--staged`
+- A run judges a baseline entry only when it looks for the rule of that entry.
+  These entries are not stale:
+  - Entries of a check that did not run.
+  - `visibility` entries of a kind outside `--kind` or
+    `[workspace.metadata.fallow.visibility].kinds`.
+  - `size` entries in a `check` run without `--base` or `--staged`.
+  - `complexity-crap` entries in a run without `--coverage`.
 - You cannot use `--save-baseline` with `--changed-since` or with
   `--baseline`.
 - The run exits 2 when the file is missing, when it is not a baseline, or
@@ -168,9 +181,15 @@ The baseline file has `schema_version` 1, the `kind` of the command that
 saved it, `language: "rust"`, the key scheme in `identity` and the sorted
 `findings`.
 
+Use a regular UTF-8 file of at most 64 MiB for the baseline.
+
 `baseline = "<PATH>"` in `[workspace.metadata.fallow]` sets the baseline for
-each run without `--baseline`. The path is relative to the workspace root,
-and it must stay inside the root. When the file is missing, the run exits 2.
+each run without `--baseline`. The path is relative to the workspace root.
+Each symbolic link in the path must resolve inside that root. The check exits
+2 if the file is missing or a link leaves the workspace. `init --write`
+also checks the path before it changes the manifest.
+Use `--baseline <PATH>` for a file outside the workspace.
+
 A run with `--save-baseline` does not read this key. `--fail-on-stale-baseline`
 also works with the key. The path of the `--baseline` flag is relative to the
 current folder.
@@ -214,9 +233,13 @@ calls.
   the command stops with exit code 2.
 - A file that does not parse still counts for the `parse-error` gate after
   `--write`, because this gate includes each target root file.
-- `--ci github` prints a GitHub Actions workflow that runs `check` with the
-  cargo-fallow action. Before you use the workflow, pin each action to a
-  commit.
+- `--ci github` prints a GitHub Actions workflow that runs one single-pass
+  `check` step with `auto-changed-since: 'true'`. Pull requests check only
+  changed files, and pushes to `main` check the whole workspace. Before you use
+  the workflow, pin each action to a commit.
+- Run `cargo fallow doctor` to validate `[workspace.metadata.fallow]`, hook and
+  agent files, and to catch CI jobs or scripts that run multiple `cargo fallow`
+  analysis commands in sequence instead of one `cargo fallow check` pass.
 - With `--format json`, the output has `kind`, `version`, `tables`,
   `baseline`, `baseline_findings` and `written`. `tables` is the TOML text of
   the tables after `--write`, also in a run without `--write`.
@@ -248,10 +271,12 @@ comments:
 | `deps` | `deps` or a rule, for example `unused-dependency` | Above the entry in `Cargo.toml`, or a file comment in the manifest |
 | `files` | `files` or `unused-file` | A file comment in the unused file |
 | `visibility` | `visibility`, `dead-public`, `unnecessary-public` or `unnecessary-restricted-visibility` | Above the item |
-| `boundaries` | `boundaries` or the `rule` name of the configuration | Above the line of the violation |
+| `boundaries` | `boundaries` or the `rule` name of the configuration | Above the line of the violation. For a `use` item, above its attributes |
 | `size` | `size`, `grown-file` or `new-large-file` | A file comment in the file |
-| `complexity` | `complexity` | Above the function |
+| `complexity` | `complexity` or `complexity-crap` | Above the function |
 | `dupes` | `dupes` or `code-duplication` | Above the copy |
+
+With `--staged`, the `size` comment must be in the staged version of the file.
 
 A rule name can use `-` or `_`. Each command, and each section of `check`,
 has a `suppressed` field with the number of hidden findings.
@@ -266,8 +291,13 @@ A run does not report a comment as stale in these cases:
 
 - The run has a flag that limits the findings. These are the same flags as
   for stale baseline entries.
-- The comment is a `size` comment, and the run has no growth comparison. A
-  `check` run has no growth comparison for `size`.
+- The comment names a rule that the run does not look for:
+  - A `visibility` comment when `--kind` or
+    `[workspace.metadata.fallow.visibility].kinds` leaves out a kind.
+  - A comment for a kind that `--kind` or
+    `[workspace.metadata.fallow.visibility].kinds` leaves out.
+  - A `size` comment.
+  - A `complexity-crap` comment in a run without `--coverage`.
 - The comment is in a package that `deps` or `files` skipped, and the comment
   is for that check.
 - The run has `--changed-since` or `--package`, and the comment is outside

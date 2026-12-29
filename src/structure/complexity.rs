@@ -32,19 +32,17 @@ use ra_ap_syntax::ast::{self, BinaryOp, ElseBranch, HasLoopBody, HasName};
 use ra_ap_syntax::{AstNode, NodeOrToken, SyntaxKind, SyntaxNode};
 use serde::Serialize;
 
-use crate::error::CliError;
+use crate::console::printable;
 use crate::finding::{self as shared, Category, Draft, Impact, Location};
-use crate::gates::RustGateName as Gate;
-use crate::render::Progress;
+use crate::gates::count_gate;
+use crate::modules::matches_prefix;
+use crate::report::RustGateName as Gate;
 use crate::scope::Scope;
-use crate::section::{Section, to_value};
-use crate::structure::ComplexityArgs;
-use crate::structure::config::{self, CyclomaticPolicy, matches_prefix};
+use crate::section::{Checked, Detail, Facts, Section};
+use crate::structure::config::{self, CyclomaticPolicy};
 use crate::structure::crap::{self, Coverage, CoverageSource, CrapFields, Score};
-use crate::structure::report::{Action, Report, count_gate, gates_text, plural, shared_actions};
-use crate::structure::sarif;
-use crate::structure::source::{self, LineIndex, Loaded, Needs, Skipped, is_space_or_comment};
-use crate::workspace;
+use crate::structure::report::{Action, Report, plural, shared_actions};
+use crate::structure::source::{self, LineIndex, Loaded, Skipped, is_space_or_comment};
 
 /// The rule of each complexity finding.
 pub const RULE: &str = "complexity";
@@ -612,46 +610,6 @@ pub struct Summary {
     pub stale_files: Option<Vec<String>>,
 }
 
-pub fn run(args: &ComplexityArgs) -> Result<Section, CliError> {
-    let progress = Progress::new(args.common.quiet);
-    progress.step("Reading cargo metadata");
-    let workspace = workspace::load(
-        args.common.manifest_path.as_deref(),
-        &args.common.cargo.flags(),
-    )?;
-    let mut settings: config::Complexity = config::section(&workspace, "complexity")?;
-    if let Some(value) = args.max_cyclomatic {
-        settings.max_cyclomatic = value;
-    }
-    if let Some(value) = args.max_cognitive {
-        settings.max_cognitive = value;
-    }
-    settings.validate()?;
-    let lcov = crap::read(&args.coverage, &workspace)?;
-    progress.step("Measuring the complexity");
-    let loaded = source::load(
-        &workspace,
-        Needs {
-            functions: true,
-            tokens: None,
-        },
-    );
-    // A limit flag changes the findings, so a baseline entry can be stale
-    // with no change of the code.
-    let scope = Scope::load(&workspace, &args.common.scope)?
-        .narrowed(args.max_cyclomatic.is_some() || args.max_cognitive.is_some());
-    let coverage = lcov
-        .map(|lcov| crap::join(&lcov, &loaded, workspace.root.as_std_path()))
-        .transpose()?;
-    scope.annotate(section(
-        &loaded,
-        &settings,
-        args.fail_on_complexity,
-        &scope,
-        coverage.as_ref(),
-    )?)
-}
-
 /// Measures each function of `loaded`. `enforced` is true when a function over
 /// a limit fails the run. With `coverage`, each function also gets a CRAP
 /// score.
@@ -661,7 +619,7 @@ pub fn section(
     enforced: bool,
     scope: &Scope,
     coverage: Option<&Coverage>,
-) -> Result<Section, CliError> {
+) -> Checked<Report<Summary, Finding>> {
     let mut tally = Tally::default();
     for file in loaded
         .files
@@ -707,13 +665,33 @@ pub fn section(
     report
         .gate_outcomes
         .insert(Gate::HealthFindings, count_gate(counted, enforced));
-    Ok(Section {
-        human: human(&report),
-        json: to_value(&report)?,
-        sarif: sarif_log(&findings, &report),
-        findings,
-        gates: report.gate_outcomes,
-    })
+    let worst_cyclomatic = report
+        .findings
+        .iter()
+        .map(|finding| finding.cyclomatic)
+        .max();
+    let worst_cognitive = report
+        .findings
+        .iter()
+        .map(|finding| finding.cognitive)
+        .max();
+    let facts = Facts {
+        detail: Detail::Complexity {
+            crap_limit: report.summary.max_crap,
+            worst_cyclomatic,
+            worst_cognitive,
+        },
+        ..Facts::new(report.kind, report.total_issues)
+    };
+    let gates = report.gate_outcomes.clone();
+    Checked {
+        report,
+        section: Section {
+            findings,
+            facts,
+            gates,
+        },
+    }
 }
 
 /// The findings of `section`, with the counts of its summary.
@@ -961,7 +939,8 @@ fn standard_note(finding: &Finding) -> String {
         .map_or_else(String::new, |standard| format!(" (standard {standard})"))
 }
 
-fn human(report: &Report<Summary, Finding>) -> String {
+/// The human body of the `complexity` report without its gate block.
+pub fn human_body(report: &Report<Summary, Finding>) -> String {
     let summary = &report.summary;
     let mut text = format!(
         "cargo fallow complexity: {} {}, {} {}, limits cyclomatic {} and cognitive {}",
@@ -992,9 +971,9 @@ fn human(report: &Report<Summary, Finding>) -> String {
         let _ = writeln!(
             text,
             "  {}:{} {} cyclomatic {}{} cognitive {}{crap} ({}, {} lines)",
-            finding.path,
+            printable(&finding.path),
             finding.line,
-            finding.name,
+            printable(&finding.name),
             finding.cyclomatic,
             standard_note(finding),
             finding.cognitive,
@@ -1003,7 +982,12 @@ fn human(report: &Report<Summary, Finding>) -> String {
         );
     }
     for file in &summary.skipped_files {
-        let _ = writeln!(text, "  skipped {}: {}", file.path, file.reason);
+        let _ = writeln!(
+            text,
+            "  skipped {}: {}",
+            printable(&file.path),
+            printable(&file.reason)
+        );
     }
     if let Some(without) = summary
         .functions_without_coverage
@@ -1016,9 +1000,8 @@ fn human(report: &Report<Summary, Finding>) -> String {
         );
     }
     for path in summary.stale_files.iter().flatten() {
-        let _ = writeln!(text, "  stale coverage data: {path}");
+        let _ = writeln!(text, "  stale coverage data: {}", printable(path));
     }
-    text.push_str(&gates_text(&report.gate_outcomes));
     text
 }
 
@@ -1030,8 +1013,9 @@ const fn severity_label(severity: Severity) -> &'static str {
     }
 }
 
-fn sarif_log(findings: &[shared::Finding], report: &Report<Summary, Finding>) -> serde_json::Value {
-    let rules = BTreeMap::from([
+/// The SARIF rule descriptions of the `complexity` check.
+pub fn sarif_rules() -> BTreeMap<String, String> {
+    BTreeMap::from([
         (
             RULE.to_owned(),
             "A function is over the cyclomatic or the cognitive complexity limit.".to_owned(),
@@ -1041,8 +1025,7 @@ fn sarif_log(findings: &[shared::Finding], report: &Report<Summary, Finding>) ->
             "A function is at or over the CRAP limit: high complexity with low test coverage."
                 .to_owned(),
         ),
-    ]);
-    sarif::log(&rules, findings, &report.gate_outcomes)
+    ])
 }
 
 #[cfg(test)]

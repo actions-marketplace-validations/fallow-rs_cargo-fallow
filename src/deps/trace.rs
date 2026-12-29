@@ -8,13 +8,13 @@ use std::fs;
 use cargo_metadata::DependencyKind;
 use serde::Serialize;
 
+use super::analyze;
 use super::manifest::{self, Section, normalize_platform};
 use super::report::{Finding, SkippedPackage};
 use super::usage::{self, Context, Site};
-use super::{Options, analyze};
+use crate::console::printable;
 use crate::error::{CliError, ErrorCode};
-use crate::graph::{self, Graph, Production, crate_name};
-use crate::render;
+use crate::graph::{Graph, crate_name};
 use crate::workspace::{self, Workspace};
 
 /// The `kind` of the trace document.
@@ -23,6 +23,8 @@ pub const KIND: &str = "deps-trace";
 /// The trace of one dependency. The field order is the wire order.
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct DepsTrace {
+    /// The version of the shared report protocol.
+    pub protocol_version: u32,
     /// The version of the trace shape.
     pub schema_version: u32,
     /// The version of cargo-fallow.
@@ -103,20 +105,6 @@ pub struct TracedSite {
     /// The crate name in the code. For `macro-crate`, the name of the macro
     /// crate whose output uses the dependency.
     pub name: String,
-}
-
-/// Runs `deps --trace` and writes the trace.
-pub fn run(options: &Options, target: &str) -> Result<u8, CliError> {
-    crate::trace::check_format(options.format, "deps")?;
-    let progress = render::Progress::new(options.quiet);
-    progress.step("Resolving the workspace with cargo metadata");
-    let (workspace, metadata) =
-        workspace::load_resolved(options.manifest_path.as_deref(), &options.cargo_flags)?;
-    progress.step("Building the module graph");
-    let module_graph = graph::build(&workspace, &Production::default());
-    progress.step("Tracing the dependency");
-    let traced = trace(&workspace, &metadata, &module_graph, target)?;
-    crate::trace::write(options.format, &traced.human(), &traced)
 }
 
 /// Traces the dependency `target`: a key in Cargo.toml or a package name.
@@ -204,6 +192,7 @@ pub fn trace(
         (&a.manifest_path, a.line, a.rule).cmp(&(&b.manifest_path, b.line, b.rule))
     });
     Ok(DepsTrace {
+        protocol_version: crate::report::PROTOCOL_VERSION,
         schema_version: crate::trace::SCHEMA_VERSION,
         version: crate::report::TOOL_VERSION,
         kind: KIND,
@@ -270,15 +259,8 @@ fn declaration_of(
     };
     let platform = dependency.target.as_ref().map(ToString::to_string);
     // The check judges only a dependency that the resolve has.
-    let code_name =
-        analyze::resolved_packages(inputs.metadata, package, &dependency.name).map(|resolved| {
-            match &dependency.rename {
-                Some(rename) => crate_name(rename),
-                None => {
-                    analyze::lib_name(&resolved).unwrap_or_else(|| crate_name(&dependency.name))
-                }
-            }
-        });
+    let code_name = workspace::resolved_packages(inputs.metadata, package, dependency)
+        .map(|resolved| analyze::code_name(dependency, &resolved));
     let mut declaration = Declaration {
         manifest_path: manifest_path.to_owned(),
         line: line_of(entries, section, platform.as_deref(), key),
@@ -293,12 +275,10 @@ fn declaration_of(
     let Some(code_name) = code_name else {
         return (declaration, Vec::new());
     };
+    let used = inputs.usage.get(package.name.as_str());
     let mut names = vec![code_name.clone()];
-    names.extend(usage::macro_crates(&code_name));
-    let include = inputs
-        .usage
-        .get(package.name.as_str())
-        .is_some_and(|used| used.can_generate(&code_name));
+    names.extend(used.map_or_default(|used| used.macro_crates(&code_name)));
+    let include = used.is_some_and(|used| used.can_generate(&code_name));
     let sites = usage::sites(inputs.module_graph, &package.name, &names, include);
     // A build entry serves the build script. Another entry serves the other
     // parts.
@@ -349,7 +329,11 @@ impl DepsTrace {
     /// The trace as text for a person.
     pub fn human(&self) -> String {
         let mut text = String::new();
-        let _ = writeln!(text, "cargo fallow deps --trace {}", self.package_name);
+        let _ = writeln!(
+            text,
+            "cargo fallow deps --trace {}",
+            printable(&self.package_name)
+        );
         let _ = writeln!(text, "\ndeclarations:");
         for entry in &self.declarations {
             let owner = entry
@@ -359,11 +343,11 @@ impl DepsTrace {
             let _ = writeln!(
                 text,
                 "  {}:{} [{}] `{}` in {}{}",
-                entry.manifest_path,
+                printable(&entry.manifest_path),
                 crate::trace::line_text(entry.line),
-                entry.section,
-                entry.key,
-                owner,
+                printable(entry.section),
+                printable(&entry.key),
+                printable(&owner),
                 if entry.optional { " (optional)" } else { "" }
             );
         }
@@ -375,18 +359,19 @@ impl DepsTrace {
             let _ = writeln!(
                 text,
                 "  {}:{} {} in {} of `{}`",
-                site.file,
+                printable(&site.file),
                 crate::trace::line_text(site.line),
                 site.via,
                 site.context,
-                site.package
+                printable(&site.package)
             );
         }
         for skipped in &self.skipped {
             let _ = writeln!(
                 text,
                 "\nthe check does not judge `{}`: {}",
-                skipped.package, skipped.reason
+                printable(&skipped.package),
+                printable(&skipped.reason)
             );
         }
         if !self.findings.is_empty() {
@@ -395,7 +380,7 @@ impl DepsTrace {
                 let _ = writeln!(
                     text,
                     "  {}:{} {}",
-                    finding.manifest_path,
+                    printable(&finding.manifest_path),
                     crate::trace::line_text(finding.line),
                     finding.rule.as_str()
                 );

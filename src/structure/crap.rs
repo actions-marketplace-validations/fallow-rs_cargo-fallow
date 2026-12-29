@@ -13,21 +13,22 @@
 //! coverage map of `mutants`, which keeps other data for each test.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use clap::Args;
 use serde::Serialize;
 
+use crate::console;
 use crate::error::{CliError, ErrorCode};
-use crate::render;
 use crate::structure::complexity::Function;
 use crate::structure::config::CyclomaticPolicy;
 use crate::structure::source::{File, Loaded};
 use crate::workspace::Workspace;
 
+const MAX_LCOV_BYTES: u64 = 512 * 1024 * 1024;
+
 /// The rule of a function at or over the CRAP limit.
-pub const RULE: &str = "complexity-crap";
+pub const RULE: &str = crate::registry::CRAP_RULE;
 
 /// The flags that read an LCOV file.
 #[derive(Debug, Clone, Default, Args)]
@@ -108,7 +109,7 @@ pub fn read(args: &CoverageArgs, workspace: &Workspace) -> Result<Option<Lcov>, 
     let Some(path) = &args.path else {
         return Ok(None);
     };
-    let text = fs::read_to_string(path).map_err(|err| {
+    let text = crate::fsio::read_bounded(path, MAX_LCOV_BYTES).map_err(|err| {
         CliError::new(
             ErrorCode::InvalidArgument,
             format!("cannot read the coverage file `{}`: {err}", path.display()),
@@ -236,7 +237,7 @@ pub fn join(lcov: &Lcov, loaded: &Loaded, root: &Path) -> Result<Coverage, CliEr
     // The warnings come after the match check. With no match, each path is
     // wrong, so a stale warning would mislead.
     for (path, reason) in &stale {
-        render::warn(&format!("the coverage data of `{path}` {reason}"));
+        console::warn(&format!("the coverage data of `{path}` {reason}"));
     }
     Ok(Coverage {
         files: lcov.files.clone(),
@@ -388,6 +389,7 @@ mod tests {
     fn a_one_line_closure_does_not_take_the_line_of_its_parent() {
         let file = file("fn outer(v: &[u8]) -> usize { v.iter().filter(|x| **x > 0).count() }\n");
         let scores = coverage(&[(1, 2)]).scores(&file, CyclomaticPolicy::Standard);
+        assert_eq!(scores.len(), 2, "{scores:?}");
         assert!(
             scores
                 .iter()

@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 
 use crate::mutation::probe::{Probe, Row, system_probe};
 use crate::mutation::process::{
-    descendants, kill_tree, list_commands, new_command, processes_from, processes_under, signal,
+    descendants, kill_tree, list_commands, new_command, processes_from_any, processes_under, signal,
 };
 
 /// The default limit for one test process: 4 GiB.
@@ -145,6 +145,8 @@ impl fmt::Display for KillReason {
     }
 }
 
+impl std::error::Error for KillReason {}
+
 /// One watched tree in a check.
 #[derive(Debug, Clone)]
 struct Tree {
@@ -213,15 +215,18 @@ struct Registry {
     entries: BTreeMap<u64, Entry>,
     kills: u32,
     /// The processes that the RSS thread stopped. The decision thread resumes the
-    /// ones that it does not kill.
+    /// ones that it does not kill. The lock stays held from the change of this
+    /// list to the end of the signal. So the order of the signals is the order of
+    /// the changes.
     stopped: BTreeSet<u32>,
     /// The RSS of each process with a small footprint at its last check. The RSS
     /// thread stops such a process again only after more growth.
     cleared: BTreeMap<u32, u64>,
     /// The file for the watchdog. It holds the root of each tree.
     roots_file: Option<PathBuf>,
-    /// The folder of the run.
-    run_folder: Option<PathBuf>,
+    /// The folders of the run. Processes started from these folders with no
+    /// watched parent are swept as orphans.
+    run_folders: Vec<PathBuf>,
 }
 
 impl Registry {
@@ -353,12 +358,15 @@ impl Guard {
 
     /// Starts the watchdog process. `exe` is this program, and `roots` is a new
     /// file for the list of roots. `folder` is the folder of the run. The watchdog
-    /// removes it when `remove` is true and the parent dies.
+    /// removes it when `remove` is true and the parent dies. `extra_sweep` is an
+    /// external target cache folder whose processes are also swept, but the
+    /// watchdog never removes it.
     pub fn start_watchdog(
         &mut self,
         exe: &Path,
         roots: PathBuf,
         folder: &Path,
+        extra_sweep: Option<&Path>,
         remove: bool,
     ) -> io::Result<()> {
         fs::write(&roots, "")?;
@@ -371,6 +379,9 @@ impl Guard {
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        if let Some(extra) = extra_sweep {
+            command.arg("--sweep-only").arg(extra);
+        }
         if remove {
             command.arg("--remove");
         }
@@ -409,7 +420,13 @@ impl Guard {
     /// Sets the folder of the run. A process that runs from this folder and has no
     /// watched parent is an orphan of a test.
     pub fn set_run_folder(&self, folder: &Path) {
-        self.shared.lock().run_folder = Some(folder.to_path_buf());
+        self.shared.lock().run_folders = vec![folder.to_path_buf()];
+    }
+
+    /// Adds another folder whose processes are swept as orphans, such as an
+    /// external target cache.
+    pub fn add_run_folder(&self, folder: &Path) {
+        self.shared.lock().run_folders.push(folder.to_path_buf());
     }
 
     /// Kills each orphan of a test. A test can leave a child that runs on after the
@@ -441,6 +458,8 @@ impl Drop for Guard {
             // A panic of the thread has no more effect here.
             let _ = thread.join();
         }
+        // No tick comes after the end of the threads, so this is the last resume.
+        resume_stopped(&self.shared);
         let roots_file = {
             let mut registry = self.shared.lock();
             registry.entries.clear();
@@ -508,15 +527,24 @@ fn rss_of(rows: &[Row], pid: u32) -> u64 {
 }
 
 fn sweep_orphans(shared: &Shared, probe: Option<&dyn Probe>) {
-    let Some(folder) = shared.lock().run_folder.clone() else {
+    let folders = shared.lock().run_folders.clone();
+    if folders.is_empty() {
         return;
-    };
+    }
     let roots = || -> Vec<u32> { shared.lock().entries.values().map(|e| e.root).collect() };
+    let fallback = || {
+        let table = list_commands();
+        let active_roots = roots();
+        let mut orphans = Vec::new();
+        for folder in &folders {
+            orphans.extend(processes_under(&table, folder, &active_roots));
+        }
+        signal("-KILL", &orphans);
+    };
     // The search and the table come first. A tree that starts later has no
     // process in them. A failed search reads the command line of each process.
-    let Some(found) = processes_from(&folder) else {
-        let table = list_commands();
-        signal("-KILL", &processes_under(&table, &folder, &roots()));
+    let Some(found) = processes_from_any(&folders) else {
+        fallback();
         return;
     };
     if found.is_empty() {
@@ -525,13 +553,12 @@ fn sweep_orphans(shared: &Shared, probe: Option<&dyn Probe>) {
     // The table of the parents comes after the search, so it holds each process
     // that the search found.
     let Some(rows) = probe.and_then(|probe| probe.table().ok()) else {
-        let table = list_commands();
-        signal("-KILL", &processes_under(&table, &folder, &roots()));
+        fallback();
         return;
     };
-    let roots = roots();
-    let mut held = roots.clone();
-    for root in &roots {
+    let active_roots = roots();
+    let mut held = active_roots.clone();
+    for root in &active_roots {
         held.extend(descendants(&rows, *root));
     }
     let me = std::process::id();
@@ -589,11 +616,7 @@ fn rss_check(
     let rows = shared.keep_table(rows);
     *blind = 0;
     let trees = trees_of(&rows, roots);
-    let (candidate, to_stop) = rss_decision(shared, &trees, &rows, free, limits);
-    if !to_stop.is_empty() {
-        signal("-STOP", &to_stop);
-    }
-    if candidate {
+    if rss_decision(shared, &trees, &rows, free, limits) {
         CANDIDATE_RSS_TICK
     } else {
         RSS_TICK
@@ -615,14 +638,24 @@ fn table_needed(
         || !shared.lock().stopped.is_empty()
 }
 
-/// Returns true when a test process is a candidate, and the processes to stop.
+/// Stops each test process over the limit, and the largest process when the free
+/// memory is low. Returns true when a test process is a candidate. A tree that ended
+/// after the read of the table gets no signal.
 fn rss_decision(
     shared: &Shared,
     trees: &[Tree],
     rows: &[Row],
     free: Option<u32>,
     limits: Limits,
-) -> (bool, Vec<u32>) {
+) -> bool {
+    let mut registry = shared.lock();
+    let trees: Vec<&Tree> = trees
+        .iter()
+        .filter(|tree| {
+            let entry = registry.entries.get(&tree.ticket);
+            entry.is_some_and(|entry| entry.reason.is_none())
+        })
+        .collect();
     let test_pids = || {
         trees
             .iter()
@@ -630,7 +663,6 @@ fn rss_decision(
             .flat_map(|tree| tree.pids.iter().copied())
     };
     let candidate = test_pids().any(|pid| rss_of(rows, pid) >= limits.candidate_kib());
-    let mut registry = shared.lock();
     let margin = limits.process_kib / 4;
     let mut to_stop: Vec<u32> = test_pids()
         .filter(|&pid| rss_of(rows, pid) > limits.process_kib)
@@ -652,8 +684,9 @@ fn rss_decision(
     to_stop.sort_unstable();
     to_stop.dedup();
     registry.stopped.extend(to_stop.iter().copied());
+    signal("-STOP", &to_stop);
     drop(registry);
-    (candidate, to_stop)
+    candidate
 }
 
 fn decision_loop(shared: &Shared, probe: &dyn Probe, limits: Limits) {
@@ -773,14 +806,12 @@ fn note_cleared(shared: &Shared, rows: &[Row]) {
 /// to it changes nothing.
 fn resume_stopped(shared: &Shared) {
     let mut registry = shared.lock();
-    let stopped = std::mem::take(&mut registry.stopped);
+    let stopped: Vec<u32> = std::mem::take(&mut registry.stopped).into_iter().collect();
     if registry.entries.is_empty() {
         registry.cleared.clear();
     }
+    signal("-CONT", &stopped);
     drop(registry);
-    if !stopped.is_empty() {
-        signal("-CONT", &stopped.into_iter().collect::<Vec<u32>>());
-    }
 }
 
 /// The roots of a snapshot that are still watched.
@@ -809,10 +840,10 @@ fn kill(shared: &Shared, ticket: u64, reason: KillReason) {
 
 /// The hidden `mutation-watchdog` command. It waits until the pipe on stdin
 /// closes: that is the end of the parent, in any way. Then it kills each tree
-/// that the file lists and each process that runs from the folder of the run, and it
-/// removes that folder when `remove` is true. The parent can end through a signal,
-/// so it cannot do this work itself. The folder can hold many GiB.
-pub fn run_watchdog(roots: &Path, sweep: Option<&Path>, remove: bool) {
+/// that the file lists and each process that runs from the folders of the run,
+/// and it removes `sweep` when `remove` is true. It never removes `extra_sweep`.
+/// The parent can end through a signal, so it cannot do this work itself.
+pub fn run_watchdog(roots: &Path, sweep: Option<&Path>, extra_sweep: Option<&Path>, remove: bool) {
     let mut sink = Vec::new();
     // Each result of the read means that the parent is gone or that the pipe is
     // broken. Both end the wait.
@@ -822,15 +853,38 @@ pub fn run_watchdog(roots: &Path, sweep: Option<&Path>, remove: bool) {
             kill_tree(root);
         }
     }
-    let Some(folder) = sweep else {
+    if sweep.is_none() && extra_sweep.is_none() {
         return;
-    };
+    }
     let table = list_commands();
-    signal("-KILL", &processes_under(&table, folder, &[]));
-    if remove {
+    if let Some(folder) = sweep {
+        signal("-KILL", &processes_under(&table, folder, &[]));
+    }
+    if let Some(folder) = extra_sweep {
+        sweep_target_cache(&table, folder);
+    }
+    if remove && let Some(folder) = sweep {
         // A failed removal only leaves files in the temporary directory of the system.
         let _ = fs::remove_dir_all(folder);
     }
+}
+
+/// Sweeps processes running from a shared target cache only when no other run
+/// currently holds the cache lock.
+fn sweep_target_cache(table: &[crate::mutation::process::CommandRow], folder: &Path) {
+    let lock_path = folder.join(crate::mutation::target_cache::LOCK_FILE);
+    let lock_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .ok();
+    if let Some(file) = &lock_file
+        && file.try_lock().is_err()
+    {
+        return;
+    }
+    signal("-KILL", &processes_under(table, folder, &[]));
+    drop(lock_file);
 }
 
 #[cfg(test)]
@@ -1128,10 +1182,10 @@ mod tests {
         let Ok(mut orphan) = new_command(&program).arg("47.3129").spawn() else {
             panic!("the copy starts");
         };
-        let Ok(mut holder) = new_command("sh").args(["-c", "sleep 30"]).spawn() else {
+        let Ok(mut holder) = new_command("sleep").arg("30").spawn() else {
             let _ = orphan.kill();
             let _ = orphan.wait();
-            panic!("sh must start");
+            panic!("sleep must start");
         };
         let guard = Guard::with_probe(LIMITS, FakeProbe::new(0, Ok(0), 80));
         guard.set_run_folder(&folder);
@@ -1338,6 +1392,116 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
         assert_eq!(reason, Some(KillReason::Blind));
+    }
+
+    /// The state of a process in `ps`. `T` is a stopped process.
+    #[cfg(unix)]
+    fn state_of(pid: u32) -> String {
+        let Ok(output) = new_command("ps")
+            .args(["-o", "state=", "-p", &pid.to_string()])
+            .output()
+        else {
+            panic!("ps must start");
+        };
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+
+    /// The resume can come directly after the entry in the list of the stopped
+    /// processes. The stop must then be the first signal, else the process stays
+    /// stopped.
+    #[cfg(unix)]
+    #[test]
+    fn a_resume_after_the_entry_in_the_list_comes_after_the_stop() {
+        const ROUNDS: u32 = 20;
+        let Ok(mut child) = new_command("sleep").arg("60").spawn() else {
+            panic!("sleep must start");
+        };
+        let pid = child.id();
+        let row = Row {
+            pid,
+            ppid: 1,
+            rss_kib: OVER,
+        };
+        let probe = FakeProbe::with_rows(OVER, Ok(1), 80, vec![row]);
+        let guard = Guard::disabled();
+        let watch = guard.watch(pid, Scope::Tests);
+        let roots = current_roots(&guard.shared);
+        let mut listed = 0;
+        let mut left_stopped = 0;
+        for _ in 0..ROUNDS {
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    let mut blind = 0;
+                    let _ = rss_check(&guard.shared, probe.as_ref(), &roots, LIMITS, &mut blind);
+                });
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_secs(5) {
+                    if !guard.shared.lock().stopped.is_empty() {
+                        listed += 1;
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+                resume_stopped(&guard.shared);
+            });
+            if state_of(pid).starts_with('T') {
+                left_stopped += 1;
+                signal("-CONT", &[pid]);
+            }
+        }
+        let _ = watch.finish();
+        let _ = child.kill();
+        let _ = child.wait();
+        // `listed` is the control: the RSS check found the process in each round.
+        assert_eq!((listed, left_stopped), (ROUNDS, 0));
+    }
+
+    /// A tool that a test starts can run on after the test. The threads end before
+    /// their next tick, so the end of the guard does the last resume.
+    #[cfg(unix)]
+    #[test]
+    fn the_end_of_the_guard_resumes_a_stopped_process() {
+        let Ok(mut child) = new_command("sleep").arg("60").spawn() else {
+            panic!("sleep must start");
+        };
+        let pid = child.id();
+        let guard = Guard::disabled();
+        guard.shared.lock().stopped.insert(pid);
+        signal("-STOP", &[pid]);
+        let start = Instant::now();
+        let mut before = state_of(pid);
+        while !before.starts_with('T') && start.elapsed() < Duration::from_secs(2) {
+            thread::sleep(Duration::from_millis(5));
+            before = state_of(pid);
+        }
+        drop(guard);
+        let after = state_of(pid);
+        let _ = child.kill();
+        let _ = child.wait();
+        // `before` is the control: the signal stopped the process.
+        assert!(before.starts_with('T'), "{before}");
+        assert!(!after.starts_with('T'), "{after}");
+    }
+
+    /// The read of the process table takes time, so a tree can end before the stop.
+    #[cfg(unix)]
+    #[test]
+    fn a_tree_that_ended_gets_no_stop() {
+        // No system gives a process an id that is this large.
+        let ended = i32::MAX.unsigned_abs();
+        let row = Row {
+            pid: ended,
+            ppid: 1,
+            rss_kib: OVER,
+        };
+        let probe = FakeProbe::with_rows(OVER, Ok(1), 80, vec![row]);
+        let guard = Guard::disabled();
+        let watch = guard.watch(ended, Scope::Tests);
+        let roots = current_roots(&guard.shared);
+        let _ = watch.finish();
+        let mut blind = 0;
+        let _ = rss_check(&guard.shared, probe.as_ref(), &roots, LIMITS, &mut blind);
+        assert!(guard.shared.lock().stopped.is_empty());
     }
 
     /// A large file mapping counts in RSS and not in the footprint. RSS stops the

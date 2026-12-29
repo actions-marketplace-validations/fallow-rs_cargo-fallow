@@ -55,10 +55,12 @@ compile the workspace first.
 | Which `.rs` files does no target compile? | [`.rs` files outside the module tree of each target](docs/unused-files.md) | `cargo fallow files` |
 | What is copied? | [Clone groups](docs/structure.md) on normalized token streams, in four modes from `strict` to `semantic` | `cargo fallow dupes` |
 | Where is the code hard to change? | [Functions over the cyclomatic or the cognitive limit](docs/structure.md), a [CRAP score from LCOV coverage](docs/structure.md#crap-score), and a [0 to 100 health score](docs/check.md#health-score) | `cargo fallow complexity` |
-| Do crates and modules follow your dependency rules? | [Crate, module, source, item and glob re-export rules](docs/structure.md#item-rules-and-glob-re-export-rules) in `Cargo.toml` | `cargo fallow boundaries` |
+| Do crates and modules follow your dependency rules? | [Crate, module, source, item, glob re-export and `cfg` rules](docs/structure.md#item-rules-and-glob-re-export-rules) in `Cargo.toml` | `cargo fallow boundaries` |
 | Do large files grow? | [Line limits for files and functions](docs/structure.md), and a growth gate against a base ref | `cargo fallow size` |
 | Which public API does a change remove? | [Added, removed and changed items of each published library](docs/api.md) against a base ref | `cargo fallow api --base <REF>` |
 | Do the tests detect a code change? | [Mutation testing](docs/mutation-testing.md) with test selection from a coverage map (opt-in, runs the tests) | `cargo fallow mutants` |
+| Which tests can a change affect? | [A map from each function to the tests that run it](docs/test-selection.md), and a nextest filter for the changes since the map (opt-in, runs the tests) | `cargo fallow tests select` |
+| Which tests have empty bodies, missing assertions, discarded results, or zero production reach? | [Graph-decidable test-integrity rules](docs/test-integrity.md) (opt-in preview) | `cargo fallow check --preview` |
 
 `cargo fallow check` runs all the static checks and writes one report with a
 health score. It reads `cargo metadata` one time and parses each file one time
@@ -101,6 +103,7 @@ cargo fallow check --changed-since origin/main       # only the findings in chan
 cargo fallow check -p my-core --only deps,visibility # one member, two checks
 cargo fallow fix --dry-run                           # show the edits, then run `fix --yes`
 cargo fallow explain unused-dependency               # the meaning and the fix of a rule
+cargo fallow doctor                                  # check setup and sequential CI calls
 ```
 
 The report shows the health score first, then the findings of each check, and
@@ -133,7 +136,8 @@ Gates:
 ```
 
 Each report lists the gates. A failed gate changes the exit code only when
-you add `--fail-on-issues`. All commands use the same exit codes:
+you enforce it. `--fail-on-issues` enforces most gates, and some gates have
+their own flag. All commands use the same exit codes:
 
 | Exit code | Meaning |
 |---|---|
@@ -263,23 +267,25 @@ Survived (2)
   change. cargo-fallow kills a test process above 4096 MiB (`--memory-limit`
   sets another limit). If `cargo fallow` dies, a watchdog kills the tests.
 - Each result goes to a journal. When a run stops early, the next run with the
-  same source and options reads the journal and tests only the other mutants.
+  same source and options reads the journal and runs the package tests only for
+  the other mutants.
 
 [Mutation testing](docs/mutation-testing.md) describes the tiers, each status,
 the test selection and the limits.
 
 ## What cargo-fallow guarantees
 
-- If the source does not change, the report does not change. Finding ids do
-  not use line numbers, so an edit above a finding keeps its id.
+- If the source does not change, the report does not change. Most finding ids
+  do not use line numbers, so an edit above such a finding keeps its id. The id
+  of a `code-duplication` or a `stale-suppression` finding uses its line.
 - When cargo-fallow cannot tell from the syntax if code uses an item, it
   counts the item as used. Examples are a method call on an unknown type, a
   name in macro tokens, and an `include!` from `OUT_DIR`.
-- A `check` run does not change `Cargo.lock`, also when `deps` resolves the
-  dependencies.
+- `check` restores `Cargo.lock` after it resolves dependencies. If the file
+  system prevents the restore, [the command reports an error](docs/dependencies.md).
 - cargo-fallow parses each file on a thread with a stack sized for that file,
-  so a deeply nested file cannot crash the run. A file that does not parse
-  fails the `parse-error` gate.
+  so a deeply nested file cannot crash the run. A target root file that does
+  not parse fails the `parse-error` gate.
 - Each JSON document matches the [JSON Schema](docs/output-schema.json). A test
   in CI fails when a report and the schema differ.
 - cargo-fallow computes finding ids and the health score the same way as
@@ -287,17 +293,24 @@ the test selection and the limits.
 
 ## With scripts and coding agents
 
-In a script or a coding agent, add `--format json --quiet`. `--quiet` hides
-only the progress lines on stderr. The format sets the report on stdout. Each
-command then writes one JSON document to stdout:
+In a script or a coding agent, add `--format json`. The command then writes one
+JSON document to stdout. Also add `--quiet` to a command that has the flag, for
+example `check`. It hides only the progress lines on stderr. `init --ci github`
+always prints YAML. In the JSON document:
 
-- `kind` is the name of the command, and `schema_version` is the version of
-  the document shape.
-- Each finding has `id`, `check`, `rule`, `severity`, `location` and an
-  `actions[]` array. When `auto_fixable` is `true`, `cargo fallow fix` can
-  apply the action.
+- `kind` is the name of the document, and `schema_version` is the version of
+  the document shape. `explain` and the error document have no `kind`.
+- `protocol_version`, `schema_version` and `type_aware` are in each report.
+  `type_aware.enabled` is true only when `visibility --precise` used
+  rust-analyzer.
+- Each finding of `check` has `id`, `check`, `rule`, `severity`, `location` and
+  an `actions[]` array. A single command has its own finding fields.
+  `cargo fallow fix` considers only actions with `auto_fixable: true`.
 - With `--explain`, the document has a `_meta.rules` object. It gives the
   meaning and the fix of each rule that has a finding.
+- `cargo fallow doctor` checks `[workspace.metadata.fallow]`, hook and agent
+  setup, and CI workflows or scripts that run multiple `cargo fallow` analysis
+  commands in sequence instead of one `cargo fallow check` pass.
 - `cargo fallow schema` prints the JSON Schema of each document.
 
 For grep, use `--format compact`. It writes one `path:line:col: rule: message`
@@ -340,6 +353,7 @@ skill against `cargo fallow --help`.
 | [Structure checks](docs/structure.md) | `boundaries`, `size`, `complexity` and `dupes` |
 | [API changes](docs/api.md) | `api --base <REF>` |
 | [Mutation testing](docs/mutation-testing.md) | `mutants`: tiers, status, test selection and safety |
+| [Test selection](docs/test-selection.md) | `tests map` and `tests select`: run only the tests that a change can affect |
 | [Trace](docs/trace.md) | `--trace` of `visibility`, `deps` and `dupes`, to see why a check reports one item or does not |
 | [Output formats](docs/output.md) | Each format, the JSON Schema, `explain` and the exit codes |
 | [Hooks](docs/hooks.md) | The agent gate of Claude Code and Codex, and the git pre-commit hook |

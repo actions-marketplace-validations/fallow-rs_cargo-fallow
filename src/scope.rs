@@ -7,21 +7,19 @@
 //! an earlier run.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 use clap::Args;
 use serde_json::Value;
 
 use crate::baseline::{self, Entry, Loaded, Recorder};
-use crate::diff::{ChangedFiles, member_dirs, owner};
+use crate::diff::{ChangedFiles, CommittedFiles, member_dirs, owner};
 use crate::error::{CliError, ErrorCode};
 use crate::finding::Finding;
-use crate::gates::RustGateName;
-use crate::render;
-use crate::rules::{Level, Rules};
-use crate::section::{Section, to_value};
-use crate::suppress::Registry;
-use crate::workspace::Workspace;
+use crate::rules::Rules;
+use crate::section::{Detail, Facts, Section};
+use crate::suppress::{Registry, Stale};
+use crate::workspace::{Workspace, text_map};
 
 /// The flag that scopes a run to the changed files.
 pub const CHANGED_SINCE_FLAG: &str = "--changed-since";
@@ -118,28 +116,14 @@ impl Packages {
     }
 }
 
-/// The line of the human output that names the packages.
-pub fn packages_line(packages: &Packages) -> String {
-    format!(
-        "Scope: {} {}\n",
-        if packages.names.len() == 1 {
-            "package"
-        } else {
-            "packages"
-        },
-        packages.names.join(", ")
-    )
-}
-
 /// The key of the baseline file in `[workspace.metadata.fallow]`.
 const BASELINE_KEY: &str = "baseline";
 
-/// The baseline file of the run: `--baseline`, else the `baseline` key of
-/// `[workspace.metadata.fallow]`, relative to the workspace root. A run with
-/// `--save-baseline` reads no baseline from the configuration.
-fn baseline_path(workspace: &Workspace, args: &ScopeArgs) -> Result<Option<PathBuf>, CliError> {
+/// Loads the explicit baseline or the baseline from the workspace root.
+/// A run with `--save-baseline` ignores the configuration key.
+fn load_baseline(workspace: &Workspace, args: &ScopeArgs) -> Result<Option<Loaded>, CliError> {
     if args.baseline.is_some() || args.save_baseline.is_some() {
-        return Ok(args.baseline.clone());
+        return args.baseline.as_deref().map(Loaded::read).transpose();
     }
     let Some(value) = workspace
         .metadata
@@ -155,65 +139,53 @@ fn baseline_path(workspace: &Workspace, args: &ScopeArgs) -> Result<Option<PathB
         )
         .with_help("Set `baseline = \"fallow-baseline.json\"`, a path from the workspace root."));
     };
-    check_baseline_key(path)?;
-    let full = workspace.root.as_std_path().join(path);
-    if !full.is_file() {
-        return Err(CliError::new(
-            crate::error::ErrorCode::InvalidConfig,
-            format!("the baseline `{path}` of `[workspace.metadata.fallow]` does not exist"),
+    let full = resolve_baseline_key(workspace.root.as_std_path(), path)?;
+    Loaded::read_as(&full, Some(path)).map(Some)
+}
+
+/// Resolves each existing component of the manifest path inside the workspace.
+/// A missing suffix is valid because `init` can create the baseline.
+pub fn resolve_baseline_key(root: &Path, path: &str) -> Result<PathBuf, CliError> {
+    let invalid = || {
+        CliError::new(
+            ErrorCode::InvalidConfig,
+            format!(
+                "the baseline `{path}` of `[workspace.metadata.fallow]` leaves the workspace root"
+            ),
         )
-        .with_help(format!(
-            "Run `cargo fallow check --save-baseline {path}`, or remove the `baseline` key."
-        )));
+        .with_help(
+            "Use a path inside the workspace with no `..` part. \
+             Use `--baseline <PATH>` for a file outside the workspace.",
+        )
+    };
+    let relative = Path::new(path);
+    if !relative
+        .components()
+        .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
+    {
+        return Err(invalid());
     }
-    Ok(Some(full))
-}
-
-/// Checks that the `baseline` key is a path in the workspace root: relative,
-/// with no `..` part.
-pub fn check_baseline_key(path: &str) -> Result<(), CliError> {
-    let relative = std::path::Path::new(path);
-    let inside = relative.is_relative()
-        && relative.components().all(|part| {
-            matches!(
-                part,
-                std::path::Component::Normal(_) | std::path::Component::CurDir
-            )
-        });
-    if inside {
-        return Ok(());
+    let root = root.canonicalize().map_err(|_| invalid())?;
+    let mut resolved = root.clone();
+    let mut parts = relative.components();
+    while let Some(part) = parts.next() {
+        resolved.push(part);
+        match resolved.symlink_metadata() {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                resolved.extend(parts);
+                break;
+            }
+            Err(_) => return Err(invalid()),
+            Ok(_) => {
+                // A dangling link exists, but it has no safe destination.
+                resolved = resolved.canonicalize().map_err(|_| invalid())?;
+                if !resolved.starts_with(&root) {
+                    return Err(invalid());
+                }
+            }
+        }
     }
-    Err(CliError::new(
-        crate::error::ErrorCode::InvalidConfig,
-        format!("the baseline `{path}` of `[workspace.metadata.fallow]` leaves the workspace root"),
-    )
-    .with_help("Use a path from the workspace root, with no `..` part."))
-}
-
-/// The line of the human output that names the changed files.
-pub fn changed_line(changed: &ChangedFiles) -> String {
-    let count = changed.files.len();
-    let base: String = changed.base.chars().take(12).collect();
-    format!(
-        "Scope: {count} {} changed since `{}` (fork point {base})\n",
-        if count == 1 { "file" } else { "files" },
-        changed.reference,
-    )
-}
-
-/// The line of the human output that names the baseline.
-pub fn baseline_line(summary: &baseline::Summary) -> String {
-    format!(
-        "Baseline: `{}`, {} {} left out, {} stale\n",
-        summary.path,
-        summary.matched,
-        if summary.matched == 1 {
-            "finding"
-        } else {
-            "findings"
-        },
-        summary.stale.len(),
-    )
+    Ok(resolved)
 }
 
 /// The findings that a run keeps.
@@ -230,9 +202,11 @@ pub struct Scope {
     /// True when a stale baseline entry fails the run.
     fail_on_stale: bool,
     /// True when a flag of the command narrows the findings, for example
-    /// `visibility --kind`. A baseline entry then can be stale with no change
+    /// `dupes --mode`. A baseline entry then can be stale with no change
     /// of the code, so the run does not judge stale entries.
     narrowed: bool,
+    /// The visibility kinds that the run looks for. Empty means each kind.
+    visibility_kinds: Vec<&'static str>,
     /// True when the JSON report gets `_meta` with the rules of its findings.
     explain: bool,
     /// The suppression comments of the workspace.
@@ -247,25 +221,13 @@ pub struct Scope {
 }
 
 impl Scope {
-    /// The scope of `fix`: the members of `--package`, the rules table and
-    /// the suppression comments. A baseline does not hide an edit, because
-    /// `fix` must change the old findings too.
-    pub fn for_fix(workspace: &Workspace, packages: &[String]) -> Result<Self, CliError> {
-        let args = ScopeArgs {
-            packages: packages.to_vec(),
-            ..ScopeArgs::default()
-        };
-        Self::read(workspace, &args, false)
-    }
-
-    /// The scope of the flags.
-    pub fn load(workspace: &Workspace, args: &ScopeArgs) -> Result<Self, CliError> {
-        Self::read(workspace, args, true)
-    }
-
     /// The scope of the flags. `baselines` is false when the run reads no
     /// baseline.
-    fn read(workspace: &Workspace, args: &ScopeArgs, baselines: bool) -> Result<Self, CliError> {
+    pub fn load(
+        workspace: &Workspace,
+        args: &ScopeArgs,
+        baselines: bool,
+    ) -> Result<Self, CliError> {
         Ok(Self {
             changed: args
                 .changed_since
@@ -278,12 +240,12 @@ impl Scope {
                 Some(Packages::new(workspace, &args.packages)?)
             },
             baseline: {
-                let path = if baselines {
-                    baseline_path(workspace, args)?
+                let loaded = if baselines {
+                    load_baseline(workspace, args)?
                 } else {
                     None
                 };
-                if args.fail_on_stale_baseline && path.is_none() {
+                if args.fail_on_stale_baseline && loaded.is_none() {
                     return Err(CliError::new(
                         crate::error::ErrorCode::InvalidArgument,
                         "`--fail-on-stale-baseline` needs a baseline",
@@ -292,26 +254,23 @@ impl Scope {
                         "Add `--baseline <PATH>`, or set `baseline` in `[workspace.metadata.fallow]`.",
                     ));
                 }
-                path.as_deref().map(Loaded::read).transpose()?
+                loaded
             },
             recorder: args.save_baseline.clone().map(Recorder::new),
             fail_on_stale: args.fail_on_stale_baseline,
             narrowed: false,
+            visibility_kinds: Vec::new(),
             explain: args.explain,
             rules: Rules::load(workspace, &boundary_rules(workspace))?,
             suppressions: Registry::new(workspace.root.as_std_path(), boundary_rules(workspace)),
             marked_files: marked_files(workspace),
-            member_folders: workspace
-                .members
-                .iter()
-                .map(|member| {
-                    let folder = member
-                        .manifest_path
-                        .rsplit_once('/')
-                        .map_or("", |(folder, _)| folder);
-                    (member.name.clone(), folder.to_owned())
-                })
-                .collect(),
+            member_folders: text_map(&mut workspace.members.iter().map(|member| {
+                let folder = member
+                    .manifest_path
+                    .rsplit_once('/')
+                    .map_or("", |(folder, _)| folder);
+                (member.name.clone(), folder.to_owned())
+            })),
         })
     }
 
@@ -328,6 +287,12 @@ impl Scope {
         self.suppressions.hides(check, rule, path, lines)
     }
 
+    /// Reads the suppression comments for the findings of `check` in `path`
+    /// from `text`, a version of the file that is not in the working tree.
+    pub fn read_suppressions_from(&self, check: &str, path: &str, text: &str) {
+        self.suppressions.read_from(check, path, text);
+    }
+
     /// True when a suppression comment hides a finding in the shared shape.
     pub fn hides_finding(&self, finding: &Finding) -> bool {
         let lines = finding
@@ -342,61 +307,32 @@ impl Scope {
         )
     }
 
-    /// Adds the suppression results of the check of `section`: the number of
-    /// hidden findings in `suppressed`, and a `stale-suppression` warning for
-    /// each comment of the check that hid no finding. A scoped run judges only
-    /// the comments in the files of its scope.
-    pub fn attach_suppressions(&self, section: &mut Section) {
-        let Some(check) = section.json["kind"]
-            .as_str()
-            .and_then(crate::suppress::check_name)
-        else {
-            return;
-        };
-        insert(
-            &mut section.json,
-            "suppressed",
-            Value::from(self.suppressions.hidden(check)),
-        );
-        if !self.judges_stale_suppressions(check, section) {
-            return;
+    /// The number of findings hidden by suppression comments of `check`.
+    pub fn hidden(&self, check: &str) -> usize {
+        self.suppressions.hidden(check)
+    }
+
+    /// The suppression comments of `check` that hid no finding in this run. A
+    /// scoped run judges only the comments in the files of its scope.
+    pub fn stale_suppressions(&self, check: &'static str, section: &Section) -> Vec<Stale> {
+        if self.narrowed {
+            return Vec::new();
         }
-        let unjudged = unjudged_folders(&section.json, &self.member_folders);
+        let unjudged = unjudged_folders(&section.facts.skipped_packages, &self.member_folders);
         let files = self
             .marked_files
             .iter()
             .map(String::as_str)
             .filter(|path| self.keeps(path))
-            .filter(|path| !crate::structure::config::matches_prefix(path, &unjudged));
+            .filter(|path| !crate::modules::matches_prefix(path, &unjudged));
         let mut stale = self.suppressions.stale(check, files);
-        // A run without coverage data gives no CRAP finding, so it cannot
-        // judge a comment that only names the CRAP rule.
-        let crap_off = section.json["summary"]["max_crap"]
-            .as_f64()
-            .is_none_or(|limit| limit <= 0.0);
-        if check == "complexity" && crap_off {
-            stale.retain(|marker| {
-                marker
-                    .kinds
-                    .iter()
-                    .any(|kind| kind != crate::structure::crap::RULE)
-            });
-        }
-        section.add_stale_suppressions(check, &stale);
-    }
-
-    /// True when a comment of `check` that hid nothing is stale in this run:
-    /// no flag narrows the findings, and the check ran each of its rules.
-    /// `size` gives its findings only with a growth comparison.
-    fn judges_stale_suppressions(&self, check: &str, section: &Section) -> bool {
-        if self.narrowed {
-            return false;
-        }
-        check != "size"
-            || section
-                .gates
-                .get(&RustGateName::FileGrowth)
-                .is_some_and(|gate| gate.status != fallow_report_protocol::GateStatus::Skipped)
+        stale.retain(|marker| {
+            marker
+                .kinds
+                .iter()
+                .all(|kind| self.looks_for(&section.facts, kind))
+        });
+        stale
     }
 
     /// The scope of a run in which a flag narrows the findings.
@@ -404,6 +340,39 @@ impl Scope {
     pub const fn narrowed(mut self, narrowed: bool) -> Self {
         self.narrowed = narrowed;
         self
+    }
+
+    /// Records the visibility rule labels that the run looks for. Empty means
+    /// each kind.
+    #[must_use]
+    pub fn with_visibility_kinds(mut self, kinds: Vec<&'static str>) -> Self {
+        self.visibility_kinds = kinds;
+        self
+    }
+
+    /// True when the run looks for findings of `rule` in the check described by
+    /// `facts`. A baseline entry or suppression comment for a rule that the run
+    /// does not look for is not stale.
+    fn looks_for(&self, facts: &Facts, rule: &str) -> bool {
+        let rule = rule.replace('_', "-");
+        match facts.kind {
+            "visibility" => {
+                self.visibility_kinds.is_empty() || self.visibility_kinds.contains(&rule.as_str())
+            }
+            "size" => false,
+            "complexity" if rule == crate::registry::CRAP_RULE => matches!(
+                facts.detail,
+                Detail::Complexity {
+                    crap_limit: Some(limit),
+                    ..
+                } if limit > 0.0
+            ),
+            "test-integrity" => matches!(
+                &facts.detail,
+                Detail::TestIntegrity { active_rules } if active_rules.contains(&rule.as_str())
+            ),
+            _ => true,
+        }
     }
 
     /// True when the run can judge stale baseline entries: it has no file
@@ -414,13 +383,16 @@ impl Scope {
 
     /// The `_meta` member of a JSON report with these findings, when the run
     /// has `--explain`.
-    pub fn meta(&self, findings: &[Finding]) -> Result<Option<Value>, CliError> {
+    pub fn meta<'a>(
+        &self,
+        findings: impl IntoIterator<Item = &'a Finding>,
+    ) -> Result<Option<Value>, CliError> {
         if !self.explain {
             return Ok(None);
         }
-        crate::explain::meta(
+        crate::rule_texts::meta(
             findings
-                .iter()
+                .into_iter()
                 .map(|finding| (finding.check, finding.rule.as_str())),
         )
         .map(Some)
@@ -455,10 +427,24 @@ impl Scope {
         self.changed
             .as_ref()
             .is_none_or(|changed| changed.keeps(path))
-            && self
-                .packages
-                .as_ref()
-                .is_none_or(|packages| packages.keeps(path))
+            && self.keeps_package_of(path)
+    }
+
+    /// True when `--package` keeps a finding at `path`. This does not apply
+    /// `--changed-since`.
+    pub fn keeps_package_of(&self, path: &str) -> bool {
+        self.packages
+            .as_ref()
+            .is_none_or(|packages| packages.keeps(path))
+    }
+
+    /// The files that `HEAD` changed since the fork point of `--changed-since`,
+    /// or no file without the flag.
+    pub fn committed_files(&self, root: &Path) -> Result<CommittedFiles, CliError> {
+        self.changed.as_ref().map_or_else(
+            || Ok(CommittedFiles::default()),
+            |changed| changed.committed(root, CHANGED_SINCE_FLAG),
+        )
     }
 
     /// True when the scope keeps a finding with one of these places: one
@@ -492,9 +478,9 @@ impl Scope {
         self.baseline.is_some() || self.recorder.is_some()
     }
 
-    /// For each clone group, by its copies, true when a saved clone group of
-    /// the baseline matches it after an edit.
-    pub fn absorbs_edited_clones(&self, groups: &[Vec<crate::baseline::Region>]) -> Vec<bool> {
+    /// For each clone group, true when a saved clone group of the baseline
+    /// matches it after an edit.
+    pub fn absorbs_edited_clones(&self, groups: &[crate::baseline::Entry]) -> Vec<bool> {
         self.baseline.as_ref().map_or_else(
             || vec![false; groups.len()],
             |baseline| baseline.absorbs_edited_clones(groups),
@@ -558,44 +544,28 @@ impl Scope {
         &self.rules
     }
 
-    /// Gives each finding of a configured rule its level: the severity of the
-    /// finding in the shared shape, and the level of its SARIF result.
-    pub fn apply_rules(&self, section: &mut Section) {
-        if self.rules.is_empty() {
-            return;
-        }
-        self.rules.apply(&mut section.findings);
-        let Some(runs) = section.sarif["runs"].as_array_mut() else {
-            return;
-        };
-        for result in runs
-            .iter_mut()
-            .filter_map(|run| run["results"].as_array_mut())
-            .flatten()
-        {
-            let level = result["ruleId"]
-                .as_str()
-                .and_then(|rule| self.rules.level(&[rule]));
-            let text = match level {
-                Some(Level::Error) => "error",
-                Some(Level::Warn) => "warning",
-                _ => continue,
-            };
-            result["level"] = Value::from(text);
-        }
-    }
-
-    /// The `baseline` member of a report on `checks`, or `None` without
+    /// The `baseline` member of a report on `sections`, or `None` without
     /// `--baseline`.
-    pub fn baseline_summary(&self, checks: &[&str]) -> Option<baseline::Summary> {
-        self.baseline.as_ref().map(|baseline| baseline::Summary {
-            path: baseline.path.clone(),
-            matched: baseline.matched(),
-            stale: if self.judges_stale() {
-                baseline.stale(checks)
+    pub fn baseline_summary(&self, sections: &[&Facts]) -> Option<baseline::Summary> {
+        self.baseline.as_ref().map(|baseline| {
+            let stale = if self.judges_stale() {
+                let checks: Vec<&str> = sections.iter().map(|facts| facts.kind).collect();
+                let mut stale = baseline.stale(&checks);
+                stale.retain(|entry| {
+                    sections
+                        .iter()
+                        .find(|facts| facts.kind == entry.check)
+                        .is_some_and(|facts| self.looks_for(facts, &entry.rule))
+                });
+                stale
             } else {
                 Vec::new()
-            },
+            };
+            baseline::Summary {
+                path: baseline.path.clone(),
+                matched: baseline.matched(),
+                stale,
+            }
         })
     }
 
@@ -609,99 +579,43 @@ impl Scope {
         self.recorder.is_some()
     }
 
+    /// True when a gate with `flag` fails the run. A run with `--save-baseline`
+    /// enforces no gate.
+    pub const fn enforces(&self, flag: bool) -> bool {
+        flag && !self.saves()
+    }
+
     /// Writes the baseline file of `--save-baseline`. `kind` is the command.
     pub fn save(&self, kind: &str) -> Result<(), CliError> {
         self.recorder
             .as_ref()
             .map_or(Ok(()), |recorder| recorder.write(kind))
     }
-
-    /// The section of one command with the scope in its JSON and human
-    /// output. The `kind` of the JSON report names the check.
-    pub fn annotate(&self, mut section: Section) -> Result<Section, CliError> {
-        self.apply_rules(&mut section);
-        if let Some(meta) = self.meta(&section.findings)? {
-            insert(&mut section.json, "_meta", meta);
-        }
-        self.attach_suppressions(&mut section);
-        let check = section.json["kind"].as_str().unwrap_or_default().to_owned();
-        let check = check.as_str();
-        let mut lines = String::new();
-        if let Some(changed) = &self.changed {
-            insert(&mut section.json, "changed_since", to_value(changed)?);
-            lines.push_str(&changed_line(changed));
-        }
-        if let Some(packages) = &self.packages {
-            insert(&mut section.json, "packages", to_value(&packages.names)?);
-            lines.push_str(&packages_line(packages));
-        }
-        if let Some(summary) = self.baseline_summary(&[check]) {
-            let gate = self.stale_gate(&summary);
-            if let Some(map) = section
-                .json
-                .get_mut("gate_outcomes")
-                .and_then(Value::as_object_mut)
-            {
-                map.insert(
-                    RustGateName::StaleBaseline.as_str().to_owned(),
-                    to_value(&gate)?,
-                );
-            }
-            lines.push_str(&baseline_line(&summary));
-            if gate.fails_run() {
-                lines.push_str("The `stale-baseline` gate fails: remove the stale entries with `--save-baseline`.\n");
-            }
-            section.human = format!(
-                "{}{}\n",
-                section.human.trim_end(),
-                render::gate_block_line(RustGateName::StaleBaseline, &gate)
-            );
-            if let Some(note) = render::gate_notification(RustGateName::StaleBaseline, &gate) {
-                add_notification(&mut section.sarif, note);
-            }
-            section.gates.insert(RustGateName::StaleBaseline, gate);
-            insert(&mut section.json, "baseline", to_value(&summary)?);
-        }
-        section.human.insert_str(0, &lines);
-        if self.saves() {
-            self.save(check)?;
-            for gate in section.gates.values_mut() {
-                gate.enforced = false;
-            }
-            unenforce(&mut section.json);
-        }
-        Ok(section)
-    }
 }
 
-/// The folders of the packages that the check did not judge: `skipped` of
-/// `deps`, `summary.skipped_packages` of `files`. A comment there is not stale.
-fn unjudged_folders(json: &Value, folders: &BTreeMap<String, String>) -> Vec<String> {
-    let lists = [&json["skipped"], &json["summary"]["skipped_packages"]];
-    lists
-        .into_iter()
-        .filter_map(Value::as_array)
-        .flatten()
-        .filter_map(|entry| entry["package"].as_str())
+/// The folders of the packages that the check did not judge. A comment there is
+/// not stale.
+fn unjudged_folders(skipped: &[String], folders: &BTreeMap<String, String>) -> Vec<String> {
+    skipped
+        .iter()
         .filter_map(|package| folders.get(package))
         // The root package has the folder `""`, which holds each path.
         .cloned()
         .collect()
 }
 
-/// The names of the boundary rules in the configuration. A suppression
-/// comment can name one.
+/// The names of the boundary rules in the configuration. The rules table and a
+/// suppression comment can name one. Each array of the `boundaries` table is a
+/// list of rules, so a new kind of rule needs no change here.
 fn boundary_rules(workspace: &Workspace) -> Vec<String> {
-    let rules = workspace
+    workspace
         .metadata
         .get("fallow")
-        .and_then(|root| root.get("boundaries"));
-    let Some(rules) = rules else {
-        return Vec::new();
-    };
-    ["crates", "sources", "modules"]
-        .iter()
-        .filter_map(|key| rules.get(key).and_then(Value::as_array))
+        .and_then(|root| root.get("boundaries"))
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(serde_json::Map::values)
+        .filter_map(Value::as_array)
         .flatten()
         .filter_map(|rule| rule.get("rule").and_then(Value::as_str))
         .map(str::to_owned)
@@ -712,7 +626,7 @@ fn boundary_rules(workspace: &Workspace) -> Vec<String> {
 /// target folders of each member, and each manifest.
 fn marked_files(workspace: &Workspace) -> Vec<String> {
     let mut files: Vec<String> =
-        crate::files::target_files(workspace.root.as_std_path(), workspace)
+        crate::modules::target_files(workspace.root.as_std_path(), workspace)
             .into_keys()
             .collect();
     files.push("Cargo.toml".to_owned());
@@ -725,42 +639,4 @@ fn marked_files(workspace: &Workspace) -> Vec<String> {
     files.sort();
     files.dedup();
     files
-}
-
-/// Sets `enforced` to false in each gate of a JSON report. A run that saves a
-/// baseline exits 0.
-pub fn unenforce(json: &mut Value) {
-    if let Some(map) = json.get_mut("gate_outcomes").and_then(Value::as_object_mut) {
-        for gate in map.values_mut() {
-            if let Some(gate) = gate.as_object_mut() {
-                gate.insert("enforced".to_owned(), Value::Bool(false));
-            }
-        }
-    }
-}
-
-/// Adds a gate notification to the first run of a SARIF log.
-fn add_notification(sarif: &mut Value, note: Value) {
-    let Some(invocation) = sarif
-        .pointer_mut("/runs/0/invocations/0")
-        .and_then(Value::as_object_mut)
-    else {
-        return;
-    };
-    match invocation.get_mut("toolExecutionNotifications") {
-        Some(Value::Array(notes)) => notes.push(note),
-        _ => {
-            invocation.insert(
-                "toolExecutionNotifications".to_owned(),
-                Value::Array(vec![note]),
-            );
-        }
-    }
-}
-
-/// Adds a member to a JSON object. A value that is not an object stays.
-fn insert(json: &mut Value, key: &str, value: Value) {
-    if let Value::Object(map) = json {
-        map.insert(key.to_owned(), value);
-    }
 }

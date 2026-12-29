@@ -33,7 +33,7 @@ the vendored scripts.
 | `CARGO_FALLOW_COMMENT` | `false` | Post or update one merge request note. A clean run posts no first note. |
 | `CARGO_FALLOW_COMMENT_KEY` | the command | The marker of the note. Give each job with a note its own key. |
 | `CARGO_FALLOW_INSTALL` | `cargo` | `cargo` runs `cargo install cargo-fallow`. `path` uses the `cargo-fallow` on the `PATH`. |
-| `CARGO_FALLOW_VERSION` | empty | The crates.io version for `cargo`. Empty means the newest version. Pin it: the cache then keeps the binary, and the next job does not build it. |
+| `CARGO_FALLOW_VERSION` | empty | The crates.io version for `cargo`. Empty means the newest version. The job reuses the cached binary only if its version matches the full version you give. |
 | `CARGO_FALLOW_REF` | empty | The ref of the scripts to download. Give the ref of the include. A job with no vendored scripts and no ref stops with an error. |
 | `CARGO_FALLOW_SCRIPTS_DIR` | `ci/scripts` | The folder of vendored scripts. |
 
@@ -62,7 +62,7 @@ posts no note. The gates of the run decide the job, not the note. A hidden
 marker, `<!-- cargo-fallow-comment:<key> -->`, names the note of each key.
 Only a note of the user of the token counts, so a note of another user with the
 marker does not stop the update. A
-report over 900000 characters is cut.
+report over 900000 bytes is cut.
 
 A clean run has no issue, exit code `0` and no gate that fails or warns. A
 clean run posts no first note, so a clean merge request gets no note and no

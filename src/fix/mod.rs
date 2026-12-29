@@ -10,7 +10,8 @@
 //! again. With a visibility edit or a guarded dependency edit, it also runs
 //! `cargo check --workspace --all-targets`, before and after the edits. When
 //! a step after the edits fails, the command writes back the old bytes of
-//! each file and exits 2.
+//! each file and exits 2. A file that another process changed during the run
+//! stays as it is. After a failure, the error names it.
 
 pub mod check;
 pub mod deps;
@@ -27,12 +28,15 @@ use fallow_report_protocol::exit_code::EXIT_OK;
 use rustc_hash::FxHashMap;
 use serde::Serialize;
 
-use crate::cli::{Format, VisibilityOptions};
+use crate::console::{self, Progress, printable, printable_lines};
 use crate::error::{CliError, ErrorCode};
-use crate::render::{self, Progress};
-use crate::report::TOOL_VERSION;
-use crate::scope::Scope;
-use crate::section::pretty;
+use crate::format::Format;
+use crate::report::{PROTOCOL_VERSION, TOOL_VERSION};
+use crate::runner::spec::RunSpec;
+use crate::runner::{self, CheckName, ResolvedRun};
+use crate::scope::{Scope, ScopeArgs};
+use crate::section::report_text;
+use crate::visibility::config::VisibilityOptions;
 use crate::workspace::{self, Workspace};
 
 /// The version of the report shape of `fix`.
@@ -45,7 +49,7 @@ pub struct FixArgs {
     #[arg(long, value_name = "PATH")]
     manifest_path: Option<PathBuf>,
     /// The output format: `human` or `json`.
-    #[arg(long, default_value = "human", value_parser = crate::cli::human_or_json())]
+    #[arg(long, default_value = "human", value_parser = crate::format::human_or_json())]
     format: Format,
     /// Hide the progress lines on stderr. Warnings stay, and the report on stdout does not change.
     #[arg(long)]
@@ -81,7 +85,7 @@ pub struct FixArgs {
         value_delimiter = ',',
         conflicts_with = "skip"
     )]
-    only: Vec<FixCheck>,
+    pub only: Vec<FixCheck>,
     /// Apply no edits of these checks. The flag takes a list with commas and
     /// can repeat.
     #[arg(long, value_enum, value_name = "CHECK", value_delimiter = ',')]
@@ -118,8 +122,33 @@ impl FixArgs {
     }
 
     /// True when `--only` and `--skip` select the check.
-    fn selects(&self, check: FixCheck) -> bool {
+    pub fn selects(&self, check: FixCheck) -> bool {
         (self.only.is_empty() || self.only.contains(&check)) && !self.skip.contains(&check)
+    }
+
+    /// The values that `fix` wants from the runner. `checks` tells which tables
+    /// the run reads.
+    fn spec(&self) -> RunSpec {
+        let checks = [
+            (FixCheck::Deps, CheckName::Deps),
+            (FixCheck::Visibility, CheckName::Visibility),
+        ]
+        .into_iter()
+        .filter(|(check, _)| self.selects(*check))
+        .map(|(_, name)| name)
+        .collect();
+        RunSpec {
+            manifest_path: self.manifest_path.clone(),
+            cargo_flags: self.cargo_flags(true),
+            quiet: self.quiet,
+            resolves: true,
+            reads_baseline: false,
+            scope: ScopeArgs {
+                packages: self.packages.clone(),
+                ..ScopeArgs::default()
+            },
+            ..RunSpec::new("fix", checks)
+        }
     }
 }
 
@@ -153,6 +182,8 @@ impl Fix {
 /// The report of a `fix` run. The field order is the wire order.
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct FixReport {
+    /// The version of the shared report protocol.
+    pub protocol_version: u32,
     /// The version of the report shape.
     pub schema_version: u32,
     /// The version of cargo-fallow.
@@ -206,10 +237,9 @@ pub fn run(args: &FixArgs) -> Result<u8, CliError> {
         ));
     }
     let progress = Progress::new(args.quiet);
-    progress.step("Resolving the workspace with cargo metadata");
-    let (workspace, metadata) =
-        workspace::load_resolved(args.manifest_path.as_deref(), &args.cargo_flags(true))?;
-    let plan = plan(args, &workspace, &metadata, progress)?;
+    let spec = args.spec();
+    let run = runner::resolve(&spec, progress)?;
+    let plan = plan(args, &run, progress)?;
     let mut fixes: Vec<Fix> = plan
         .deps
         .iter()
@@ -219,13 +249,14 @@ pub fn run(args: &FixArgs) -> Result<u8, CliError> {
         .collect();
     let mut skipped = plan.skipped;
     if !args.dry_run && !fixes.is_empty() {
-        let applied = apply_all(args, &workspace, &plan, progress)?;
+        let applied = apply_all(args, &run.workspace, &plan, progress)?;
         mark(&mut fixes, &applied);
         skipped += plan.visibility.len() - applied.kept.len();
         skipped += plan.deps.len() - applied.deps_kept.len();
     }
     let total_fixed = fixes.iter().filter(|fix| fix.applied()).count();
     let report = FixReport {
+        protocol_version: PROTOCOL_VERSION,
         schema_version: SCHEMA_VERSION,
         version: TOOL_VERSION,
         kind: "fix",
@@ -237,10 +268,10 @@ pub fn run(args: &FixArgs) -> Result<u8, CliError> {
         skipped_packages: plan.skipped_packages,
     };
     let text = match args.format {
-        Format::Json => pretty(&report)?,
+        Format::Json => report_text(&report)?,
         _ => human(&report),
     };
-    render::write_stdout(text.trim_end()).map_err(|err| CliError::output(&err))?;
+    console::write_stdout(text.trim_end()).map_err(|err| CliError::output(&err))?;
     Ok(EXIT_OK)
 }
 
@@ -284,27 +315,16 @@ fn mark(fixes: &mut [Fix], applied: &Applied) {
     }
 }
 
-/// Runs the selected checks on one module graph and plans their edits.
-fn plan(
-    args: &FixArgs,
-    workspace: &Workspace,
-    metadata: &cargo_metadata::Metadata,
-    progress: Progress,
-) -> Result<Plan, CliError> {
-    let options = if args.selects(FixCheck::Visibility) {
-        Some(visibility_options(args, workspace)?)
-    } else {
-        None
-    };
-    let scope = Scope::for_fix(workspace, &args.packages)?;
-    progress.step("Building the module graph");
-    // Only the visibility check reads the production selection.
-    let production = crate::graph::Production {
-        bins: options
-            .as_ref()
-            .map_or_default(|options| options.production.clone()),
-    };
-    let module_graph = crate::graph::build(workspace, &production);
+/// Runs the selected checks on the graphs of one session and plans their
+/// edits.
+fn plan(args: &FixArgs, run: &ResolvedRun<'_>, progress: Progress) -> Result<Plan, CliError> {
+    let ResolvedRun {
+        workspace,
+        scope,
+        visibility: options,
+        ..
+    } = run;
+    let session = run.session();
     let mut planned = Plan {
         deps: Vec::new(),
         visibility: Vec::new(),
@@ -312,9 +332,12 @@ fn plan(
         skipped: 0,
         skipped_packages: Vec::new(),
     };
-    if args.selects(FixCheck::Deps) {
+    if let Some(metadata) = &run.metadata
+        && run.runs(CheckName::Deps)
+    {
+        let module_graph = session.graph();
         progress.step("Checking the dependencies");
-        let report = crate::deps::report(workspace, metadata, &module_graph, false, &scope);
+        let report = crate::deps::report(workspace, metadata, module_graph, false, scope);
         planned.deps = deps::plan(&report);
         planned.skipped += report.findings.len().saturating_sub(planned.deps.len());
         // A package outside `--package` gets no edit, so its skip is no news.
@@ -324,47 +347,15 @@ fn plan(
             .filter(|skipped| args.packages.is_empty() || args.packages.contains(&skipped.package))
             .collect();
     }
-    if let Some(options) = &options {
-        // The code of a consumer workspace counts as a use, so the visibility
-        // check reads a graph with its crates.
-        let extended = crate::visibility::consumers::extend(workspace, options)?;
-        let own = extended
-            .as_ref()
-            .map(|extended| crate::graph::build(&extended.workspace, &production));
-        let module_graph = own.as_ref().unwrap_or(&module_graph);
-        planned.consumers = extended.map_or_default(|extended| extended.manifests);
-        let (edits, skipped) = plan_visibility(workspace, module_graph, options, &scope, progress);
+    if run.runs(CheckName::Visibility) {
+        let visibility_graph = session.visibility_graph()?;
+        let (edits, skipped) =
+            plan_visibility(workspace, &visibility_graph.graph, options, scope, progress);
+        planned.consumers = visibility_graph.consumers;
         planned.visibility = edits;
         planned.skipped += skipped;
     }
     Ok(planned)
-}
-
-/// The options of the visibility check: the table, with no flags.
-fn visibility_options(
-    args: &FixArgs,
-    workspace: &Workspace,
-) -> Result<VisibilityOptions, CliError> {
-    crate::visibility::config::resolve(
-        workspace,
-        &VisibilityOptions {
-            manifest_path: args.manifest_path.clone(),
-            format: args.format,
-            quiet: args.quiet,
-            production: Vec::new(),
-            exclude: Vec::new(),
-            public: None,
-            uniform_fields: false,
-            consumers: None,
-            kinds: Vec::new(),
-            fail_on_issues: false,
-            scope: crate::scope::ScopeArgs::default(),
-            precise: None,
-            // The `cargo metadata` call of a consumer workspace reads them.
-            cargo_flags: args.cargo_flags(true),
-            trace: None,
-        },
-    )
 }
 
 /// Runs the visibility check and plans its edits. Returns the edits and the
@@ -378,14 +369,7 @@ fn plan_visibility(
 ) -> (Vec<visibility::Edit>, usize) {
     progress.step("Checking the visibility");
     let visibility_report = crate::visibility::fast_report(module_graph, options, workspace, scope);
-    let mut visibility_edits = visibility::plan(&visibility_report);
-    // An edit of a grouped `use` changes the names of the group that keep
-    // their uses too, so it stays for a person.
-    let root = workspace.root.as_std_path();
-    visibility_edits.retain(|edit| {
-        fs::read_to_string(root.join(&edit.path))
-            .is_ok_and(|text| !visibility::changes_a_group(&text, edit))
-    });
+    let visibility_edits = visibility::plan(&visibility_report);
     let fixable_rows = visibility_report
         .findings
         .iter()
@@ -446,7 +430,7 @@ fn apply_all(
         progress.step("Writing the edits");
         let mut compiler = None;
         let mut load_error = None;
-        let mut warned: Vec<check::Diagnostic> = Vec::new();
+        let mut warned: Vec<crate::workspace::Diagnostic> = Vec::new();
         let outcome = write_and_check(&planned, || {
             if !deps_kept.is_empty() {
                 workspace::load_resolved(manifest, &flags).map_err(|err| {
@@ -475,8 +459,8 @@ fn apply_all(
                     deps_left,
                 });
             }
-            // A file that keeps the edited bytes would be the old bytes of
-            // the next round, so the run stops.
+            // A file with other bytes gives wrong old bytes to the next round. A
+            // failed write names no edit to leave out. So the run stops.
             Err(Failed::Stuck(error)) => {
                 lock.restore();
                 return Err(error);
@@ -519,7 +503,11 @@ fn apply_all(
 /// The check before the edits: `Some(true)` for an all-features build, or
 /// `None` without a check, the warnings, and the consumer workspaces that
 /// build.
-type Before = (Option<bool>, Vec<check::Diagnostic>, Vec<PathBuf>);
+type Before = (
+    Option<bool>,
+    Vec<crate::workspace::Diagnostic>,
+    Vec<PathBuf>,
+);
 
 /// Runs the check before the edits when a visibility edit or a guarded
 /// dependency edit needs it. Without a visibility edit, a failed build leaves
@@ -554,7 +542,7 @@ fn check_before(
                 "`cargo check --workspace --all-targets --all-features` fails before the edits",
             );
             if !deps_left.is_empty() {
-                crate::render::warn(
+                crate::console::warn(
                     "the workspace does not build with `--all-features` before the edits, so \
                      the guarded dependency edits stay for a person.",
                 );
@@ -565,7 +553,7 @@ fn check_before(
             Ok((Some(false), warnings, consumers))
         }
         Err(error) if plan.visibility.is_empty() => {
-            crate::render::warn(&format!(
+            crate::console::warn(&format!(
                 "{}\nThe guarded dependency edits stay for a person. The other edits apply \
                  without a check.",
                 error.message
@@ -597,10 +585,10 @@ fn planned_files(
 /// compiler errors in `compiler`, and new warnings stay in `warned`, so
 /// [`leave_out_round`] can read them. Either one fails the round.
 fn judge(
-    checked: Result<Vec<check::Diagnostic>, String>,
-    known: &[check::Diagnostic],
+    checked: Result<Vec<crate::workspace::Diagnostic>, String>,
+    known: &[crate::workspace::Diagnostic],
     compiler: &mut Option<String>,
-    warned: &mut Vec<check::Diagnostic>,
+    warned: &mut Vec<crate::workspace::Diagnostic>,
 ) -> Result<(), String> {
     let after = checked.map_err(|message| {
         let text = format!(
@@ -617,7 +605,10 @@ fn judge(
     if warned.is_empty() {
         return Ok(());
     }
-    let lines: Vec<String> = warned.iter().map(check::Diagnostic::line).collect();
+    let lines: Vec<String> = warned
+        .iter()
+        .map(crate::workspace::Diagnostic::line)
+        .collect();
     Err(format!(
         "the edits add compiler warnings: {}",
         first_lines(&lines.join("\n"))
@@ -637,7 +628,7 @@ struct Messages<'a> {
     /// The error of the `cargo metadata` call after the edits.
     load_error: Option<&'a str>,
     /// The new compiler warnings.
-    warned: &'a [check::Diagnostic],
+    warned: &'a [crate::workspace::Diagnostic],
 }
 
 /// Leaves out the visibility edits and the guarded dependency edits that the
@@ -673,7 +664,10 @@ fn leave_out_round(
         deps_left = guard::by_package(deps, &error_lines, warned, members);
     }
     if left.is_empty() && deps_left.is_empty() {
-        let lines: Vec<String> = warned.iter().map(check::Diagnostic::line).collect();
+        let lines: Vec<String> = warned
+            .iter()
+            .map(crate::workspace::Diagnostic::line)
+            .collect();
         let message = errors.map_or_else(|| lines.join("\n"), str::to_owned);
         let reason = if errors.is_some() {
             COMPILER_ERROR
@@ -692,7 +686,7 @@ fn leave_out_round(
 fn leave_out(
     kept: &mut Vec<visibility::Edit>,
     errors: Option<&str>,
-    warned: &[check::Diagnostic],
+    warned: &[crate::workspace::Diagnostic],
 ) -> Vec<visibility::Edit> {
     let error_lines: Vec<&str> = errors.map_or_default(|text| text.lines().collect());
     let left = leave_out_named(kept, &error_lines, warned);
@@ -710,7 +704,7 @@ fn leave_out(
 fn leave_out_named(
     kept: &mut Vec<visibility::Edit>,
     error_lines: &[&str],
-    warned: &[check::Diagnostic],
+    warned: &[crate::workspace::Diagnostic],
 ) -> Vec<visibility::Edit> {
     let mut left = Vec::new();
     for line in error_lines {
@@ -753,7 +747,7 @@ fn leave_out_named(
 fn leave_out_by_file(
     kept: &mut Vec<visibility::Edit>,
     error_lines: &[&str],
-    warned: &[check::Diagnostic],
+    warned: &[crate::workspace::Diagnostic],
 ) -> Vec<visibility::Edit> {
     let mut left = Vec::new();
     for line in error_lines {
@@ -823,7 +817,7 @@ fn check_all(
     root: &Path,
     flags: &[String],
     all_features: bool,
-) -> Result<Vec<check::Diagnostic>, String> {
+) -> Result<Vec<crate::workspace::Diagnostic>, String> {
     let mut all = workspace::cargo_check(manifest, root, flags, all_features)?;
     for consumer in consumers {
         let found = workspace::cargo_check(Some(consumer), root, flags, false)?;
@@ -835,7 +829,11 @@ fn check_all(
 /// The messages of a consumer check with paths relative to the workspace
 /// root. rustc writes them relative to the consumer root, for example
 /// `../core/src/lib.rs` for a file of the workspace.
-fn rebased(found: Vec<check::Diagnostic>, consumer: &Path, root: &Path) -> Vec<check::Diagnostic> {
+fn rebased(
+    found: Vec<crate::workspace::Diagnostic>,
+    consumer: &Path,
+    root: &Path,
+) -> Vec<crate::workspace::Diagnostic> {
     let folder = consumer.parent().unwrap_or(root);
     let rebase = |file: &str| {
         if file.is_empty() {
@@ -877,7 +875,7 @@ fn consumer_baseline(
     consumers: &[PathBuf],
     root: &Path,
     flags: &[String],
-) -> (Vec<check::Diagnostic>, Vec<PathBuf>) {
+) -> (Vec<crate::workspace::Diagnostic>, Vec<PathBuf>) {
     let mut warnings = Vec::new();
     let mut kept = Vec::new();
     for consumer in consumers {
@@ -886,7 +884,7 @@ fn consumer_baseline(
                 warnings.extend(rebased(found, consumer, root));
                 kept.push(consumer.clone());
             }
-            Err(message) => crate::render::warn(&format!(
+            Err(message) => crate::console::warn(&format!(
                 "the consumer workspace `{}` does not build before the edits, so `fix` does \
                  not check it: {}",
                 consumer.display(),
@@ -899,7 +897,7 @@ fn consumer_baseline(
 
 /// The result of the check before the edits: true for an all-features
 /// build, the warnings, and the consumer workspaces that build.
-type Baseline = (bool, Vec<check::Diagnostic>, Vec<PathBuf>);
+type Baseline = (bool, Vec<crate::workspace::Diagnostic>, Vec<PathBuf>);
 
 /// Checks that the workspace builds before the edits, with all features when
 /// it can, as the analysis reads it. Checks each consumer workspace too.
@@ -911,7 +909,7 @@ fn baseline(
     consumer_flags: &[String],
 ) -> Result<Baseline, CliError> {
     let (consumer_warnings, kept) = consumer_baseline(consumers, root, consumer_flags);
-    let with_consumers = |all: bool, mut warnings: Vec<check::Diagnostic>| {
+    let with_consumers = |all: bool, mut warnings: Vec<crate::workspace::Diagnostic>| {
         warnings.extend(consumer_warnings.iter().cloned());
         (all, warnings, kept.clone())
     };
@@ -971,7 +969,8 @@ fn formatted_files(
 }
 
 /// Formats each written file that `rustfmt` formatted before the edits. A
-/// failure keeps the edited text.
+/// failure keeps the edited text. A file that another process changed after
+/// the edits stays as it is.
 fn format_files(
     workspace: &Workspace,
     planned: &[Planned],
@@ -985,6 +984,7 @@ fn format_files(
         let folder = path.parent().unwrap_or(root);
         if let Some(out) = workspace::rustfmt(new, edition, folder)
             && out != *new
+            && has_bytes(path, new.as_bytes())
         {
             let _ = replace(path, out.as_bytes());
         }
@@ -1050,70 +1050,136 @@ fn edited(
 
 /// A failed write or check.
 enum Failed {
-    /// Each file got its old bytes again.
+    /// The check failed, and each file got its old bytes again. A next round can
+    /// start.
     Restored(CliError),
-    /// At least one file keeps the edited bytes.
+    /// The run must stop: a write failed, or a file did not get its old bytes
+    /// again.
     Stuck(CliError),
 }
 
+/// True when the file has exactly these bytes.
+fn has_bytes(path: &Path, bytes: &[u8]) -> bool {
+    fs::read(path).is_ok_and(|now| now == bytes)
+}
+
+/// True when both paths lead to one file, also through a symbolic link.
+fn same_file(one: &Path, other: &Path) -> bool {
+    one == other
+        || fs::canonicalize(one)
+            .ok()
+            .zip(fs::canonicalize(other).ok())
+            .is_some_and(|(one, other)| one == other)
+}
+
+/// True when the file has a text that this run wrote to it, also through another
+/// link to the same file.
+fn has_written_text(path: &Path, written: &[&Planned]) -> bool {
+    fs::read(path).is_ok_and(|now| {
+        written
+            .iter()
+            .any(|(other, _, new)| now == new.as_bytes() && same_file(path, other))
+    })
+}
+
+/// Writes back the old bytes of each file with a text of this run. Any other text
+/// is the work of another process, so that file stays as it is. `partial` is a link
+/// whose failed write can leave a part of the new text in its target. Returns the
+/// help that names each file without its old bytes.
+fn write_back(written: &[&Planned], partial: Option<&Path>) -> Option<String> {
+    let mut stuck = Vec::new();
+    let mut changed = Vec::new();
+    for (path, old, _) in written {
+        if has_bytes(path, old) {
+            continue;
+        }
+        if partial.is_some_and(|partial| same_file(path, partial))
+            || has_written_text(path, written)
+        {
+            if replace(path, old).is_err() {
+                stuck.push(path.display().to_string());
+            }
+        } else {
+            changed.push(path.display().to_string());
+        }
+    }
+    let mut help = Vec::new();
+    if !stuck.is_empty() {
+        help.push(format!(
+            "The command cannot write back the old bytes of {}. Undo the edits of these files by \
+             hand.",
+            stuck.join(", ")
+        ));
+    }
+    if !changed.is_empty() {
+        help.push(format!(
+            "Another process changed these files after the edits, so the command did not write \
+             them back: {}. Undo the edits of the command in these files by hand.",
+            changed.join(", ")
+        ));
+    }
+    (!help.is_empty()).then(|| help.join(" "))
+}
+
 /// Writes the files and runs `check`. On a failure, writes back the old bytes
-/// of each file.
+/// of each file that still has the new text.
 fn write_and_check(
     planned: &[Planned],
     check: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), Failed> {
-    let mut written: Vec<(&Path, &[u8])> = Vec::new();
+    let mut written: Vec<&Planned> = Vec::new();
+    let mut partial = None;
     let mut outcome = Ok(());
-    for (path, old, new) in planned {
+    for file in planned {
+        let (path, old, new) = file;
+        if !has_bytes(path, old) && !has_written_text(path, &written) {
+            outcome = Err(format!(
+                "another process changed `{}` before the edit",
+                path.display()
+            ));
+            break;
+        }
         // The list holds the file before the write, so a failed write is
         // restored too.
-        written.push((path, old));
+        written.push(file);
         if let Err(err) = replace(path, new.as_bytes()) {
             outcome = Err(format!("cannot write `{}`: {err}", path.display()));
+            // A write through a link changes the target in place, so a failed
+            // one can leave a part of the new text.
+            let is_link = fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink());
+            partial = is_link.then_some(path.as_path());
             break;
         }
     }
-    if outcome.is_ok() {
+    let wrote_all = outcome.is_ok();
+    if wrote_all {
         outcome = check();
     }
     let Err(message) = outcome else {
         return Ok(());
     };
     let error = failed(&message);
-    let kept: Vec<String> = written
-        .into_iter()
-        .filter(|(path, old)| replace(path, old).is_err())
-        .map(|(path, _)| path.display().to_string())
-        .collect();
-    if kept.is_empty() {
-        return Err(Failed::Restored(error.with_help(RESTORED_HELP)));
-    }
-    Err(Failed::Stuck(error.with_help(format!(
-        "The command cannot write back the old bytes of {}. Undo the edits of these files by \
-         hand.",
-        kept.join(", ")
-    ))))
+    Err(match write_back(&written, partial) {
+        // Only the check can name the edits that a next round leaves out.
+        None if wrote_all => Failed::Restored(error.with_help(RESTORED_HELP)),
+        None if written.is_empty() => Failed::Stuck(error.with_help("No file changed.")),
+        None => Failed::Stuck(error.with_help(PARTIAL_RESTORED_HELP)),
+        Some(help) => Failed::Stuck(error.with_help(help)),
+    })
 }
 
 /// The help of a failed run after each file got its old bytes again.
 const RESTORED_HELP: &str = "The command wrote back the old bytes of each file. Run \
                              `cargo fallow fix --dry-run` to see the edits.";
 
-/// Writes the bytes to a new file next to `path`, then renames it over
-/// `path`. A stop between the two steps leaves the old file.
+/// The help of a run that stopped during the writes, after each file that it
+/// edited got its old bytes again.
+const PARTIAL_RESTORED_HELP: &str = "The command wrote back the old bytes of each file that it \
+                                     edited. Run `cargo fallow fix --dry-run` to see the edits.";
+
+/// Replaces `path` with `bytes` through a temporary file and a rename.
 fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    // A rename replaces a symlink with a plain file, so a symlink gets a
-    // plain write through the link.
-    if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
-        return fs::write(path, bytes);
-    }
-    let folder = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut file = tempfile::NamedTempFile::new_in(folder)?;
-    std::io::Write::write_all(&mut file, bytes)?;
-    if let Ok(metadata) = fs::metadata(path) {
-        file.as_file().set_permissions(metadata.permissions())?;
-    }
-    file.persist(path).map(|_| ()).map_err(|err| err.error)
+    crate::fsio::write_atomic(path, bytes)
 }
 
 fn failed(message: &str) -> CliError {
@@ -1126,15 +1192,14 @@ fn unchanged(message: &str) -> CliError {
 }
 
 fn human(report: &FixReport) -> String {
-    let verb = if report.dry_run { "planned" } else { "applied" };
+    let (count, verb) = if report.dry_run {
+        (report.fixes.len(), "planned")
+    } else {
+        (report.total_fixed, "applied")
+    };
     let mut text = format!(
-        "cargo fallow fix: {} {} {verb}, {} {} left for a person\n",
-        report.fixes.len(),
-        if report.fixes.len() == 1 {
-            "edit"
-        } else {
-            "edits"
-        },
+        "cargo fallow fix: {count} {} {verb}, {} {} left for a person\n",
+        if count == 1 { "edit" } else { "edits" },
         report.skipped,
         if report.skipped == 1 {
             "finding"
@@ -1157,12 +1222,12 @@ fn line(fix: &Fix) -> String {
         Fix::Dependency(fix) => {
             let table = fix.platform.as_ref().map_or_else(
                 || format!("[{}]", fix.section),
-                |platform| format!("[target.'{platform}'.{}]", fix.section),
+                |platform| format!("[target.'{}'.{}]", printable(platform), fix.section),
             );
-            let place = fix.line.map_or_else(
-                || fix.manifest_path.clone(),
-                |line| format!("{}:{line}", fix.manifest_path),
-            );
+            let manifest = printable(&fix.manifest_path);
+            let place = fix
+                .line
+                .map_or_else(|| manifest.clone(), |line| format!("{manifest}:{line}"));
             let reason = fix.diagnostic.as_ref().map_or_else(
                 || {
                     if fix.guarded {
@@ -1171,28 +1236,33 @@ fn line(fix: &Fix) -> String {
                         String::new()
                     }
                 },
-                |diagnostic| format!(", left out: {}", first_lines(diagnostic)),
+                |diagnostic| format!(", left out: {}", printable_lines(&first_lines(diagnostic))),
             );
             format!(
                 "{}: `{}` in {table} ({place}){reason}",
-                fix.kind, fix.dependency
+                fix.kind,
+                printable(&fix.dependency)
             )
         }
         Fix::Visibility(fix) => {
             let to = if fix.to.is_empty() {
-                "private"
+                "private".to_owned()
             } else {
-                &fix.to
+                printable(&fix.to)
             };
             let reason = fix
                 .diagnostic
                 .as_ref()
                 .map_or_else(String::new, |diagnostic| {
-                    format!(", left out: {diagnostic}")
+                    format!(", left out: {}", printable_lines(diagnostic))
                 });
             format!(
                 "{}: `{}` from `{}` to `{to}` ({}:{}){reason}",
-                fix.kind, fix.item, fix.from, fix.path, fix.line
+                fix.kind,
+                printable(&fix.item),
+                printable(&fix.from),
+                printable(&fix.path),
+                fix.line
             )
         }
     }
@@ -1227,8 +1297,8 @@ mod tests {
         }
     }
 
-    fn warning(code: &str, message: &str, file: &str) -> check::Diagnostic {
-        check::Diagnostic {
+    fn warning(code: &str, message: &str, file: &str) -> crate::workspace::Diagnostic {
+        crate::workspace::Diagnostic {
             error: false,
             code: code.to_owned(),
             message: message.to_owned(),
@@ -1255,6 +1325,38 @@ mod tests {
             diagnostic: None,
             code_name: guarded.then(|| key.to_owned()),
         }
+    }
+
+    #[test]
+    fn the_human_header_counts_a_left_out_edit_only_as_left_for_a_person() {
+        let mut applied = edit("a::x", "src/a.rs");
+        applied.applied = true;
+        let mut left_out = edit("a::y", "src/a.rs");
+        left_out.skip_reason = Some(COMPILER_WARNING);
+        let mut report = FixReport {
+            protocol_version: PROTOCOL_VERSION,
+            schema_version: SCHEMA_VERSION,
+            version: TOOL_VERSION,
+            kind: "fix",
+            language: "rust",
+            dry_run: false,
+            fixes: vec![Fix::Visibility(applied), Fix::Visibility(left_out)],
+            total_fixed: 1,
+            skipped: 1,
+            skipped_packages: Vec::new(),
+        };
+        let header = |report: &FixReport| human(report).lines().next().map(str::to_owned);
+        assert_eq!(
+            header(&report).as_deref(),
+            Some("cargo fallow fix: 1 edit applied, 1 finding left for a person")
+        );
+        report.dry_run = true;
+        report.total_fixed = 0;
+        report.skipped = 0;
+        assert_eq!(
+            header(&report).as_deref(),
+            Some("cargo fallow fix: 2 edits planned, 0 findings left for a person")
+        );
     }
 
     #[test]
@@ -1323,6 +1425,7 @@ mod tests {
             ),
         ];
         let left = leave_out(&mut kept, None, &warned);
+        assert_eq!(left.len(), 2);
         assert!(
             left.iter()
                 .all(|edit| edit.skip_reason == Some(COMPILER_WARNING))
@@ -1332,36 +1435,78 @@ mod tests {
     }
 
     #[test]
-    fn only_flag_accepts_comma_and_repeated_values() {
-        for valid in [
-            &[
-                "cargo-fallow",
-                "fix",
-                "--dry-run",
-                "--only",
-                "deps,visibility",
-            ][..],
-            &[
-                "cargo-fallow",
-                "fix",
-                "--dry-run",
-                "--only",
-                "deps",
-                "--only",
-                "visibility",
-            ],
-        ] {
-            let args: Vec<std::ffi::OsString> = valid.iter().map(Into::into).collect();
-            let crate::cli::Parsed::Fix(options) = crate::cli::parse(&args) else {
-                panic!("expected valid fix args: {valid:?}");
-            };
-            assert_eq!(
-                options.only,
-                [FixCheck::Deps, FixCheck::Visibility],
-                "{valid:?}"
-            );
-            assert!(options.selects(FixCheck::Deps), "{valid:?}");
-            assert!(options.selects(FixCheck::Visibility), "{valid:?}");
-        }
+    fn a_file_that_another_process_changed_stays_as_it_is() {
+        let dir = tempfile::tempdir().unwrap_or_else(|err| panic!("{err}"));
+        let (a, b) = (dir.path().join("a.rs"), dir.path().join("b.rs"));
+        let write = |path: &Path, text: &str| {
+            fs::write(path, text).unwrap_or_else(|err| panic!("{err}"));
+        };
+        let read = |path: &Path| fs::read_to_string(path).unwrap_or_default();
+        let planned = [(&a, "new a\n"), (&b, "new b\n")].map(|(path, new)| {
+            write(path, "old\n");
+            (path.clone(), b"old\n".to_vec(), new.to_owned())
+        });
+
+        // Without a second writer, each file gets its old bytes again.
+        let outcome = write_and_check(&planned, || Err("no".to_owned()));
+        assert!(matches!(outcome, Err(Failed::Restored(_))));
+        assert_eq!([read(&a), read(&b)], ["old\n", "old\n"]);
+
+        let outcome = write_and_check(&planned, || {
+            write(&a, "new a\nmine\n");
+            Err("no".to_owned())
+        });
+        let Err(Failed::Stuck(error)) = outcome else {
+            panic!("the run goes on after a changed file");
+        };
+        let help = error.help.unwrap_or_default();
+        assert!(help.contains("a.rs") && !help.contains("b.rs"), "{help}");
+        assert_eq!([read(&a), read(&b)], ["new a\nmine\n", "old\n"]);
+
+        // The new text of `a` in `b` is the work of another process too.
+        write(&a, "old\n");
+        let outcome = write_and_check(&planned, || {
+            write(&b, "new a\n");
+            Err("no".to_owned())
+        });
+        assert!(matches!(outcome, Err(Failed::Stuck(_))));
+        assert_eq!([read(&a), read(&b)], ["old\n", "new a\n"]);
+
+        // A file that changed before its edit gets no edit, and the run stops.
+        write(&b, "mine\n");
+        let outcome = write_and_check(&planned, || Ok(()));
+        let Err(Failed::Stuck(error)) = outcome else {
+            panic!("the run goes on after a file changed before its edit");
+        };
+        assert!(
+            error
+                .help
+                .as_deref()
+                .is_some_and(|help| help.contains("each file that it edited"))
+        );
+        assert_eq!([read(&a), read(&b)], ["old\n", "mine\n"]);
+    }
+
+    /// Two members can each link to one file. The text of the first write is then
+    /// not the work of another process.
+    #[cfg(unix)]
+    #[test]
+    fn two_links_to_one_file_get_the_old_bytes_again() {
+        let dir = tempfile::tempdir().unwrap_or_else(|err| panic!("{err}"));
+        let target = dir.path().join("shared.rs");
+        fs::write(&target, "old\n").unwrap_or_else(|err| panic!("{err}"));
+        let planned = ["a.rs", "b.rs"].map(|name| {
+            let link = dir.path().join(name);
+            std::os::unix::fs::symlink(&target, &link).unwrap_or_else(|err| panic!("{err}"));
+            (link, b"old\n".to_vec(), format!("new {name}\n"))
+        });
+        let mut checked = String::new();
+        let outcome = write_and_check(&planned, || {
+            checked = fs::read_to_string(&target).unwrap_or_default();
+            Err("no".to_owned())
+        });
+        assert!(matches!(outcome, Err(Failed::Restored(_))));
+        assert_eq!(checked, "new b.rs\n");
+        assert_eq!(fs::read_to_string(&target).ok().as_deref(), Some("old\n"));
     }
 }

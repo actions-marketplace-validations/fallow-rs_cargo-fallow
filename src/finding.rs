@@ -1,43 +1,26 @@
 //! The finding shape that each check shares, and the CodeClimate output.
 //!
-//! `fallow-report-protocol` has no finding type yet. The types in this module
-//! follow the proposal for that crate: a stable id, the check and the rule, a
-//! severity, a message, a location and the next steps. When the protocol crate
-//! has the types, this module uses them and keeps the same wire shape.
+//! [`Severity`], [`Action`] and the hash of a finding id come from
+//! `fallow-report-protocol`. [`Finding`] and [`Location`] are types of this
+//! module, because their members differ from the types of that crate: `id` and
+//! `check` here, `finding_id` and `analysis` there. `column` here is a
+//! one-based character, and `col` there is a zero-based byte offset.
 
+pub use fallow_report_protocol::{Action, Severity, fnv1a64_parts_hex as fingerprint};
 use serde::Serialize;
 use serde_json::{Value, json};
 
 /// The prefix of a CodeClimate `check_name`, the same as in fallow.
 const CHECK_NAME_PREFIX: &str = "fallow/";
-/// The FNV-1a 64 offset basis.
-const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-/// The FNV-1a 64 prime.
-const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-/// The byte after each part of a fingerprint, so `["ab", "c"]` and
-/// `["a", "bc"]` give different values. The same byte as in fallow.
-const PART_SEPARATOR: u8 = 0xff;
 
-/// The severity of a rule.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum Severity {
-    /// A finding that the rule counts as an error.
-    Error,
-    /// A finding that the rule counts as a warning. The JSON value is
-    /// `warn`, the same as in the fallow JSON output. SARIF keeps `warning`.
-    #[serde(rename = "warn")]
-    Warning,
-}
-
-impl Severity {
-    /// The SARIF level: `error` for an error, `warning` for a warning. The
-    /// level does not depend on a gate, the same as in fallow.
-    pub const fn sarif_level(self) -> &'static str {
-        match self {
-            Self::Error => "error",
-            Self::Warning => "warning",
-        }
+/// The SARIF level of a severity. The level does not depend on a gate, the
+/// same as in fallow.
+pub const fn sarif_level(severity: Severity) -> &'static str {
+    match severity {
+        Severity::Error => "error",
+        Severity::Warn => "warning",
+        // SARIF has no `info` level. No rule of this tool has this severity.
+        _ => "note",
     }
 }
 
@@ -116,29 +99,6 @@ impl Location {
     }
 }
 
-/// A next step for a finding.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
-pub struct Action {
-    /// The kind of the step.
-    #[serde(rename = "type")]
-    pub kind: String,
-    /// True when a tool can apply the step without a person.
-    pub auto_fixable: bool,
-    /// What the step does.
-    pub description: String,
-}
-
-impl Action {
-    /// A step with these fields.
-    pub fn new(kind: &str, auto_fixable: bool, description: &str) -> Self {
-        Self {
-            kind: kind.to_owned(),
-            auto_fixable,
-            description: description.to_owned(),
-        }
-    }
-}
-
 /// One finding of one check. The field order is the wire order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct Finding {
@@ -191,24 +151,15 @@ pub struct Draft<'a> {
     pub impact: Impact,
 }
 
-/// The rule ids that had a snake_case form before, with that form.
-const SNAKE_CASE_RULES: [(&str, &str); 3] = [
-    ("dead-public", "dead_public"),
-    ("unnecessary-public", "unnecessary_public"),
-    (
-        "unnecessary-restricted-visibility",
-        "unnecessary_restricted_visibility",
-    ),
-];
-
 /// The rule name in the hash of a finding id. A rule that had a snake_case
 /// id keeps that form in the hash, so that the ids in a saved baseline still
 /// match.
 pub fn id_rule(rule: &str) -> &str {
-    SNAKE_CASE_RULES
+    crate::registry::RULES
         .iter()
-        .find(|(kebab, _)| *kebab == rule)
-        .map_or(rule, |(_, snake)| snake)
+        .find(|row| row.id == rule)
+        .and_then(|row| row.legacy_id)
+        .unwrap_or(rule)
 }
 
 impl Finding {
@@ -263,20 +214,6 @@ pub fn occurrences<K: Ord + Clone>(entries: &[(K, u32)]) -> Vec<usize> {
                 .count()
         })
         .collect()
-}
-
-/// FNV-1a 64 over the parts, with [`PART_SEPARATOR`] after each part, as 16
-/// lowercase hex digits. The same hash as the CodeClimate fingerprints of
-/// fallow.
-pub fn fingerprint(parts: &[&str]) -> String {
-    let mut hash = FNV_OFFSET;
-    for part in parts {
-        for byte in part.bytes().chain(std::iter::once(PART_SEPARATOR)) {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(FNV_PRIME);
-        }
-    }
-    format!("{hash:016x}")
 }
 
 /// The findings as a CodeClimate report: a JSON array with one issue for each

@@ -38,39 +38,6 @@ const FILE_MARKER_LINES: u32 = 10;
 /// The rule of a stale marker.
 pub const STALE_RULE: &str = "stale-suppression";
 
-/// The kinds that each check owns, apart from its name and the names of the
-/// boundary rules in the configuration.
-const KINDS: &[(&str, &[&str])] = &[
-    (
-        "deps",
-        &[
-            "unused-dependency",
-            "unused-dev-dependency",
-            "unused-build-dependency",
-            "unused-workspace-dependency",
-            "misplaced-dependency",
-            "unused-optional-dependency",
-            "feature-only-dependency",
-            "redundant-ignore",
-            "unused-feature",
-            "feature-unification-drift",
-        ],
-    ),
-    ("files", &["unused-file"]),
-    (
-        "visibility",
-        &[
-            "dead-public",
-            "unnecessary-public",
-            "unnecessary-restricted-visibility",
-        ],
-    ),
-    ("boundaries", &[]),
-    ("size", &["grown-file", "new-large-file"]),
-    ("complexity", &["complexity-crap"]),
-    ("dupes", &["code-duplication"]),
-];
-
 /// One marker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Marker {
@@ -265,6 +232,10 @@ pub struct Registry {
 #[derive(Debug, Default)]
 struct State {
     files: BTreeMap<String, Arc<Markers>>,
+    /// The markers of a file version that is not in the working tree, by
+    /// [`version_key`]. They replace the markers of the working file for the
+    /// findings of that check.
+    versions: BTreeMap<String, Arc<Markers>>,
     /// The markers that hid a finding, as `(path, line, check)`.
     used: BTreeSet<(String, u32, String)>,
     /// The number of hidden findings of each check.
@@ -307,7 +278,9 @@ impl Registry {
         path: &str,
         lines: Option<&std::ops::RangeInclusive<u32>>,
     ) -> bool {
-        let markers = self.markers(path);
+        let version = self.lock().versions.get(&version_key(check, path)).cloned();
+        let in_working_tree = version.is_none();
+        let markers = version.unwrap_or_else(|| self.markers(path));
         let rule = normalize(rule);
         let hit = markers.markers.iter().find(|marker| {
             let kind = marker.kinds.is_empty()
@@ -332,9 +305,22 @@ impl Registry {
             return false;
         };
         let mut state = self.lock();
-        state.used.insert((path.to_owned(), hit, check.to_owned()));
+        // The stale check reads the working file, where this line can hold
+        // another marker.
+        if in_working_tree {
+            state.used.insert((path.to_owned(), hit, check.to_owned()));
+        }
         *state.hidden.entry(check.to_owned()).or_default() += 1;
         true
+    }
+
+    /// Reads the markers for the findings of `check` in the Rust file `path`
+    /// from `text`, not from the working file.
+    pub fn read_from(&self, check: &str, path: &str, text: &str) {
+        let markers = Arc::new(Markers::of_rust(text));
+        self.lock()
+            .versions
+            .insert(version_key(check, path), markers);
     }
 
     /// The number of findings of `check` that a marker hid.
@@ -377,7 +363,7 @@ impl Registry {
                 .warned
                 .insert((path.to_owned(), marker.line, kind.clone()))
             {
-                crate::render::warn(&format!(
+                crate::console::warn(&format!(
                     "`{path}:{}`: the suppression kind `{kind}` names no check or rule",
                     marker.line
                 ));
@@ -413,9 +399,13 @@ impl Registry {
     /// The check that owns a kind. A check name or a rule name wins over a
     /// boundary rule with the same name.
     fn owner(&self, kind: &str) -> Option<&'static str> {
-        KINDS
-            .iter()
-            .find_map(|(check, kinds)| (*check == kind || kinds.contains(&kind)).then_some(*check))
+        check_name(kind)
+            .or_else(|| {
+                crate::registry::RULES
+                    .iter()
+                    .find(|rule| rule.suppress_kind && rule.id == kind)
+                    .map(|rule| rule.check)
+            })
             .or_else(|| self.boundary_rules.contains(kind).then_some("boundaries"))
     }
 
@@ -441,11 +431,17 @@ impl Registry {
     }
 }
 
+/// The key of the markers of `check` in a version of `path`. A check name has no
+/// `:`, so two pairs do not give the same key.
+fn version_key(check: &str, path: &str) -> String {
+    format!("{check}:{path}")
+}
+
 /// The static name of a check, for the shared finding shape.
 pub fn check_name(name: &str) -> Option<&'static str> {
-    KINDS
+    crate::registry::SUPPRESSIBLE_CHECKS
         .iter()
-        .map(|(check, _)| *check)
+        .copied()
         .find(|check| *check == name)
 }
 

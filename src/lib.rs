@@ -9,42 +9,58 @@
 // `.clippy.toml`.
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
+mod affected;
 mod agent;
 mod api;
 mod attrs;
 mod baseline;
 mod check;
 mod cli;
+mod console;
 mod deps;
 mod diff;
+mod doctor;
 mod error;
 mod explain;
 mod files;
 mod finding;
 mod fix;
+mod format;
+mod fsio;
 mod gates;
 mod graph;
 mod health;
 mod hooks;
 mod hotspots;
 mod init;
+mod macro_modules;
 mod modules;
 mod mutation;
 mod parse;
+mod part;
+mod policy;
+mod registry;
 mod render;
 mod report;
+mod rule_texts;
 mod rules;
+mod runner;
 mod schema;
 mod scope;
 mod section;
+mod source_set;
 mod structure;
 mod suppress;
+mod test_integrity;
 mod trace;
 mod visibility;
+mod work;
 mod workspace;
 
+#[cfg(test)]
+mod golden_tests;
+
 use std::ffi::OsString;
-use std::io;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -52,58 +68,67 @@ use fallow_report_protocol::exit_code::{EXIT_INVALID_INPUT, EXIT_OK};
 
 use crate::cli::Parsed;
 use crate::error::CliError;
+use crate::format::Format;
+use crate::runner::session::Session;
+use crate::runner::spec::RunSpec;
 
 /// Runs the CLI with the process arguments and returns the exit code.
 ///
 /// `args` starts with the binary name. Cargo runs the binary as
 /// `cargo-fallow fallow <args>`, and a direct call runs it as
 /// `cargo-fallow <args>`. Both forms give the same result.
+/// A build of `cargo fallow mutants` also starts the binary as its compiler wrapper.
 pub fn run(args: Vec<OsString>) -> ExitCode {
+    mutation::wrapper::run_if_wrapper(&args).unwrap_or_else(|| run_cli(args))
+}
+
+fn run_cli(args: Vec<OsString>) -> ExitCode {
     let args = cli::strip_cargo_subcommand(args);
     let parsed = cli::parse(&args);
     if let Some(code) = refuse_badge(&parsed) {
         return ExitCode::from(code);
     }
     let code = match parsed {
-        Parsed::Run(options) => check::run(&options),
+        Parsed::Run { options, preview } => check::run_with_preview(&options, preview),
         Parsed::Mutants(options) => run_mutants(&options),
-        Parsed::Deps(options) => run_deps(&options),
-        Parsed::Init(args) => init::run(&args).unwrap_or_else(|err| {
-            err.emit(args.format());
-            EXIT_INVALID_INPUT
-        }),
-        Parsed::Explain(args) => explain::run(&args).unwrap_or_else(|err| {
-            err.emit(args.format());
-            EXIT_INVALID_INPUT
-        }),
-        Parsed::Fix(args) => fix::run(&args).unwrap_or_else(|err| {
-            err.emit(args.format());
-            EXIT_INVALID_INPUT
-        }),
-        Parsed::Files(args) => run_files(&args),
-        Parsed::Visibility(options) => run_visibility(&options),
+        Parsed::Deps(options) => exit_code(deps_report(&options), options.format),
+        Parsed::Init(args) => exit_code(init::run(&args), args.format()),
+        Parsed::Doctor(args) => exit_code(doctor::run(&args), args.format()),
+        Parsed::Explain(args) => exit_code(explain::run(&args), args.format()),
+        Parsed::Fix(args) => exit_code(fix::run(&args), args.format()),
+        Parsed::Files(args) => exit_code(
+            run_single(&RunSpec::files(&args), args.format()),
+            args.format(),
+        ),
+        Parsed::Visibility(options) => exit_code(visibility_report(&options), options.format),
         Parsed::PreciseWorker(args) => visibility::precise::run_worker_command(&args),
-        Parsed::Structure(command) => structure::run(&command),
+        Parsed::Structure(command) => exit_code(run_structure(&command), command.format()),
         Parsed::Watchdog {
             roots,
             sweep,
+            extra_sweep,
             remove,
         } => {
-            mutation::guard::run_watchdog(&roots, sweep.as_deref(), remove);
+            mutation::guard::run_watchdog(&roots, sweep.as_deref(), extra_sweep.as_deref(), remove);
             EXIT_OK
         }
         Parsed::Hooks(command) => hooks::run(&command),
         Parsed::Agent(command) => agent::run(&command),
-        Parsed::Schema => match render::write_stdout(schema::text().trim_end()) {
-            Ok(()) => EXIT_OK,
-            Err(err) => {
-                CliError::output(&err).emit(cli::Format::Human);
-                EXIT_INVALID_INPUT
-            }
-        },
+        Parsed::Tests(command) => exit_code(run_tests(&command), command.format()),
+        Parsed::Schema => write_schema(),
         Parsed::Exit(code) => code,
     };
     ExitCode::from(code)
+}
+
+fn write_schema() -> u8 {
+    match console::write_stdout(schema::text().trim_end()) {
+        Ok(()) => EXIT_OK,
+        Err(err) => {
+            render::error::emit(&CliError::output(&err), Format::Human);
+            EXIT_INVALID_INPUT
+        }
+    }
 }
 
 /// Stops a command other than `check` that asks for `--format badge`, before
@@ -117,78 +142,96 @@ fn refuse_badge(parsed: &Parsed) -> Option<u8> {
         Parsed::Fix(args) => args.format(),
         Parsed::Explain(args) => args.format(),
         Parsed::Init(args) => args.format(),
+        Parsed::Doctor(args) => args.format(),
         Parsed::Structure(command) => command.format(),
+        Parsed::Tests(command) => command.format(),
         _ => return None,
     };
-    (format == cli::Format::Badge).then(|| {
-        CliError::new(
-            error::ErrorCode::InvalidArgument,
-            "`--format badge` needs the health score of `cargo fallow check`",
-        )
-        .with_help("Run `cargo fallow check --format badge`.")
-        .emit(format);
+    (format == Format::Badge).then(|| {
+        render::error::emit(
+            &CliError::new(
+                error::ErrorCode::InvalidArgument,
+                "`--format badge` needs the health score of `cargo fallow check`",
+            )
+            .with_help("Run `cargo fallow check --format badge`."),
+            format,
+        );
         EXIT_INVALID_INPUT
     })
 }
 
-/// Runs the `visibility` command and returns the process exit code.
-fn run_visibility(options: &cli::VisibilityOptions) -> u8 {
-    visibility_report(options).unwrap_or_else(|err| {
-        err.emit(options.format);
+/// The exit code of a command. An error goes to the output of `format`.
+fn exit_code(result: Result<u8, CliError>, format: Format) -> u8 {
+    result.unwrap_or_else(|err| {
+        render::error::emit(&err, format);
         EXIT_INVALID_INPUT
     })
 }
 
-fn visibility_report(options: &cli::VisibilityOptions) -> Result<u8, CliError> {
-    if options.trace.is_some() {
-        crate::trace::check_format(options.format, "visibility")?;
-    }
-    let progress = render::Progress::new(options.quiet);
-    progress.step("Reading cargo metadata");
-    let workspace = workspace::load(options.manifest_path.as_deref(), &options.cargo_flags)?;
-    let options = &visibility::config::resolve(&workspace, options)?;
-    // `--kind` narrows the findings, so a baseline entry of another kind is
-    // not stale.
-    let scope = scope::Scope::load(&workspace, &options.scope)?.narrowed(!options.kinds.is_empty());
-    progress.step("Building the module graph");
-    let production = graph::Production {
-        bins: options.production.clone(),
+/// Runs a `tests` command and writes its output.
+fn run_tests(command: &affected::Command) -> Result<u8, CliError> {
+    let text = match affected::run(command)? {
+        affected::Output::Json(report) => section::pretty(&section::with_header(report)?)?,
+        affected::Output::Text(text) => text,
+        affected::Output::Exit(code) => return Ok(code),
     };
-    // The code of a consumer workspace counts as a use.
-    let extended = visibility::consumers::extend(&workspace, options)?;
-    let graph_workspace = extended
-        .as_ref()
-        .map_or(&workspace, |extended| &extended.workspace);
-    let module_graph = graph::build(graph_workspace, &production);
+    console::write_report(&text).map_err(|err| CliError::output(&err))?;
+    Ok(EXIT_OK)
+}
+
+/// Runs a command with one check and writes its report.
+fn run_single(spec: &RunSpec, format: Format) -> Result<u8, CliError> {
+    render::single::write(&runner::run(spec)?.single()?, format)
+}
+
+/// Runs one structure subcommand and writes its report.
+fn run_structure(command: &cli::StructureCommand) -> Result<u8, CliError> {
+    use cli::StructureCommand as Command;
+    let format = command.format();
+    match command {
+        Command::Boundaries(args) => run_single(&RunSpec::boundaries(args), format),
+        Command::Size(args) => run_single(&RunSpec::size(args)?, format),
+        Command::Complexity(args) => run_single(&RunSpec::complexity(args), format),
+        Command::Dupes(args) => match &args.trace {
+            Some(fingerprint) => dupes_trace(args, fingerprint),
+            None => run_single(&RunSpec::dupes(args), format),
+        },
+        Command::Api(args) => {
+            let (scope, checked) = api::run(args)?;
+            render::single::write(&part::Single::new(&scope, checked)?, format)
+        }
+    }
+}
+
+/// Runs the `visibility` command.
+fn visibility_report(options: &visibility::config::VisibilityOptions) -> Result<u8, CliError> {
+    let spec = RunSpec::visibility(options);
     if let Some(target) = &options.trace {
-        progress.step("Tracing the item");
-        let check_options =
-            visibility::check_options(options, workspace.root.as_std_path().to_path_buf());
-        let traced =
-            visibility::trace::trace(&module_graph, &check_options, &options.kinds, target)?;
-        return crate::trace::write(options.format, &traced.human(), &traced);
+        return visibility_trace(&spec, options.format, target);
     }
-    progress.step("Checking the visibility");
     let Some(limits) = options.precise else {
-        return scope
-            .annotate(
-                visibility::fast_report(&module_graph, options, &workspace, &scope).section()?,
-            )?
-            .write(options.format);
+        return run_single(&spec, options.format);
     };
+    let progress = console::Progress::new(options.quiet);
+    let run = runner::resolve(&spec, progress)?;
+    let session = run.session();
+    let module_graph = &*session.visibility_graph()?.graph;
+    let phase = progress.phase("Checking the visibility");
+    let workspace = &run.workspace;
     let check_options =
-        visibility::check_options(options, workspace.root.clone().into_std_path_buf());
-    let mut analysis = visibility::analyze(&module_graph, &check_options);
+        visibility::check_options(&run.visibility, workspace.root.clone().into_std_path_buf());
+    let mut analysis = visibility::analyze(module_graph, &check_options);
+    drop(phase);
     progress.step("Deciding the undecided candidates with rust-analyzer");
-    let run = visibility::precise::Run {
+    let precise_run = visibility::precise::Run {
         manifest: workspace.root.join("Cargo.toml").into_std_path_buf(),
         root: workspace.root.as_std_path(),
         target_dir: workspace.target_dir.as_std_path(),
         limits,
     };
-    let summary = visibility::precise::decide(&module_graph, &mut analysis, &run)?;
-    visibility::refine(&module_graph, &check_options, &mut analysis);
-    visibility::skip_generated(&module_graph, &mut analysis);
+    let summary = visibility::precise::decide(module_graph, &mut analysis, &precise_run)?;
+    visibility::refine(module_graph, &check_options, &mut analysis);
+    visibility::skip_generated(module_graph, &mut analysis);
     // A gate must not pass on a part of the decisions.
     if options.fail_on_issues && summary.incomplete() {
         return Err(error::CliError::new(
@@ -204,44 +247,99 @@ fn visibility_report(options: &cli::VisibilityOptions) -> Result<u8, CliError> {
         ));
     }
     if summary.left > 0 {
-        render::warn(&summary.human_line());
+        console::warn(&summary.human_line());
     }
     let precise = Some(summary);
-    analysis.retain_kinds(&options.kinds);
-    analysis.retain_scope(&module_graph, &scope);
+    analysis.retain_kinds(&run.visibility.kinds);
+    analysis.retain_scope(module_graph, &run.scope);
     let mut report = visibility::report::VisibilityReport::new(visibility::report::Inputs {
-        graph: &module_graph,
+        graph: module_graph,
         analysis: &analysis,
         precise,
-        enforced: options.fail_on_issues,
+        enforced: run.enforces(report::RustGateName::VisibilityFindings),
     });
-    report.regate(scope.rules());
-    scope.annotate(report.section()?)?.write(options.format)
+    report.regate(run.scope.rules());
+    let single = crate::part::Single::new(&run.scope, report.checked())?;
+    render::single::write(&single, options.format)
 }
 
-/// Runs the `files` command and returns the process exit code.
-fn run_files(args: &files::FilesArgs) -> u8 {
-    files::run(args)
-        .and_then(|section| section.write(args.format()))
-        .unwrap_or_else(|err| {
-            err.emit(args.format());
-            EXIT_INVALID_INPUT
-        })
+/// Runs `visibility --trace` and writes the trace.
+fn visibility_trace(spec: &RunSpec, format: Format, target: &str) -> Result<u8, CliError> {
+    trace::check_format(format, "visibility")?;
+    let progress = console::Progress::new(spec.quiet);
+    let run = runner::resolve(spec, progress)?;
+    let session = run.session();
+    let module_graph = &*session.visibility_graph()?.graph;
+    progress.step("Tracing the item");
+    let check_options = visibility::check_options(
+        &run.visibility,
+        run.workspace.root.clone().into_std_path_buf(),
+    );
+    let traced =
+        visibility::trace::trace(module_graph, &check_options, &run.visibility.kinds, target)?;
+    trace::write(format, &traced.human(), &traced)
 }
 
-/// Runs the `deps` command and returns the process exit code.
-fn run_deps(options: &deps::Options) -> u8 {
-    deps_report(options).unwrap_or_else(|err| {
-        err.emit(options.format);
-        EXIT_INVALID_INPUT
-    })
-}
-
+/// Runs the `deps` command.
 fn deps_report(options: &deps::Options) -> Result<u8, CliError> {
     if let Some(target) = &options.trace {
-        return deps::trace::run(options, target);
+        return deps_trace(options, target);
     }
-    deps::run(options)?.write(options.format)
+    run_single(&RunSpec::deps(options), options.format)
+}
+
+/// Runs `deps --trace` and writes the trace. It reads no scope, no rules table
+/// and no baseline.
+fn deps_trace(options: &deps::Options, target: &str) -> Result<u8, CliError> {
+    trace::check_format(options.format, "deps")?;
+    let progress = console::Progress::new(options.quiet);
+    let (workspace, metadata) = runner::load_resolved(
+        options.manifest_path.as_deref(),
+        &options.cargo_flags,
+        progress,
+    )?;
+    let no_flags = visibility::config::VisibilityOptions::table_only();
+    let files = runner::make_source_set(
+        workspace.root.as_std_path(),
+        runner::SourceNeeds {
+            graph: true,
+            ..Default::default()
+        },
+    );
+    let session = Session::new(&workspace, &no_flags, progress, &files);
+    let module_graph = session.graph();
+    progress.step("Tracing the dependency");
+    let traced = deps::trace::trace(&workspace, &metadata, module_graph, target)?;
+    trace::write(options.format, &traced.human(), &traced)
+}
+
+/// Runs `dupes --trace` for the fingerprint and writes the trace. It reads no
+/// scope, no rules table and no baseline.
+fn dupes_trace(args: &structure::DupesArgs, fingerprint: &str) -> Result<u8, CliError> {
+    use structure::{dupes, source};
+    let format = args.common.format;
+    trace::check_format(format, "dupes")?;
+    let spec = RunSpec::dupes(args);
+    let progress = console::Progress::new(spec.quiet);
+    let workspace = runner::load(spec.manifest_path.as_deref(), &spec.cargo_flags, progress)?;
+    let settings = runner::clone_settings(&workspace, &spec.clones)?;
+    let phase = progress.phase("Reading the source files");
+    let loaded = source::load(
+        &workspace,
+        source::Needs {
+            functions: false,
+            tokens: Some((settings.mode, settings.ignore_imports)),
+        },
+    );
+    drop(phase);
+    let no_gates = dupes::Enforce {
+        clones: false,
+        threshold: false,
+    };
+    let scope = scope::Scope::default();
+    let all = dupes::report(&loaded, &settings, no_gates, &scope, progress)?;
+    let traced = dupes::trace::trace(&all.findings, fingerprint)?;
+    trace::write(format, &traced.human(), &traced)
 }
 
 /// Runs the `mutants` command and returns the process exit code.
@@ -251,10 +349,7 @@ fn run_mutants(options: &mutation::run::Options) -> u8 {
         (None, Some(id)) => inspect_report(options, id),
         (None, None) => mutants_report(options),
     };
-    result.unwrap_or_else(|err| {
-        err.emit(options.format);
-        EXIT_INVALID_INPUT
-    })
+    exit_code(result, options.format)
 }
 
 fn mutants_report(options: &mutation::run::Options) -> Result<u8, CliError> {
@@ -267,7 +362,8 @@ fn mutants_report(options: &mutation::run::Options) -> Result<u8, CliError> {
         )
         .with_help("Run the command again with more free memory. The journal keeps the results."));
     }
-    render::mutants::report_section(&report)?.write(options.format)
+    let single = crate::part::Single::plain(render::mutants::checked(report));
+    render::single::write(&single, options.format)
 }
 
 /// Gives the kill matrix of a saved report the proposal of `--keep`, and prints
@@ -289,10 +385,10 @@ fn replay_report(options: &mutation::run::Options, path: &Path) -> Result<u8, Cl
             )
         })?;
     let text = match options.format {
-        cli::Format::Json => to_json(&replay.report)?,
+        Format::Json => section::report_text(&replay.report)?,
         _ => render::mutants::replay_human(&replay),
     };
-    render::write_stdout(text.trim_end()).map_err(|err| CliError::output(&err))?;
+    console::write_stdout(text.trim_end()).map_err(|err| CliError::output(&err))?;
     Ok(EXIT_OK)
 }
 
@@ -300,24 +396,24 @@ fn inspect_report(options: &mutation::run::Options, id: &str) -> Result<u8, CliE
     human_or_json(options.format, "--inspect")?;
     let report = mutation::run::inspect(options, id)?;
     let text = match options.format {
-        cli::Format::Json => to_json(&report)?,
+        Format::Json => section::report_text(&report)?,
         _ => render::mutants::inspect_human(&report),
     };
-    render::write_stdout(text.trim_end()).map_err(|err| CliError::output(&err))?;
+    console::write_stdout(text.trim_end()).map_err(|err| CliError::output(&err))?;
     Ok(EXIT_OK)
 }
 
 /// Refuses each format but the human one and JSON for the `flag` of `mutants`.
-fn human_or_json(format: cli::Format, flag: &str) -> Result<(), CliError> {
+fn human_or_json(format: Format, flag: &str) -> Result<(), CliError> {
     if matches!(
         format,
-        cli::Format::Sarif
-            | cli::Format::Codeclimate
-            | cli::Format::Compact
-            | cli::Format::Markdown
-            | cli::Format::GithubAnnotations
-            | cli::Format::GithubSummary
-            | cli::Format::Badge
+        Format::Sarif
+            | Format::Codeclimate
+            | Format::Compact
+            | Format::Markdown
+            | Format::GithubAnnotations
+            | Format::GithubSummary
+            | Format::Badge
     ) {
         return Err(CliError::new(
             error::ErrorCode::InvalidArgument,
@@ -328,8 +424,4 @@ fn human_or_json(format: cli::Format, flag: &str) -> Result<(), CliError> {
         .with_help("Use `--format human` or `--format json`."));
     }
     Ok(())
-}
-
-fn to_json(value: &impl serde::Serialize) -> Result<String, CliError> {
-    serde_json::to_string_pretty(value).map_err(|err| CliError::output(&io::Error::other(err)))
 }

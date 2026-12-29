@@ -5,7 +5,7 @@
 //! decides it, see [`cfg_constant`] and [`cfg_value_all_features`].
 
 use ra_ap_syntax::ast::{self, HasAttrs};
-use ra_ap_syntax::{AstNode, AstToken, SyntaxNode};
+use ra_ap_syntax::{AstNode, AstToken, SyntaxKind, SyntaxNode, TextSize};
 
 /// The strongest class of the attributes on one node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +30,23 @@ pub fn attributes_of(node: &SyntaxNode) -> AttrClass {
     class
 }
 
+/// The start of the first attribute or keyword of a node. The parser puts the
+/// comments above an item in the node of the item, also a comment at the end of
+/// the line before it.
+pub fn start_after_comments(node: &SyntaxNode) -> TextSize {
+    node.children_with_tokens()
+        .find(|child| {
+            !matches!(
+                child.kind(),
+                SyntaxKind::WHITESPACE | SyntaxKind::COMMENT | SyntaxKind::DOC_COMMENT
+            )
+        })
+        .map_or_else(
+            || node.text_range().start(),
+            |child| child.text_range().start(),
+        )
+}
+
 /// The text between the brackets of an attribute, without whitespace.
 pub fn attr_body(attr: &ast::Attr) -> String {
     let text: String = attr
@@ -46,6 +63,31 @@ pub fn attr_body(attr: &ast::Attr) -> String {
     body.trim_start_matches('[')
         .trim_end_matches(']')
         .to_owned()
+}
+
+/// The body of each attribute that `attr` can apply, in the form of
+/// [`attr_body`]: the attributes inside `cfg_attr(..)`, because one `cfg`
+/// branch can apply them, or else the attribute itself.
+pub fn applied_bodies(attr: &ast::Attr) -> Vec<String> {
+    match attr.meta() {
+        Some(meta @ ast::Meta::CfgAttrMeta(_)) => {
+            let mut bodies = Vec::new();
+            push_applied(&meta, &mut bodies);
+            bodies
+        }
+        _ => vec![attr_body(attr)],
+    }
+}
+
+fn push_applied(meta: &ast::Meta, bodies: &mut Vec<String>) {
+    match meta {
+        ast::Meta::CfgAttrMeta(list) => {
+            for inner in list.metas() {
+                push_applied(&inner, bodies);
+            }
+        }
+        _ => bodies.push(compact(meta.syntax())),
+    }
 }
 
 pub fn classify(body: &str) -> AttrClass {
@@ -113,6 +155,20 @@ pub fn only_in_tests(condition: &str) -> bool {
         return !parts.is_empty() && parts.iter().all(|part| only_in_tests(part));
     }
     false
+}
+
+/// True when a `cfg` condition with no whitespace can only hold when rustdoc
+/// collects the doc tests: `doctest`, `all(..)` with such a part, or `any(..)`
+/// with only such parts.
+pub fn only_in_doc_tests(condition: &str) -> bool {
+    let parts = |name: &str| {
+        let list = condition.strip_prefix(name)?.strip_suffix(')')?;
+        Some(split_list(list))
+    };
+    condition == "doctest"
+        || parts("all(").is_some_and(|parts| parts.into_iter().any(only_in_doc_tests))
+        || parts("any(")
+            .is_some_and(|parts| !parts.is_empty() && parts.into_iter().all(only_in_doc_tests))
 }
 
 /// The value of a `cfg` condition with no whitespace in a build with all

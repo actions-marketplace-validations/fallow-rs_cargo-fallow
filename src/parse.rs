@@ -30,6 +30,7 @@
 //! target in `fuzz/` can include it.
 
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
 pub use ra_ap_syntax::Edition;
@@ -141,9 +142,21 @@ pub enum ParseOutcome {
     TooDeep,
 }
 
+/// The number of bounded parses in this process.
+static PARSES: AtomicU64 = AtomicU64::new(0);
+
+/// The number of bounded parses in this process.
+pub fn parse_count() -> u64 {
+    PARSES.load(Ordering::Relaxed)
+}
+
 /// Parses `source` as a Rust file of `edition` without a stack overflow.
 ///
 /// See [`ParseOutcome`] for the results.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "fuzz target calls parse_source directly")
+)]
 pub fn parse_source(source: &str, edition: Edition) -> ParseOutcome {
     match with_parsed(source, edition, |_, _| ()) {
         Ok(()) => ParseOutcome::Parsed,
@@ -163,6 +176,22 @@ pub fn with_parsed<T: Send>(
     edition: Edition,
     visit: impl FnOnce(&SourceFile, &str) -> T + Send,
 ) -> Result<T, ParseOutcome> {
+    let mut visit = Some(visit);
+    let mut found = None;
+    visit_parsed(source, edition, &mut |file, text| {
+        found = visit.take().map(|visit| visit(file, text));
+    })?;
+    // `visit_parsed` calls the visitor one time when it returns `Ok`.
+    found.ok_or(ParseOutcome::Panicked)
+}
+
+/// The part of [`with_parsed`] that does not depend on the result type, so the
+/// binary has one copy of it.
+fn visit_parsed(
+    source: &str,
+    edition: Edition,
+    visit: &mut (dyn FnMut(&SourceFile, &str) + Send),
+) -> Result<(), ParseOutcome> {
     let source = normalize_line_endings(strip_byte_order_mark(source));
     let Some(stack) = scan_depth(&source, edition).and_then(stack_need) else {
         return Err(ParseOutcome::TooDeep);
@@ -428,11 +457,12 @@ fn run_with_stack<T: Send>(
 
 /// Parses `source` on the current thread and runs `visit` on the tree. Call it
 /// only through [`run_with_stack`].
-fn parse_and_visit<T>(
+fn parse_and_visit(
     source: &str,
     edition: Edition,
-    visit: impl FnOnce(&SourceFile, &str) -> T,
-) -> Result<T, ParseOutcome> {
+    visit: &mut (dyn FnMut(&SourceFile, &str) + Send),
+) -> Result<(), ParseOutcome> {
+    PARSES.fetch_add(1, Ordering::Relaxed);
     #[expect(
         clippy::disallowed_methods,
         reason = "the one parse site; it runs on the sized stack of `with_parsed`"
@@ -450,7 +480,10 @@ fn parse_and_visit<T>(
         return Err(ParseOutcome::TooDeep);
     }
     match parsed.errors().len() {
-        0 => Ok(visit(&parsed.tree(), source)),
+        0 => {
+            visit(&parsed.tree(), source);
+            Ok(())
+        }
         count => Err(ParseOutcome::Failed {
             error_count: u32::try_from(count).unwrap_or(u32::MAX),
         }),

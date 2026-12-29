@@ -19,11 +19,10 @@
 //! - a trailing comma.
 
 use ra_ap_syntax::ast::{self, HasAttrs, HasGenericParams, HasName};
-use ra_ap_syntax::{AstNode, NodeOrToken, SyntaxKind, SyntaxNode, SyntaxToken};
+use ra_ap_syntax::{AstNode, NodeOrToken, SyntaxKind, SyntaxNode, SyntaxToken, WalkEvent};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::attrs::{attr_body, split_list};
-use crate::parse::{Edition, with_parsed};
+use crate::attrs::{attr_body, split_list, start_after_comments};
 use crate::structure::source::{LineIndex, is_space_or_comment};
 
 /// The facts of one named item.
@@ -43,41 +42,116 @@ pub struct Facts {
     /// The lines of each `use` item and each `impl` block with
     /// `#[doc(hidden)]`.
     pub hidden_lines: FxHashSet<u32>,
+    /// Normalized `(line, "macro_name\0tokens")` of each item-level macro call.
+    pub macro_calls: Vec<(u32, String)>,
 }
 
-/// Reads the facts of `text`. A file that does not parse gives no facts.
-pub fn facts(text: &str, edition: Edition) -> Facts {
-    with_parsed(text, edition, |file, normalized| {
-        let index = LineIndex::new(normalized);
-        let mut found = Facts::default();
-        for node in file.syntax().descendants() {
-            if matches!(node.kind(), SyntaxKind::USE | SyntaxKind::IMPL) {
-                if is_hidden(&node) {
-                    let first = index.position(node.text_range().start()).0;
-                    let last = index.end_line(node.text_range().end());
-                    found.hidden_lines.extend(first..=last);
-                }
-                continue;
-            }
-            let Some(name) = ast::AnyHasName::cast(node.clone()).and_then(|named| named.name())
-            else {
-                continue;
-            };
-            let Some(skip) = skipped_children(node.kind()) else {
-                continue;
-            };
-            let line = index.position(name.syntax().text_range().start()).0;
-            let fact = Fact {
-                hidden: is_hidden(&node),
-                header: header(&node, skip),
-            };
-            found
-                .items
-                .insert((line, crate::attrs::plain_name(&name)), fact);
+/// Reads the facts of a parsed file. `text` is the text of the syntax tree.
+pub fn facts_of(file: &ast::SourceFile, text: &str) -> Facts {
+    let index = LineIndex::new(text);
+    let mut found = Facts::default();
+    let mut preorder = file.syntax().preorder();
+    while let Some(event) = preorder.next() {
+        if let WalkEvent::Enter(node) = event
+            && visit_node(&node, &index, &mut found)
+        {
+            preorder.skip_subtree();
         }
+    }
+    found
+}
+
+/// Records the facts of `node` and returns `true` when its subtree can hold no
+/// further API items.
+fn visit_node(node: &SyntaxNode, index: &LineIndex, found: &mut Facts) -> bool {
+    match node.kind() {
+        SyntaxKind::BLOCK_EXPR
+        | SyntaxKind::TOKEN_TREE
+        | SyntaxKind::ATTR
+        | SyntaxKind::PARAM_LIST
+        | SyntaxKind::GENERIC_PARAM_LIST
+        | SyntaxKind::WHERE_CLAUSE
+        | SyntaxKind::RET_TYPE
+        | SyntaxKind::TYPE_BOUND_LIST
+        | SyntaxKind::VISIBILITY => return true,
+        SyntaxKind::MACRO_CALL => {
+            record_macro_call(node, index, found);
+            return true;
+        }
+        SyntaxKind::USE => {
+            record_hidden_lines(node, index, found);
+            return true;
+        }
+        SyntaxKind::IMPL => {
+            record_hidden_lines(node, index, found);
+            return false;
+        }
+        _ => {}
+    }
+    let Some(skip) = skipped_children(node.kind()) else {
+        return false;
+    };
+    if let Some(name) = ast::AnyHasName::cast(node.clone()).and_then(|named| named.name()) {
+        let line = index.position(name.syntax().text_range().start()).0;
+        let fact = Fact {
+            hidden: is_hidden(node),
+            header: header(node, skip),
+        };
         found
-    })
-    .unwrap_or_default()
+            .items
+            .insert((line, crate::attrs::plain_name(&name)), fact);
+    }
+    is_leaf_item(node.kind())
+}
+
+fn record_hidden_lines(node: &SyntaxNode, index: &LineIndex, found: &mut Facts) {
+    if is_hidden(node) {
+        let first = index.position(start_after_comments(node)).0;
+        let last = index.end_line(node.text_range().end());
+        found.hidden_lines.extend(first..=last);
+    }
+}
+
+fn record_macro_call(node: &SyntaxNode, index: &LineIndex, found: &mut Facts) {
+    let Some(call) = ast::MacroCall::cast(node.clone()) else {
+        return;
+    };
+    let Some(name) = call
+        .path()
+        .and_then(|path| path.segment())
+        .and_then(|segment| segment.name_ref())
+    else {
+        return;
+    };
+    let line = index.position(start_after_comments(node)).0;
+    let mut buf = format!("{}\0", name.text());
+    let mut first = true;
+    for token in node
+        .descendants_with_tokens()
+        .filter_map(NodeOrToken::into_token)
+    {
+        if !is_space_or_comment(token.kind()) {
+            if !first {
+                buf.push(' ');
+            }
+            first = false;
+            buf.push_str(token.text());
+        }
+    }
+    found.macro_calls.push((line, buf));
+}
+
+fn is_leaf_item(kind: SyntaxKind) -> bool {
+    matches!(
+        kind,
+        SyntaxKind::FN
+            | SyntaxKind::MACRO_RULES
+            | SyntaxKind::MACRO_DEF
+            | SyntaxKind::CONST
+            | SyntaxKind::STATIC
+            | SyntaxKind::TYPE_ALIAS
+            | SyntaxKind::RECORD_FIELD
+    )
 }
 
 /// The child kinds that the header of an item of `kind` leaves out, or
@@ -112,7 +186,8 @@ fn is_hidden(node: &SyntaxNode) -> bool {
 
 fn header(node: &SyntaxNode, skip: &[SyntaxKind]) -> String {
     let mut emitter = Emitter {
-        tokens: Vec::new(),
+        buf: String::with_capacity(64),
+        pending_comma: false,
         generics: generic_names(node),
     };
     let mut after_eq = false;
@@ -131,7 +206,7 @@ fn header(node: &SyntaxNode, skip: &[SyntaxKind]) -> String {
             NodeOrToken::Node(_) => {}
         }
     }
-    drop_trailing_commas(&emitter.tokens).join(" ")
+    emitter.buf
 }
 
 /// The generic parameters of the item and of the `impl` block or the trait
@@ -181,9 +256,10 @@ fn param_name(param: &ast::GenericParam) -> Option<String> {
     }
 }
 
-/// Writes the normalized tokens of a header.
+/// Writes the normalized tokens of a header directly into one buffer.
 struct Emitter {
-    tokens: Vec<String>,
+    buf: String,
+    pending_comma: bool,
     generics: FxHashMap<String, String>,
 }
 
@@ -214,7 +290,16 @@ impl Emitter {
                 .map(|name| name.rsplit("::").next().unwrap_or(name))
                 .collect();
             names.sort_unstable();
-            self.tokens.push(format!("#[derive({})]", names.join(",")));
+            flush_comma(&mut self.buf, &mut self.pending_comma, false);
+            push_sep(&mut self.buf);
+            self.buf.push_str("#[derive(");
+            for (index, name) in names.iter().enumerate() {
+                if index > 0 {
+                    self.buf.push(',');
+                }
+                self.buf.push_str(name);
+            }
+            self.buf.push_str(")]");
         }
     }
 
@@ -256,33 +341,56 @@ impl Emitter {
             return;
         }
         let text = token.text();
-        let mapped = self.generics.get(text).cloned();
-        self.tokens.push(mapped.unwrap_or_else(|| text.to_owned()));
+        let emitted = if self.generics.is_empty() {
+            text
+        } else {
+            self.generics.get(text).map_or(text, String::as_str)
+        };
+        emit_token(&mut self.buf, &mut self.pending_comma, emitted);
     }
 }
 
-/// The tokens without a comma before a closing delimiter or at the end: the
-/// comma is layout only.
-fn drop_trailing_commas(tokens: &[String]) -> Vec<&str> {
-    tokens
-        .iter()
-        .enumerate()
-        .filter(|(index, token)| {
-            *token != ","
-                || tokens
-                    .get(index + 1)
-                    .is_some_and(|next| !matches!(next.as_str(), ")" | ">" | "]" | "}"))
-        })
-        .map(|(_, token)| token.as_str())
-        .collect()
+fn push_sep(buf: &mut String) {
+    if !buf.is_empty() {
+        buf.push(' ');
+    }
+}
+
+fn flush_comma(buf: &mut String, pending_comma: &mut bool, closing: bool) {
+    if *pending_comma {
+        *pending_comma = false;
+        if !closing {
+            push_sep(buf);
+            buf.push(',');
+        }
+    }
+}
+
+/// Appends `text` to `buf` and drops any comma that precedes a closing
+/// delimiter or the end of the header.
+fn emit_token(buf: &mut String, pending_comma: &mut bool, text: &str) {
+    if text == "," {
+        flush_comma(buf, pending_comma, false);
+        *pending_comma = true;
+        return;
+    }
+    let closing = matches!(text, ")" | ">" | "]" | "}");
+    flush_comma(buf, pending_comma, closing);
+    push_sep(buf);
+    buf.push_str(text);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parse::{Edition, with_parsed};
+
+    fn facts(text: &str) -> Facts {
+        with_parsed(text, Edition::Edition2024, facts_of).unwrap_or_default()
+    }
 
     fn one(text: &str, name: &str) -> Fact {
-        facts(text, Edition::Edition2024)
+        facts(text)
             .items
             .into_iter()
             .find(|((_, found), _)| found == name)
@@ -333,7 +441,13 @@ mod tests {
         let text = "#[doc(hidden)]\npub fn secret() {}\npub fn open() {}\n#[doc(hidden)]\npub use a::B;\n#[doc(hidden)]\nimpl S {\n    pub fn m() {}\n}\n";
         assert!(one(text, "secret").hidden);
         assert!(!one(text, "open").hidden);
-        let lines = facts(text, Edition::Edition2024).hidden_lines;
+        let lines = facts(text).hidden_lines;
         assert!(lines.contains(&5) && lines.contains(&7) && !lines.contains(&3));
+        // The comment at the end of a line is in the node of the next item.
+        for hidden in ["pub use a::C;", "impl C {}"] {
+            let text = format!("pub use a::B; // stable\n#[doc(hidden)]\n{hidden}\n");
+            let lines = facts(&text).hidden_lines;
+            assert!(!lines.contains(&1) && lines.contains(&2), "{text}");
+        }
     }
 }

@@ -6,10 +6,12 @@
 //! fallow gate (`fallow-gate.sh`) and this gate never remove each other.
 
 use std::fs;
-use std::io::{self, Write as _};
+use std::io;
 use std::path::Path;
 
 use serde_json::{Map, Value, json};
+
+use crate::fsio::Mode;
 
 use super::files::{Outcome, read_error, write_error};
 
@@ -85,7 +87,7 @@ impl Harness {
     pub fn command(self) -> String {
         let script = self.script_path();
         let walk = format!(
-            "d=\"$(pwd)\"; until [ -f \"$d/{script}\" ] || [ -e \"$d/.git\" ] || [ \"$d\" = / ]; do d=\"$(dirname \"$d\")\"; done; if [ -f \"$d/{script}\" ]; then exec \"$d/{script}\"; fi; "
+            "d=\"${{PWD:-$(pwd)}}\"; until [ -f \"$d/{script}\" ] || [ -e \"$d/.git\" ] || [ \"$d\" = / ]; do d=\"${{d%/*}}\"; d=\"${{d:-/}}\"; done; if [ -f \"$d/{script}\" ]; then exec \"$d/{script}\"; fi; "
         );
         match self {
             Self::Claude => format!(
@@ -105,8 +107,8 @@ impl Harness {
     }
 }
 
-/// The start of each handler command that cargo-fallow writes.
-const HANDLER_START: &str = "d=\"$(pwd)\"; until ";
+/// The prefixes of handler commands that cargo-fallow writes or wrote.
+const HANDLER_STARTS: [&str; 2] = ["d=\"${PWD:-$(pwd)}\"; until ", "d=\"$(pwd)\"; until "];
 
 /// True when a handler belongs to cargo-fallow: a walk-up command with the
 /// gate script. The match uses the shape, not the exact text, so a newer
@@ -116,7 +118,12 @@ fn owned(handler: &Value) -> bool {
     handler
         .get("command")
         .and_then(Value::as_str)
-        .is_some_and(|command| command.starts_with(HANDLER_START) && command.contains(OWNED_SUFFIX))
+        .is_some_and(|command| {
+            HANDLER_STARTS
+                .iter()
+                .any(|start| command.starts_with(start))
+                && command.contains(OWNED_SUFFIX)
+        })
 }
 
 /// Reads a JSON object file. A missing or empty file is an empty object. A
@@ -159,14 +166,8 @@ fn write_object(path: &Path, map: &Map<String, Value>) -> Result<(), String> {
     let mut text = serde_json::to_string_pretty(map).map_err(|err| err.to_string())?;
     text.push('\n');
     // The rename replaces a link that appears after the check of the path.
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut file =
-        tempfile::NamedTempFile::new_in(parent).map_err(|err| write_error(path, &err))?;
-    file.write_all(text.as_bytes())
-        .map_err(|err| write_error(path, &err))?;
-    file.persist(path)
-        .map(drop)
-        .map_err(|err| write_error(path, &err.error))
+    crate::fsio::write_owned(path, text.as_bytes(), Mode::Keep)
+        .map_err(|err| write_error(path, &err))
 }
 
 /// The `PreToolUse` entries of a configuration, without the cargo-fallow
@@ -398,6 +399,33 @@ mod tests {
         assert!(!owned(&mine));
         assert!(owned(&Harness::Claude.handler()));
         assert!(owned(&Harness::Codex.handler()));
+    }
+
+    #[test]
+    fn an_older_handler_prefix_is_recognized_and_replaced() {
+        let root = temp();
+        let path = root.path().join(".claude/settings.json");
+        fs::create_dir_all(root.path().join(".claude")).unwrap_or_else(|err| panic!("{err}"));
+        let legacy = json!({
+            "type": "command",
+            "command": "d=\"$(pwd)\"; until [ -f \"$d/.claude/hooks/cargo-fallow-gate.sh\" ] || [ -e \"$d/.git\" ] || [ \"$d\" = / ]; do d=\"$(dirname \"$d\")\"; done; exit 0",
+        });
+        assert!(owned(&legacy));
+        let existing = json!({
+            "hooks": { "PreToolUse": [{ "matcher": "Bash", "hooks": [legacy] }] },
+        });
+        fs::write(&path, existing.to_string()).unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(
+            install(root.path(), Harness::Claude, false),
+            Ok(Outcome::Updated)
+        );
+        let value = read(&path);
+        let entries = value["hooks"]["PreToolUse"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["hooks"][0], Harness::Claude.handler());
     }
 
     #[cfg(unix)]

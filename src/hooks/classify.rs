@@ -10,10 +10,12 @@
 //! 2. A loose pass for text with quotes, escapes or expansions, which the scan
 //!    can split wrong (`git -C "a b" commit`, `sh -c 'git push'`). It drops
 //!    the quote and escape characters and finds a `git` word with a later
-//!    `commit` or `push` word, or with an expansion such as `git $cmd`.
+//!    `commit` or `push` word, or with an expansion in the place of the
+//!    subcommand (`git $cmd`). An expansion after a built-in subcommand in
+//!    `ARGUMENT_SUBCOMMANDS` counts as an argument.
 //!
-//! A wrong match only adds a check, and a check of clean code passes. So each
-//! pass errs on the side of a match.
+//! A wrong match adds a check, and a check of code with a finding blocks. So
+//! each pass errs on the side of a match only when the subcommand is not known.
 //!
 //! The scan also collects the folders that the write can target: a `cd <dir>`
 //! before it, `-C <dir>`, `--work-tree <dir>`, the parent of a `--git-dir`
@@ -51,7 +53,7 @@ const VALUE_OPTIONS: [&str; 7] = [
 ];
 
 /// The characters that separate two simple commands.
-const OPERATORS: [char; 6] = [';', '|', '&', '(', ')', '\n'];
+const OPERATORS: [char; 7] = [';', '|', '&', '(', ')', '`', '\n'];
 
 /// Returns the git write in `command`, or `None` when the command does not
 /// write with git.
@@ -205,33 +207,309 @@ fn join(base: &str, dir: &str) -> String {
     }
 }
 
+/// The git subcommands after which an expansion is an argument. Each one is
+/// a built-in subcommand, and an alias cannot replace a built-in subcommand.
+/// None of them runs its arguments as a command, and only `commit` and `push`
+/// make a commit or a push. The literal word already gives the kind of those
+/// two.
+const ARGUMENT_SUBCOMMANDS: [&str; 22] = [
+    "add",
+    "blame",
+    "branch",
+    "cat-file",
+    "checkout",
+    "commit",
+    "describe",
+    "diff",
+    "log",
+    "ls-files",
+    "ls-tree",
+    "merge-base",
+    "push",
+    "remote",
+    "reset",
+    "restore",
+    "rev-list",
+    "rev-parse",
+    "show",
+    "status",
+    "switch",
+    "tag",
+];
+
+/// What the loose pass knows before one word of a simple command.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// The next word is the name of a command.
+    Command,
+    /// After a command wrapper such as `env`, `command`, `exec`, `nice` or
+    /// `sudo`. Flags and assignments stay here until the wrapped command appears.
+    Wrapper,
+    /// Waiting for the value of one wrapper option, such as `env -u NAME`.
+    WrapperValue,
+    /// After a shell binary (`sh`, `bash`, `dash`, `zsh`) before `-c`.
+    Shell,
+    /// Waiting for the value of one shell option, such as `bash -o pipefail`.
+    ShellValue,
+    /// After the name of a command that is not git.
+    NoGit,
+    /// After `git` and its plain flags: the next word is the subcommand.
+    Subcommand,
+    /// Waiting for the value of one git option, such as `git -C DIR`.
+    SubcommandValue,
+    /// After a subcommand of `ARGUMENT_SUBCOMMANDS`: an expansion is an argument.
+    Argument,
+    /// After any other word: an expansion can still be the subcommand.
+    Unknown,
+}
+
+impl Place {
+    /// The kinds of write that `word` gives in this place.
+    fn kinds(self, word: &str) -> &'static [WriteKind] {
+        if matches!(
+            self,
+            Self::Command
+                | Self::Wrapper
+                | Self::WrapperValue
+                | Self::Shell
+                | Self::ShellValue
+                | Self::NoGit
+        ) {
+            return &[];
+        }
+        match word {
+            "commit" => &[WriteKind::Commit],
+            "push" => &[WriteKind::Push],
+            _ if self == Self::Subcommand
+                && word.contains('$')
+                && !(word.starts_with('-') && word.contains('=')) =>
+            {
+                &[WriteKind::Commit, WriteKind::Push]
+            }
+            _ if matches!(self, Self::SubcommandValue | Self::Unknown) && word.starts_with('$') => {
+                &[WriteKind::Commit, WriteKind::Push]
+            }
+            _ => &[],
+        }
+    }
+
+    /// The place after `word`.
+    fn after(self, word: &str) -> Self {
+        if is_git(word) {
+            return Self::Subcommand;
+        }
+        match self {
+            Self::Command | Self::Wrapper => self.after_command_or_wrapper(word),
+            Self::WrapperValue => Self::Wrapper,
+            Self::Shell => after_shell(word),
+            Self::ShellValue => Self::Shell,
+            Self::Subcommand => after_subcommand(word),
+            Self::SubcommandValue => Self::Subcommand,
+            Self::NoGit | Self::Argument | Self::Unknown => self,
+        }
+    }
+
+    /// Transitions from `Command` or `Wrapper`.
+    fn after_command_or_wrapper(self, word: &str) -> Self {
+        if is_command_prefix(word) {
+            return Self::Command;
+        }
+        if is_shell_command(word) {
+            return Self::Shell;
+        }
+        if is_command_wrapper(word) {
+            return Self::Wrapper;
+        }
+        if is_assignment(word) {
+            return self;
+        }
+        if self == Self::Wrapper {
+            if is_wrapper_value_option(word) {
+                return Self::WrapperValue;
+            }
+            if word.starts_with('-') {
+                return Self::Wrapper;
+            }
+        }
+        if command_name_has_expansion(word) {
+            return Self::Subcommand;
+        }
+        Self::NoGit
+    }
+
+    /// The place at the start of a substitution. A parenthesis can also be text
+    /// in quotes, so the place after an unknown git argument stays wide.
+    fn opened(self) -> Self {
+        match self {
+            Self::Command
+            | Self::Wrapper
+            | Self::WrapperValue
+            | Self::Shell
+            | Self::ShellValue
+            | Self::NoGit
+            | Self::Subcommand => Self::Command,
+            Self::SubcommandValue | Self::Argument | Self::Unknown => Self::Unknown,
+        }
+    }
+
+    /// The place at the end of a substitution. `around` is the place of the
+    /// command around it. A group inside a non-git command without a literal
+    /// `git` word returns to `NoGit`; a place that waits for a subcommand
+    /// otherwise stays wide.
+    fn closed(self, around: Option<Self>, group_has_git: bool) -> Self {
+        if around == Some(Self::NoGit) && !group_has_git {
+            return Self::NoGit;
+        }
+        match self {
+            Self::Subcommand | Self::SubcommandValue | Self::Unknown => Self::Unknown,
+            Self::Command
+            | Self::Wrapper
+            | Self::WrapperValue
+            | Self::Shell
+            | Self::ShellValue
+            | Self::NoGit
+            | Self::Argument => around.unwrap_or(self),
+        }
+    }
+}
+
+/// Transitions from `Place::Shell` (`sh`, `bash`, `dash`, `zsh`).
+fn after_shell(word: &str) -> Place {
+    if word == "-c" {
+        return Place::Command;
+    }
+    if word == "-o" {
+        return Place::ShellValue;
+    }
+    if word.starts_with('-') {
+        return Place::Shell;
+    }
+    Place::NoGit
+}
+
+/// Transitions from `Place::Subcommand`.
+fn after_subcommand(word: &str) -> Place {
+    if is_plain_flag(word) {
+        return Place::Subcommand;
+    }
+    if matches!(word, "-C" | "--work-tree" | "--git-dir") || VALUE_OPTIONS.contains(&word) {
+        return Place::SubcommandValue;
+    }
+    if ARGUMENT_SUBCOMMANDS.contains(&word) {
+        return Place::Argument;
+    }
+    Place::Unknown
+}
+
+/// Normalizes quotes, escapes, operators and substitutions for the loose pass.
+fn normalize_loose(command: &str) -> String {
+    let mut text = String::with_capacity(command.len());
+    let mut in_backquote = false;
+    for c in command.chars() {
+        match c {
+            '\'' | '"' | '\\' => {}
+            ';' | '|' | '&' | '\n' => text.push_str(" ; "),
+            '(' => text.push_str(" ( "),
+            ')' => text.push_str(" ) "),
+            '`' => {
+                text.push_str(if in_backquote { " ) " } else { " $ ( " });
+                in_backquote = !in_backquote;
+            }
+            _ => text.push(c),
+        }
+    }
+    text
+}
+
+/// True when the basename of `word` holds a `$` expansion and can name `git`.
+fn command_name_has_expansion(word: &str) -> bool {
+    word.rsplit('/')
+        .next()
+        .is_some_and(|base| base.contains('$'))
+}
+
+/// True for a shell keyword or group delimiter that precedes a command name.
+fn is_command_prefix(word: &str) -> bool {
+    matches!(
+        word,
+        "{" | "}" | "!" | "then" | "do" | "else" | "elif" | "if" | "while" | "until" | "eval"
+    )
+}
+
+/// True for a wrapper command whose flags and assignments precede the wrapped
+/// command name.
+fn is_command_wrapper(word: &str) -> bool {
+    let base = word.rsplit('/').next().unwrap_or(word);
+    matches!(
+        base,
+        "env" | "command" | "exec" | "nohup" | "nice" | "time" | "sudo"
+    )
+}
+
+/// True for a wrapper option whose value is the next word.
+fn is_wrapper_value_option(word: &str) -> bool {
+    matches!(word, "-u" | "-C" | "-S" | "-a" | "-n" | "-g")
+}
+
+/// True for a POSIX shell whose `-c` option runs a command string.
+fn is_shell_command(word: &str) -> bool {
+    let base = word.rsplit('/').next().unwrap_or(word);
+    matches!(base, "sh" | "bash" | "dash" | "zsh")
+}
+
+/// True for a global flag of git with no value, such as `--no-pager`.
+fn is_plain_flag(word: &str) -> bool {
+    word.starts_with('-')
+        && !word.contains(['=', '$'])
+        && !matches!(word, "-C" | "--work-tree" | "--git-dir")
+        && !VALUE_OPTIONS.contains(&word)
+}
+
+/// True for a variable assignment before a command, such as `NAME=value`.
+fn is_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    })
+}
+
 /// The loose pass: the kinds of write in a command with quotes, escapes or
-/// expansions. An expansion after `git` counts as both kinds, because it can
-/// be either. An expansion as the command name counts as `git`.
+/// expansions. An expansion as the command name counts as `git`. An expansion
+/// after `git` counts as both kinds unless a subcommand in
+/// `ARGUMENT_SUBCOMMANDS` came first.
 fn loose_kinds(command: &str) -> Vec<WriteKind> {
     if !command.contains(['\'', '"', '\\', '$', '`']) {
         return Vec::new();
     }
-    let text: String = command
-        .chars()
-        .filter(|c| !matches!(c, '\'' | '"' | '\\'))
-        .map(|c| if matches!(c, '`' | '(' | ')') { ' ' } else { c })
-        .collect();
+    let text = normalize_loose(command);
     let mut kinds = Vec::new();
-    for segment in text.split([';', '|', '&', '\n']) {
-        let mut seen_git = false;
-        for (index, word) in segment.split_whitespace().enumerate() {
-            // An expansion in the place of the command name can be git.
-            if is_git(word) || (index == 0 && word.starts_with('$')) {
-                seen_git = true;
-            } else if seen_git && word.starts_with('$') {
-                kinds.extend([WriteKind::Commit, WriteKind::Push]);
-            } else if seen_git && word == "commit" {
-                kinds.push(WriteKind::Commit);
-            } else if seen_git && word == "push" {
-                kinds.push(WriteKind::Push);
+    let mut place = Place::Command;
+    let mut group_has_git = false;
+    let mut around = Vec::new();
+    for word in text.split_whitespace() {
+        place = match word {
+            ";" => Place::Command,
+            "(" => {
+                around.push((place, group_has_git));
+                group_has_git = false;
+                place.opened()
             }
-        }
+            ")" => {
+                let outer = around.pop();
+                let next = place.closed(outer.map(|(p, _)| p), group_has_git);
+                if let Some((_, outer_has_git)) = outer {
+                    group_has_git |= outer_has_git;
+                }
+                next
+            }
+            _ => {
+                group_has_git |= is_git(word);
+                kinds.extend_from_slice(place.kinds(word));
+                place.after(word)
+            }
+        };
     }
     kinds
 }
@@ -330,5 +608,168 @@ mod tests {
         assert_eq!(git_dir_parent("/x/repo.git"), None);
         assert_eq!(git_dir_parent(".git"), Some(".".to_owned()));
         assert_eq!(git_dir_parent("/.git/"), Some("/".to_owned()));
+    }
+
+    #[test]
+    fn an_expansion_is_a_write_only_in_the_place_of_the_subcommand() {
+        let cases: &[(&str, &[WriteKind])] = &[
+            (r#"git diff "$BASE""#, &[]),
+            ("git log $x", &[]),
+            (r#"git --no-pager diff "$BASE"..HEAD"#, &[]),
+            (r#"git show "$SHA":src/lib.rs"#, &[]),
+            (r#"BASE=main; git merge-base "$BASE" HEAD"#, &[]),
+            (r#"sh -c 'git diff "$BASE"'"#, &[]),
+            (
+                r#"git diff "$(git merge-base "$BASE" HEAD)" -- "$FILE""#,
+                &[],
+            ),
+            (r#"[ "$(git rev-parse HEAD)" = "$SHA" ]"#, &[]),
+            (r#"git commit -m "$MSG""#, &[WriteKind::Commit]),
+            (r#"git push origin "$BRANCH""#, &[WriteKind::Push]),
+            (
+                r#"git diff "$BASE" && git commit -m x"#,
+                &[WriteKind::Commit],
+            ),
+            ("git $SUB", &[WriteKind::Commit, WriteKind::Push]),
+            ("git --no-pager $SUB", &[WriteKind::Commit, WriteKind::Push]),
+            (
+                r#"git -C "$DIR" status"#,
+                &[WriteKind::Commit, WriteKind::Push],
+            ),
+            (
+                r#"git -c "user.name=Jane Doe" $SUB"#,
+                &[WriteKind::Commit, WriteKind::Push],
+            ),
+            (
+                r#"git --git-dir="$(git rev-parse --git-dir)" $SUB"#,
+                &[WriteKind::Commit, WriteKind::Push],
+            ),
+            (
+                r#"NAME="$(git log -1)" $GIT $SUB"#,
+                &[WriteKind::Commit, WriteKind::Push],
+            ),
+            (
+                r#"git frobnicate "$x""#,
+                &[WriteKind::Commit, WriteKind::Push],
+            ),
+            ("$GIT $SUB", &[WriteKind::Commit, WriteKind::Push]),
+            (
+                r#"git stash push "$f""#,
+                &[WriteKind::Commit, WriteKind::Push],
+            ),
+            ("($GIT $SUB)", &[WriteKind::Commit, WriteKind::Push]),
+            (
+                r#"git diff "$($GIT $SUB)""#,
+                &[WriteKind::Commit, WriteKind::Push],
+            ),
+            (
+                r#"git status "`$GIT $SUB`""#,
+                &[WriteKind::Commit, WriteKind::Push],
+            ),
+            (
+                "git -C `git rev-parse --show-toplevel` $SUB",
+                &[WriteKind::Commit, WriteKind::Push],
+            ),
+            (
+                r#"git diff "$($CMD)""#,
+                &[WriteKind::Commit, WriteKind::Push],
+            ),
+            (
+                r#"git commit -m "$($CMD)""#,
+                &[WriteKind::Commit, WriteKind::Push],
+            ),
+            (
+                r#"git diff "$(eval "$CMD")""#,
+                &[WriteKind::Commit, WriteKind::Push],
+            ),
+            (
+                r#"git -"$FLAG" diff $SUB"#,
+                &[WriteKind::Commit, WriteKind::Push],
+            ),
+            (r#"cp "$(mktemp)" "$a" "$b""#, &[]),
+            (r#"echo "($a) $b""#, &[]),
+            (r#"test "$($BIN --version)" = "$EXPECTED""#, &[]),
+            (r#"cp "$($MK)" "$dst""#, &[]),
+            (r#"echo `$TOOL` "$x""#, &[]),
+            ("awk '{ if ($3 > 5) print $1 }' f", &[]),
+            (r#"curl -H "Authorization: $($TOKEN_CMD)" "$URL""#, &[]),
+            ("env $(which git) commit", &[WriteKind::Commit]),
+            (
+                r#"git --git-dir="$(cd a; pwd)" commit"#,
+                &[WriteKind::Commit],
+            ),
+            ("NAME=x $GIT commit", &[WriteKind::Commit]),
+        ];
+        for &(command, expected) in cases {
+            assert_eq!(kinds(command), expected, "{command}");
+        }
+    }
+
+    #[test]
+    fn backticks_mid_word_expansions_and_wrappers_are_classified() {
+        let cases: &[(&str, &[WriteKind])] = &[
+            (
+                r"git `printf '\x63ommit'` -am x",
+                &[WriteKind::Commit, WriteKind::Push],
+            ),
+            (
+                "git com`printf mit` -am x",
+                &[WriteKind::Commit, WriteKind::Push],
+            ),
+            ("`cat cmd` commit -am x", &[WriteKind::Commit]),
+            (
+                "rest=mit; git com$rest -am x",
+                &[WriteKind::Commit, WriteKind::Push],
+            ),
+            (
+                "rest=mit; git com${rest} -am x",
+                &[WriteKind::Commit, WriteKind::Push],
+            ),
+            (
+                "git com$(printf mit) -am x",
+                &[WriteKind::Commit, WriteKind::Push],
+            ),
+            ("x=it; g$x commit -am x", &[WriteKind::Commit]),
+            ("x=g; ${x}it commit -am x", &[WriteKind::Commit]),
+            ("env $CMD commit -am x", &[WriteKind::Commit]),
+            ("env -i FOO=1 $CMD commit -am x", &[WriteKind::Commit]),
+            ("env -u FOO $CMD commit -am x", &[WriteKind::Commit]),
+            ("command -p $CMD commit -am x", &[WriteKind::Commit]),
+            ("command eval \"$CMD commit -am x\"", &[WriteKind::Commit]),
+            ("exec $CMD commit -am x", &[WriteKind::Commit]),
+            ("exec -a name $CMD commit -am x", &[WriteKind::Commit]),
+            ("nice -n 10 $CMD commit -am x", &[WriteKind::Commit]),
+            ("sudo -u bob $CMD commit -am x", &[WriteKind::Commit]),
+            ("time { $CMD commit -am x; }", &[WriteKind::Commit]),
+            ("sh -c '$CMD commit -am x'", &[WriteKind::Commit]),
+            ("sh -c 'eval \"$CMD commit -am x\"'", &[WriteKind::Commit]),
+            (r#"bash -c "$CMD commit -am x""#, &[WriteKind::Commit]),
+            ("bash -c '{ $CMD commit -am x; }'", &[WriteKind::Commit]),
+            ("bash -c '! $CMD commit -am x'", &[WriteKind::Commit]),
+            (
+                "bash -o pipefail -c '$CMD commit -am x'",
+                &[WriteKind::Commit],
+            ),
+            (r#"eval "$CMD commit -am x""#, &[WriteKind::Commit]),
+            ("{ $CMD commit -am x; }", &[WriteKind::Commit]),
+            ("! $CMD commit -am x", &[WriteKind::Commit]),
+            ("if true; then $CMD commit -am x; fi", &[WriteKind::Commit]),
+            (
+                "git -C dir com$rest -am x",
+                &[WriteKind::Commit, WriteKind::Push],
+            ),
+            ("NAME=$FOO echo commit", &[]),
+            (r#"sh -c 'echo "$HOME"'"#, &[]),
+            (r#"eval "$(brew shellenv)""#, &[]),
+            (r#"git diff "`git merge-base HEAD main`""#, &[]),
+            (r#"git fetch origin "pull/$PR/head""#, &[]),
+            (r#"git rebase "origin/$BASE""#, &[]),
+            (r#"cd ~/git/app && bash "$SCRIPT" "$ARG""#, &[]),
+            (r#"cd ~/git/app && ./target/$PROFILE/foo "$ARG""#, &[]),
+            (r#"cd ~/git/app && eval "$(mise activate $SHELL)""#, &[]),
+        ];
+        for &(command, expected) in cases {
+            assert_eq!(kinds(command), expected, "{command}");
+        }
     }
 }

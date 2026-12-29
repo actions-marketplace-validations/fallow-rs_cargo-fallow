@@ -2,11 +2,11 @@
 
 use std::collections::BTreeMap;
 
-use fallow_report_protocol::{GateOutcome, GateStatus};
+use fallow_report_protocol::GateOutcome;
 use serde::Serialize;
 
-use crate::gates::RustGateName as Gate;
-use crate::report::TOOL_VERSION;
+use crate::report::RustGateName as Gate;
+use crate::report::{PROTOCOL_VERSION, TOOL_VERSION};
 use crate::scope::Scope;
 
 /// The version of the report shape of the structure checks. A change that
@@ -17,6 +17,8 @@ pub const SCHEMA_VERSION: u32 = 1;
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 #[schemars(rename = "Report_of_{S}")]
 pub struct Report<S, F> {
+    /// The version of the shared report protocol.
+    pub protocol_version: u32,
     /// The version of the report shape.
     pub schema_version: u32,
     /// The version of cargo-fallow.
@@ -39,6 +41,7 @@ impl<S, F> Report<S, F> {
     /// A report with the version fields set.
     pub fn new(kind: &'static str, summary: S, findings: Vec<F>) -> Self {
         Self {
+            protocol_version: PROTOCOL_VERSION,
             schema_version: SCHEMA_VERSION,
             version: TOOL_VERSION,
             kind,
@@ -108,63 +111,17 @@ impl Action {
 pub fn shared_actions(actions: &[Action]) -> Vec<crate::finding::Action> {
     actions
         .iter()
-        .map(|action| crate::finding::Action {
-            kind: action.kind.to_owned(),
-            auto_fixable: action.auto_fixable,
-            description: action.description.clone(),
+        .map(|action| {
+            crate::finding::Action::new(
+                action.kind,
+                action.auto_fixable,
+                action.description.as_str(),
+            )
         })
         .collect()
-}
-
-/// The outcome of a gate that counts findings and fails on one or more.
-pub fn count_gate(count: usize, enforced: bool) -> GateOutcome {
-    let status = if count == 0 {
-        GateStatus::Pass
-    } else {
-        GateStatus::Fail
-    };
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "a finding count never approaches the f64 integer limit"
-    )]
-    let observed = count as f64;
-    GateOutcome {
-        status,
-        enforced,
-        observed: Some(observed),
-        threshold: Some(0.0),
-        threshold_label: None,
-        files: Vec::new(),
-    }
 }
 
 /// The word for `count` things.
 pub const fn plural<'a>(count: usize, one: &'a str, many: &'a str) -> &'a str {
     if count == 1 { one } else { many }
-}
-
-/// The human line of one gate.
-pub fn gate_line(gate: Gate, outcome: &GateOutcome) -> String {
-    let status = match outcome.status {
-        GateStatus::Pass => "pass",
-        GateStatus::Warn => "warn",
-        GateStatus::Fail => "fail",
-        GateStatus::Skipped => "skipped",
-    };
-    let enforced = if outcome.enforced {
-        ""
-    } else {
-        ", not enforced"
-    };
-    format!("  {}: {status}{enforced}", gate.as_str())
-}
-
-/// The gate block of the human output.
-pub fn gates_text(outcomes: &BTreeMap<Gate, GateOutcome>) -> String {
-    let mut text = String::from("Gates:");
-    for (gate, outcome) in outcomes {
-        text.push('\n');
-        text.push_str(&gate_line(*gate, outcome));
-    }
-    text
 }

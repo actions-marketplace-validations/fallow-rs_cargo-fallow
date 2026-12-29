@@ -57,7 +57,7 @@ cargo fallow visibility --precise
 | `--public-crate <CRATE>` | A library whose exported items are an external API. Each other library is internal. The flag can repeat. |
 | `--uniform-fields` | When all fields of a struct have the same written visibility, the command changes them as a group. |
 | `--kind <KIND>` | Report only this kind: `dead-public`, `unnecessary-public` or `unnecessary-restricted-visibility`. The flag can repeat. |
-| `--fail-on-issues` | Exit 1 when the run has a finding. |
+| `--fail-on-issues` | Exit 1 when a finding has the `error` severity. |
 | `--locked`, `--offline`, `--frozen` | Give the flag to `cargo metadata`. |
 | `--changed-since <REF>` | Report only the findings in the files that changed since the fork point of `REF`. See [Changed files](adoption.md#changed-files). |
 | `--save-baseline <PATH>`, `--baseline <PATH>`, `--fail-on-stale-baseline` | Save the findings, or leave out the saved findings. See [Baselines](adoption.md#baselines). |
@@ -65,8 +65,9 @@ cargo fallow visibility --precise
 | `--precise` | Decide the undecided candidates with rust-analyzer. See below. |
 | `--trace <CRATE::PATH>` | Show each use and each credit that keeps one item, instead of the report. See [Trace](trace.md). |
 
-You can set the same options in the `[workspace.metadata.fallow.visibility]`
-table of the root `Cargo.toml`. A flag has priority over the table. A list
+You can set `production`, `exclude-crates`, `public-crates`, `uniform-fields`,
+`consumers` and `kinds` in the `[workspace.metadata.fallow.visibility]` table
+of the root `Cargo.toml`. A flag has priority over the table. A list
 flag replaces the list of the table, and `--uniform-fields` turns the option
 on. If the table has an unknown key, the run stops with exit code 2 and the
 code `CARGO_FALLOW_INVALID_CONFIG`.
@@ -111,20 +112,41 @@ expansion:
 
 - each item with the name of a method call or a field access, because the
   type of the receiver is unknown,
+- each field of a struct that the code makes from a base, as in
+  `Config { size: 1, ..base }`, because the base needs each field to be visible.
+  The command follows type aliases that a module declares. For example, with
+  `type Made = Config;`, the update `Made { ..base }` uses each field of `Config`.
+  This covers plain code, macro tokens, proc-macro output and documentation
+  code blocks. The command cannot identify the struct when a macro variable
+  supplies its name, as in `$name { ..base }`,
 - each item with a name in macro tokens, in an attribute or in a
   documentation code block. A string in macro tokens or an attribute can be a
   format string, so its captured names count as uses too. This covers `{name}`
-  and a width or a precision `name$`, as in `format!("{label:>width$}")`,
+  and a width or a precision `name$`, as in `format!("{label:>width$}")`. A
+  name in the body of an exported macro counts in each crate that can call it,
+- each item with the last name of a path or an import that the command cannot
+  follow, for example through a re-export in the body of a macro. An alias
+  stands for the name before `as`,
 - each item that the output tokens of a proc-macro crate name. See
   [Proc-macro output](#proc-macro-output),
 - items of trait impls, `#[macro_export]` macros and proc-macro entry points,
 - items under an attribute macro, for example the fields of a
-  `#[napi(object)]` struct,
+  `#[napi(object)]` struct. FFI export attributes (`#[napi]`,
+  `#[wasm_bindgen]` and `#[pyclass]`) always count as attribute macros, also
+  when paired with a non-standard derive or wrapped in `cfg_attr`,
 - items under `allow(dead_code)` or `expect(dead_code)`, also when the
-  attribute is on an enclosing item, module or file,
+  attribute is on an enclosing item, module or file. An attribute inside
+  `cfg_attr(..)` counts the same as a plain one,
+- each trait that is in scope at a use of a name that the trait declares,
+  because a glob import can bring the trait into scope,
+- each `mod` item and each re-export in the tokens of a macro call, because the
+  macro can need its keyword. The items in the file of that module can get a
+  finding,
+- `pub` items that only a build with `cfg(doctest)` compiles, because rustdoc
+  runs the code blocks of their documentation,
 - items behind a glob re-export.
 
-Two other uses keep an item at its visibility, because the change would add
+Three other uses keep an item at its visibility, because the change would add
 a warning:
 
 - A type in the signature of an item that stays `pub`. Parameter and return
@@ -144,7 +166,13 @@ a warning:
   fragment. The output of the macro can hold a `pub` item that names the
   type.
 
-The command ignores `cfg` conditions. It reads the code of each branch.
+The command ignores `cfg` conditions. It reads the code of each branch. When a
+name means one item in one build and another item in another build, each of the
+two counts as used. A `use` in the tokens of a macro call, such as `cfg_if!`,
+is an import.
+
+The command cannot follow a struct update through a local type alias, an
+associated type or an alias that a macro defines.
 
 ### Proc-macro output
 
@@ -213,6 +241,33 @@ can get a finding:
 - a name in the `quote!` tokens of a library crate that is no helper crate
   of a proc-macro crate.
 
+### Code that the graph does not have
+
+The compiler reads some code that the command cannot read. The JSON report lists
+each place in `graph.gaps`:
+
+| `kind` | The code |
+| --- | --- |
+| `unread-file` | A file that the command cannot read or parse, or a module folder that it cannot access. |
+| `opaque-include` | The file of an `include!` call. The path is not a literal, for example `include!(concat!(env!("OUT_DIR"), "/gen.rs"))`, or the command cannot read the file. |
+| `macro-include` | The file of a macro that calls `include!`, for example `tonic::include_proto!`. |
+
+This code can name the items of its own crate and the `pub` items of the
+dependencies. It can also use the `pub` members of an indirect dependency. The
+command puts those items in `undecided`, not in `findings`. `summary.held` counts
+them.
+
+If the package has a build script, the code of an `include!` can name only the
+dependencies that the build script names as `name::`. `cargo fallow deps` uses
+the same rule.
+
+The code of a `macro-include` is often alone in its module. It can then name the
+items of its own crate only when the build script writes a path with `crate::`,
+`super::` or `self::`. When a crate has more than one such call, the code of one
+call can also name the module of another call.
+
+### Generated files
+
 The command reports no finding in a generated file, because a code generator
 sets the visibility in that file. A file is generated when a comment in its
 first ten lines has one of these texts:
@@ -221,22 +276,34 @@ first ten lines has one of these texts:
 - `AUTOGENERATED FILE. DO NOT EDIT.`
 - `Generated by <x>. Do not edit.` or `Generated from <x>. Do not edit.`
 
+The `@generated` marker counts only when the comment states that the file is
+generated. These comments make a file generated:
+
+- `// @generated`
+- `// @generated by <x>`, also with `from`, `automatically`, `do not edit` or
+  `SignedSource<<x>>` after the marker
+- `// This file is @generated by <x>.`
+- `// Automatically @generated bindings for <x>`
+- ``//! `SeaORM` Entity, @generated by <x>``
+
+A `//!` comment can have the same forms, except the marker alone. These
+comments do not make a file generated:
+
+- a comment that only mentions the marker, for example
+  `// Skips files with an @generated comment`
+- a marker in backticks or quotes
+- a negation, for example `// This file is not @generated`
+- a `///` comment, because it documents one item and not the file
+
 The items of a generated file still count as uses of other items. A file in
 `OUT_DIR` is not in the source tree, so the command never reports it.
 
-The command cannot read the file of an `include!` call when the path is not
-a literal, for example `include!(concat!(env!("OUT_DIR"), "/gen.rs"))`. The
-included code can name the items of its own crate and the `pub` items of the
-dependencies. The command puts those items in `undecided`, not in `findings`.
-If the package has a build script, the command uses only the dependencies
-that the build script names as `name::`. `cargo fallow deps` uses the same
-rule.
-
 ## Output
 
-The JSON report has `schema_version`, `version`, `kind` (`visibility`),
-`language`, `mode` (`fast` or `precise`), `total_issues`, `summary`,
-`gate_outcomes`, `precise`, `graph`, `crates`, `findings` and `undecided`.
+The JSON report has `protocol_version`, `schema_version`, `version`, `kind`
+(`visibility`), `language`, `type_aware`, `mode` (`fast` or `precise`), `total_issues`,
+`summary`, `gate_outcomes`, `precise`, `graph`, `crates`, `findings` and
+`undecided`.
 
 Each finding has an `actions` array. The first action has the type
 `change-visibility`. The action gives the written keyword (`from`), the new
@@ -252,17 +319,23 @@ A `change-visibility` action of a finding has `auto_fixable: true`, and
 - the action of a `dead-public` finding and of a finding with
   `test_only: true`, because a smaller keyword makes the compiler report dead
   code. Put `#[cfg(test)]` on an item that only tests use;
+- the action of a name in a `pub use` with a `{...}` group, because the keyword
+  applies to each name of the group. For an `unnecessary-public` finding with
+  `test_only: false`, move the name to its own `pub(crate) use`;
 - the action of each undecided candidate.
 
 `undecided` lists the candidates that are used only by a name match without a
-type. These candidates are not findings. With `--format sarif`, the command
+type, and the candidates that code in `graph.gaps` can use (`summary.held`).
+These candidates are not findings. `--precise` does not decide a held
+candidate. With `--format sarif`, the command
 writes one result for each finding. The level of a result follows the
 severity of its finding: `error` by default, `warning` for a rule at `warn`.
 The gate is `visibility-findings`.
 
 ## Precise mode
 
-`--precise` checks only the undecided candidates. These are method calls on
+`--precise` checks only the undecided candidates that no gap of the graph
+holds. These are method calls on
 a type that the syntax does not show, and names in macro output. A worker
 process loads the workspace into rust-analyzer and runs the build scripts and
 the proc-macros. Then the worker uses name resolution and type inference to
@@ -313,6 +386,10 @@ stay undecided. In that case:
 - With `--fail-on-issues`, the run stops with exit code 2 and the code
   `CARGO_FALLOW_PRECISE_FAILED`, because the worker checked only part of the
   candidates and the gate result would be incomplete.
+
+`type_aware.enabled` is `true` when the worker decided a candidate, also when a
+limit stopped the worker later. `type_aware.version` is then the version of the
+`ra_ap_*` crates. A run with no decision has `enabled: false`.
 
 `precise.elapsed_ms`, `precise.load_ms` and `precise.search_ms` are run times,
 so their values change from run to run. The other fields of the JSON report

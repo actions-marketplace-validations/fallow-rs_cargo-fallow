@@ -7,13 +7,15 @@
 //!    repeat crosses a file end.
 //! 2. A suffix array and an LCP array give each repeat of at least
 //!    `min-tokens` tokens. All places of one repeat form one raw group.
-//! 3. In one file, a place that overlaps the place before it is dropped. A
-//!    group needs two places.
+//! 3. In one file, a place can start inside the place before it. The tokens
+//!    between the two starts are then one copy, and the next copy follows
+//!    directly. A copy of at least `min-tokens` tokens gives its own group. In
+//!    the longer group, the place that overlaps is dropped. A group needs two
+//!    places.
 //! 4. From the longest group down, a group whose token ranges a kept group
 //!    already covers is dropped.
 //! 5. A group under `min-lines` lines is dropped. With `skip-local`, a group
-//!    with all places in one folder is dropped. Places in one file whose lines
-//!    overlap join.
+//!    with all places in one folder is dropped.
 //! 6. From the most tokens down, a group whose line ranges kept groups already
 //!    cover is dropped.
 //! 7. A `// fallow-ignore-next-line code-duplication` comment above a place
@@ -42,23 +44,23 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
-use xxhash_rust::xxh3::xxh3_64;
+use xxhash_rust::xxh3::{Xxh3, xxh3_64};
 
 use crate::baseline::{Entry, Region};
+use crate::console::{Progress, printable};
 use crate::error::{CliError, ErrorCode};
 use crate::finding::{self as shared, Category, Draft, Impact, Location, Severity};
-use crate::gates::RustGateName as Gate;
-use crate::render::Progress;
+use crate::gates::count_gate;
+use crate::modules::matches_prefix;
+use crate::report::RustGateName as Gate;
 use crate::scope::Scope;
-use crate::section::{Section, to_value};
-use crate::structure::DupesArgs;
+use crate::section::{Checked, Detail, Facts, Section};
+use crate::structure::config::Duplication;
 pub use crate::structure::config::Mode;
-use crate::structure::config::{self, Duplication, matches_prefix};
-use crate::structure::report::{Action, Report, count_gate, gates_text, plural, shared_actions};
-use crate::structure::sarif;
-use crate::structure::source::{self, File, Loaded, Needs, Skipped};
-use crate::workspace;
+use crate::structure::report::{Action, Report, plural, shared_actions};
+use crate::structure::source::{File, Loaded, Skipped};
 
 /// The rule of a clone group.
 pub const DUPES_RULE: &str = "code-duplication";
@@ -213,86 +215,6 @@ pub struct Summary {
     pub skipped_files: Vec<Skipped>,
 }
 
-pub fn run(args: &DupesArgs) -> Result<Section, CliError> {
-    let (workspace, settings, progress) = settings(args)?;
-    // `--threshold` is the flag of the threshold gate. A threshold from the
-    // config only reports the gate, the same as each other gate without its flag.
-    let gates = Enforce {
-        clones: args.fail_on_clones,
-        threshold: args.threshold.is_some(),
-    };
-    // A flag that changes the clone search narrows the findings.
-    let scope = Scope::load(&workspace, &args.common.scope)?.narrowed(
-        args.mode.is_some()
-            || args.min_tokens.is_some()
-            || args.min_lines.is_some()
-            || args.production
-            || args.no_production,
-    );
-    let loaded = read_source(&workspace, &settings, scope.uses_baseline(), progress);
-    scope.annotate(section(&loaded, &settings, gates, &scope, progress)?)
-}
-
-/// Runs `dupes --trace` for the fingerprint and writes the trace. The trace
-/// ignores the baseline and `--changed-since`.
-pub fn run_trace(args: &DupesArgs, fingerprint: &str) -> Result<u8, CliError> {
-    crate::trace::check_format(args.common.format, "dupes")?;
-    let (workspace, settings, progress) = settings(args)?;
-    let loaded = read_source(&workspace, &settings, false, progress);
-    let gates = Enforce {
-        clones: false,
-        threshold: false,
-    };
-    let all = section(&loaded, &settings, gates, &Scope::default(), progress)?;
-    let traced = trace::trace(&all.json, fingerprint)?;
-    crate::trace::write(args.common.format, &traced.human(), &traced)
-}
-
-/// Reads the workspace and the settings.
-fn settings(args: &DupesArgs) -> Result<(workspace::Workspace, Duplication, Progress), CliError> {
-    let progress = Progress::new(args.common.quiet);
-    progress.step("Reading cargo metadata");
-    let workspace = workspace::load(
-        args.common.manifest_path.as_deref(),
-        &args.common.cargo.flags(),
-    )?;
-    let mut settings: Duplication = config::section(&workspace, "dupes")?;
-    if let Some(mode) = args.mode {
-        settings.mode = mode;
-    }
-    if let Some(value) = args.min_tokens {
-        settings.min_tokens = value;
-    }
-    if let Some(value) = args.min_lines {
-        settings.min_lines = value;
-    }
-    if let Some(value) = args.threshold {
-        settings.threshold = value;
-    }
-    if args.production || args.no_production {
-        settings.production = args.production;
-    }
-    Ok((workspace, settings, progress))
-}
-
-/// Reads the token streams. `functions` is true when the run reads or saves
-/// a baseline: a baseline entry names the functions of each copy.
-fn read_source(
-    workspace: &workspace::Workspace,
-    settings: &Duplication,
-    functions: bool,
-    progress: Progress,
-) -> Loaded {
-    progress.step("Reading the token streams");
-    source::load(
-        workspace,
-        Needs {
-            functions,
-            tokens: Some((settings.mode, settings.ignore_imports)),
-        },
-    )
-}
-
 /// The gates of the check that fail the run.
 #[derive(Debug, Clone, Copy)]
 pub struct Enforce {
@@ -302,15 +224,14 @@ pub struct Enforce {
     pub threshold: bool,
 }
 
-/// Finds the clone groups in `loaded`. The load must have the tokens of
-/// `settings`. `enforced` names the gates that fail the run.
-pub fn section(
+/// Finds the clone groups in `loaded` and builds the typed report.
+pub fn report(
     loaded: &Loaded,
     settings: &Duplication,
     enforced: Enforce,
     scope: &Scope,
     progress: Progress,
-) -> Result<Section, CliError> {
+) -> Result<Report<Summary, CloneGroup>, CliError> {
     let production = production_files(loaded, settings);
     let files: Vec<&File> = production
         .as_ref()
@@ -389,13 +310,34 @@ pub fn section(
             threshold_gate(observed, settings.threshold, enforced.threshold),
         );
     }
+    Ok(report)
+}
+
+/// Finds the clone groups in `loaded`. The load must have the tokens of
+/// `settings`. `enforced` names the gates that fail the run.
+pub fn section(
+    loaded: &Loaded,
+    settings: &Duplication,
+    enforced: Enforce,
+    scope: &Scope,
+    progress: Progress,
+) -> Result<Checked<Report<Summary, CloneGroup>>, CliError> {
+    let report = report(loaded, settings, enforced, scope, progress)?;
     let findings = shared_findings(&report);
-    Ok(Section {
-        human: human(&report),
-        json: to_value(&report)?,
-        sarif: sarif_log(&findings, &report),
-        findings,
-        gates: report.gate_outcomes,
+    let facts = Facts {
+        detail: Detail::Dupes {
+            duplication_percentage: report.summary.stats.duplication_percentage,
+        },
+        ..Facts::new(report.kind, report.total_issues)
+    };
+    let gates = report.gate_outcomes.clone();
+    Ok(Checked {
+        report,
+        section: Section {
+            findings,
+            facts,
+            gates,
+        },
     })
 }
 
@@ -415,14 +357,10 @@ fn production_file(file: &File) -> Option<File> {
     }
     let mut tokens = Vec::with_capacity(file.tokens.len());
     for (index, token) in file.tokens.iter().enumerate() {
-        if !token.test {
+        if !token.is_test() {
             tokens.push(*token);
-        } else if index == 0 || !file.tokens[index - 1].test {
-            tokens.push(tokens::Token {
-                hash: barrier_hash(&file.path, index),
-                test: false,
-                ..*token
-            });
+        } else if index == 0 || !file.tokens[index - 1].is_test() {
+            tokens.push(token.as_barrier(barrier_hash(&file.path, index)));
         }
     }
     Some(File {
@@ -480,56 +418,58 @@ fn kept_groups(groups: Vec<CloneGroup>, loaded: &Loaded, scope: &Scope) -> Vec<C
     // A clone group has one baseline entry: its fingerprint and the place of
     // each copy. Each fingerprint must match before the copies of the other
     // groups can match a saved group.
-    let copies: Vec<Vec<Region>> = scoped.iter().map(|group| regions(group, loaded)).collect();
-    let exact: Vec<bool> = scoped
-        .iter()
-        .zip(&copies)
-        .map(|(group, copies)| {
-            scope.keeps_entry(Entry {
-                instances: copies.clone(),
-                ..Entry::new("dupes", DUPES_RULE, &group.fingerprint)
-            })
-        })
-        .collect();
-    let candidates: Vec<(CloneGroup, Vec<Region>)> = scoped
+    let (candidates, entries): (Vec<CloneGroup>, Vec<Entry>) = scoped
         .into_iter()
-        .zip(copies)
-        .zip(exact)
-        .filter(|(_, kept)| *kept)
-        .map(|(pair, _)| pair)
-        .collect();
-    let found: Vec<Vec<Region>> = candidates
-        .iter()
-        .map(|(_, copies)| copies.clone())
-        .collect();
-    let edited = scope.absorbs_edited_clones(&found);
+        .map(|group| {
+            let entry = Entry {
+                instances: regions(&group, loaded),
+                ..Entry::new("dupes", DUPES_RULE, &group.fingerprint)
+            };
+            (group, entry)
+        })
+        .filter(|(_, entry)| scope.keeps_entry(entry.clone()))
+        .unzip();
+    let edited = scope.absorbs_edited_clones(&entries);
     candidates
         .into_iter()
         .zip(edited)
         .filter(|(_, absorbed)| !absorbed)
-        .map(|((group, _), _)| group)
+        .map(|(group, _)| group)
         .collect()
 }
 
-/// The lines and the functions of each copy of `group`, as a baseline saves
-/// them.
+/// The lines, the functions and the tokens of each copy of `group`, as a
+/// baseline saves them.
 fn regions(group: &CloneGroup, loaded: &Loaded) -> Vec<Region> {
     group
         .instances
         .iter()
         .map(|instance| {
-            let functions = loaded
+            let file = loaded
                 .files
                 .binary_search_by(|file| file.path.as_str().cmp(&instance.file))
-                .map_or_default(|index| touched_functions(&loaded.files[index], instance));
+                .ok()
+                .map(|index| &loaded.files[index]);
             Region {
                 file: instance.file.clone(),
                 start_line: instance.start_line,
                 end_line: instance.end_line,
-                functions,
+                functions: file.map_or_default(|file| touched_functions(file, instance)),
+                tokens: file.map(|file| count_tokens(file, instance)),
             }
         })
         .collect()
+}
+
+/// The number of tokens from the start to the end of `instance`.
+fn count_tokens(file: &File, instance: &Instance) -> u32 {
+    let first = file.tokens.partition_point(|token| {
+        (token.line, token.column()) < (instance.start_line, instance.start_col)
+    });
+    let end = file.tokens.partition_point(|token| {
+        (token.end_line, token.end_column) <= (instance.end_line, instance.end_col)
+    });
+    u32::try_from(end.saturating_sub(first)).unwrap_or(u32::MAX)
 }
 
 /// The sorted names of the functions that share a line with `instance`.
@@ -556,14 +496,26 @@ fn place(instance: &Instance) -> Location {
 
 /// The findings in the shared shape: one for each place of each clone group,
 /// the same as the SARIF results. The id uses the group fingerprint, the file
-/// and the first line of the place.
+/// and the first line of the place. A second copy that starts on the same line
+/// adds its start column so each finding keeps a unique id.
 fn shared_findings(report: &Report<Summary, CloneGroup>) -> Vec<shared::Finding> {
     report
         .findings
         .iter()
         .flat_map(|group| {
+            let mut seen_lines: BTreeMap<(&str, u32), usize> = BTreeMap::new();
             group.instances.iter().map(move |instance| {
                 let line = instance.start_line.to_string();
+                let count = seen_lines
+                    .entry((instance.file.as_str(), instance.start_line))
+                    .or_default();
+                *count += 1;
+                let col = instance.start_col.to_string();
+                let identity: &[&str] = if *count == 1 {
+                    &[&group.fingerprint, &instance.file, &line]
+                } else {
+                    &[&group.fingerprint, &instance.file, &line, &col]
+                };
                 shared::Finding::new(Draft {
                     check: "dupes",
                     rule: DUPES_RULE,
@@ -576,7 +528,7 @@ fn shared_findings(report: &Report<Summary, CloneGroup>) -> Vec<shared::Finding>
                         group.instances.len()
                     ),
                     location: place(instance),
-                    identity: &[&group.fingerprint, &instance.file, &line],
+                    identity,
                     category: Category::Duplication,
                     impact: Impact::Minor,
                 })
@@ -651,12 +603,15 @@ pub fn detect(
     let (text, alphabet, starts) = sequence(files, limits.run_cap);
     clock.check()?;
     let raw = raw_groups(
-        &text,
-        alphabet,
-        &starts,
+        Joined {
+            text: &text,
+            alphabet,
+            starts: &starts,
+        },
         settings.min_tokens.max(1),
         limits,
         &clock,
+        &|group| passes_line_rules(files, group, settings),
     )?;
     let kept = drop_token_subsets(raw, files.len());
     clock.check()?;
@@ -693,48 +648,80 @@ pub fn detect(
     })
 }
 
+/// The joined token stream of all files and its file offsets.
+#[derive(Clone, Copy)]
+struct Joined<'a> {
+    text: &'a [u32],
+    alphabet: usize,
+    starts: &'a [usize],
+}
+
 /// Each repeat of at least `min_tokens` tokens with two places that do not
 /// overlap, the longest first.
 fn raw_groups(
-    text: &[u32],
-    alphabet: usize,
-    starts: &[usize],
+    joined: Joined<'_>,
     min_tokens: u32,
     limits: &Limits,
     clock: &Clock,
+    keeps_copy: &dyn Fn(&Raw) -> bool,
 ) -> Result<Vec<Raw>, TimedOut> {
+    let Joined {
+        text,
+        alphabet,
+        starts,
+    } = joined;
     let order = suffix::suffix_array(text, alphabet);
     clock.check()?;
     let lcp = suffix::lcp_array(text, &order);
-    let file_of = |position: usize| starts.partition_point(|&start| start <= position) - 1;
     let found = suffix::intervals(text, &order, &lcp, min_tokens);
     clock.check()?;
+    let smallest = min_tokens as usize;
+    let most_places = limits.max_places.max(2);
     let mut raw: Vec<Raw> = Vec::new();
-    for interval in found {
-        if raw.len().is_multiple_of(1024) {
+    // The places of each copy in a run of copies, by the tokens of the copy.
+    // Each repeat of the run gives the same copy, with other places when the
+    // place limit cuts it.
+    let mut copies: FxHashMap<&[u32], Vec<Spot>> = FxHashMap::default();
+    let mut replaced: Vec<(&[u32], Raw)> = Vec::new();
+    for (index, interval) in found.iter().enumerate() {
+        if index.is_multiple_of(1024) {
             clock.check()?;
         }
         let length = interval.length as usize;
-        let last = interval
-            .last
-            .min(interval.first + limits.max_places.max(2) - 1);
-        let mut places: Vec<Spot> = order[interval.first..=last]
-            .iter()
-            .map(|&position| {
-                let position = position as usize;
-                let file = file_of(position);
-                Spot {
-                    file,
-                    start: position - starts[file],
-                }
-            })
-            .collect();
-        places.sort_by_key(|place| (place.file, place.start));
+        let last = interval.last.min(interval.first + most_places - 1);
+        let mut places = sorted_places(&order[interval.first..=last], starts);
+        let repeat = &text[order[interval.first] as usize..][..length];
+        let one_copy = overlap_distance(&places, length).filter(|&distance| distance >= smallest);
+        if let Some(distance) = one_copy {
+            copies
+                .entry(&repeat[..distance])
+                .or_default()
+                .extend(&places);
+        }
+        // The copy of a longer repeat already has these tokens. This check comes
+        // second, because such a copy can hold a shorter copy.
+        if let Some(known) = copies.get_mut(repeat) {
+            known.append(&mut places);
+            continue;
+        }
         drop_overlaps(&mut places, length);
-        if places.len() >= 2 {
-            raw.push(Raw { length, places });
+        if places.len() < 2 {
+            continue;
+        }
+        let group = Raw { length, places };
+        // Without the first copy, less than the minimum is left. Keep the
+        // longer group only if the copy group fails the line rules.
+        if let Some(distance) = one_copy
+            && length - distance < smallest
+        {
+            replaced.push((&repeat[..distance], group));
+        } else {
+            raw.push(group);
         }
     }
+    finish_copies(copies, replaced, most_places, keeps_copy, &mut raw);
+    // Each group has a unique `(length, first_place)`, so this sort makes the
+    // order independent of `FxHashMap` iteration order in `finish_copies`.
     raw.sort_by(|a, b| {
         b.length
             .cmp(&a.length)
@@ -742,6 +729,102 @@ fn raw_groups(
             .then_with(|| a.places[0].start.cmp(&b.places[0].start))
     });
     Ok(raw)
+}
+
+/// Adds each copy group that passes the line rules, and restores any longer
+/// group whose copy group was dropped by those rules.
+fn finish_copies(
+    copies: FxHashMap<&[u32], Vec<Spot>>,
+    replaced: Vec<(&[u32], Raw)>,
+    most_places: usize,
+    keeps_copy: &dyn Fn(&Raw) -> bool,
+    raw: &mut Vec<Raw>,
+) {
+    let mut kept: FxHashSet<&[u32]> = FxHashSet::default();
+    for (copy, places) in copies {
+        let group = copy_group(copy.len(), places, most_places);
+        if keeps_copy(&group) {
+            kept.insert(copy);
+            raw.push(group);
+        }
+    }
+    for (copy, group) in replaced {
+        if !kept.contains(copy) {
+            raw.push(group);
+        }
+    }
+}
+
+/// Whether a raw group satisfies the line-count and `skip_local` rules of
+/// `line_group`.
+fn passes_line_rules(files: &[&File], group: &Raw, settings: &Duplication) -> bool {
+    let lines = group
+        .places
+        .iter()
+        .map(|place| {
+            let tokens = &files[place.file].tokens;
+            tokens[place.start + group.length - 1].end_line - tokens[place.start].line + 1
+        })
+        .max()
+        .unwrap_or(0);
+    if lines < settings.min_lines {
+        return false;
+    }
+    if settings.skip_local {
+        let first = parent(&files[group.places[0].file].path);
+        if group
+            .places
+            .iter()
+            .all(|place| parent(&files[place.file].path) == first)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Sorts the places by file and start.
+fn sort_places(places: &mut [Spot]) {
+    places.sort_by_key(|place| (place.file, place.start));
+}
+
+/// The places of `suffixes`, sorted by file and start. `starts` holds the start
+/// of each file in the joined sequence.
+fn sorted_places(suffixes: &[u32], starts: &[usize]) -> Vec<Spot> {
+    let mut places: Vec<Spot> = suffixes
+        .iter()
+        .map(|&position| {
+            let position = position as usize;
+            let file = starts.partition_point(|&start| start <= position) - 1;
+            Spot {
+                file,
+                start: position - starts[file],
+            }
+        })
+        .collect();
+    sort_places(&mut places);
+    places
+}
+
+/// The smallest distance between two places of one file, when it is smaller
+/// than `length`. That distance is the length of one repeating unit in a run
+/// of copies. `places` must be sorted.
+fn overlap_distance(places: &[Spot], length: usize) -> Option<usize> {
+    places
+        .windows(2)
+        .filter(|pair| pair[0].file == pair[1].file)
+        .map(|pair| pair[1].start - pair[0].start)
+        .min()
+        .filter(|&distance| distance < length)
+}
+
+/// The group of one copy of `length` tokens at `places`. Two repeats can give the
+/// same place.
+fn copy_group(length: usize, mut places: Vec<Spot>, most_places: usize) -> Raw {
+    sort_places(&mut places);
+    drop_overlaps(&mut places, length);
+    places.truncate(most_places);
+    Raw { length, places }
 }
 
 /// Drops each group whose token ranges the kept groups already cover.
@@ -811,27 +894,35 @@ fn drop_suppressed(
 /// In a run of a repeated pattern, each token after the first `run_cap`
 /// tokens gets a unique rank.
 fn sequence(files: &[&File], run_cap: usize) -> (Vec<u32>, usize, Vec<usize>) {
-    let mut ranks: BTreeMap<u64, u32> = BTreeMap::new();
+    let mut ranks: FxHashMap<u64, u32> = FxHashMap::default();
     for file in files {
         for token in &file.tokens {
             ranks.entry(token.hash).or_insert(0);
         }
     }
-    for (rank, value) in ranks.values_mut().enumerate() {
-        *value = u32::try_from(rank).unwrap_or(u32::MAX);
+    let mut unique: Vec<u64> = ranks.keys().copied().collect();
+    unique.sort_unstable();
+    for (rank, hash) in unique.into_iter().enumerate() {
+        if let Some(slot) = ranks.get_mut(&hash) {
+            *slot = u32::try_from(rank).unwrap_or(u32::MAX);
+        }
     }
     let distinct = ranks.len();
     let total: usize = files.iter().map(|file| file.tokens.len() + 1).sum();
     let mut text = Vec::with_capacity(total);
     let mut starts = Vec::with_capacity(files.len());
+    let mut marked = Vec::new();
     let mut next_unique = distinct + files.len();
     for (index, file) in files.iter().enumerate() {
         let start = text.len();
         starts.push(start);
         text.extend(file.tokens.iter().map(|token| ranks[&token.hash]));
-        for at in long_runs(&text[start..], run_cap) {
-            text[start + at] = u32::try_from(next_unique).unwrap_or(u32::MAX);
-            next_unique += 1;
+        mark_long_runs(&text[start..], run_cap, &mut marked);
+        for (at, &is_marked) in marked.iter().enumerate() {
+            if is_marked {
+                text[start + at] = u32::try_from(next_unique).unwrap_or(u32::MAX);
+                next_unique += 1;
+            }
         }
         // A unique separator, so no repeat crosses the end of a file.
         text.push(u32::try_from(distinct + index).unwrap_or(u32::MAX));
@@ -839,10 +930,11 @@ fn sequence(files: &[&File], run_cap: usize) -> (Vec<u32>, usize, Vec<usize>) {
     (text, next_unique, starts)
 }
 
-/// The positions in `ranks` after the first `run_cap` tokens of a run of a
+/// Marks positions in `ranks` after the first `run_cap` tokens of a run of a
 /// repeated pattern of up to [`MAX_PERIOD`] tokens.
-fn long_runs(ranks: &[u32], run_cap: usize) -> Vec<usize> {
-    let mut marked = vec![false; ranks.len()];
+fn mark_long_runs(ranks: &[u32], run_cap: usize, marked: &mut Vec<bool>) {
+    marked.clear();
+    marked.resize(ranks.len(), false);
     for period in 1..=MAX_PERIOD {
         let mut run = period;
         for at in period..ranks.len() {
@@ -856,85 +948,96 @@ fn long_runs(ranks: &[u32], run_cap: usize) -> Vec<usize> {
             }
         }
     }
-    marked
-        .iter()
-        .enumerate()
-        .filter_map(|(at, &mark)| mark.then_some(at))
-        .collect()
 }
 
 /// Drops each place that starts inside the place before it in the same file.
 fn drop_overlaps(places: &mut Vec<Spot>, length: usize) {
-    let mut kept: Vec<Spot> = Vec::with_capacity(places.len());
-    for place in places.drain(..) {
-        if let Some(last) = kept.last()
-            && last.file == place.file
-            && place.start < last.start + length
-        {
-            continue;
+    let mut write = 0_usize;
+    for read in 0..places.len() {
+        let place = places[read];
+        if write > 0 {
+            let last = places[write - 1];
+            if last.file == place.file && place.start < last.start + length {
+                continue;
+            }
         }
-        kept.push(place);
+        places[write] = place;
+        write += 1;
     }
-    *places = kept;
+    places.truncate(write);
+}
+
+/// A set of disjoint merged `start..=end` intervals backed by a `BTreeMap`.
+#[derive(Default, Clone)]
+struct RangeSet {
+    ranges: BTreeMap<usize, usize>,
+}
+
+impl RangeSet {
+    /// True when one merged range holds `start..end`.
+    fn contains(&self, start: usize, end: usize) -> bool {
+        self.ranges
+            .range(..=start)
+            .next_back()
+            .is_some_and(|(_, &last)| last >= end)
+    }
+
+    /// Adds `start..end` to the merged ranges. With `touch`, ranges that only
+    /// touch also merge.
+    fn insert(&mut self, start: usize, end: usize, touch: bool) {
+        let gap = usize::from(touch);
+        let mut merged_start = start;
+        let mut merged_end = end;
+        if let Some((&prev_start, &prev_end)) = self.ranges.range(..=start).next_back()
+            && prev_end.saturating_add(gap) >= start
+        {
+            merged_start = prev_start;
+            merged_end = merged_end.max(prev_end);
+            self.ranges.remove(&prev_start);
+        }
+        while let Some((&next_start, &next_end)) = self.ranges.range(merged_start..).next() {
+            if next_start > merged_end.saturating_add(gap) {
+                break;
+            }
+            merged_end = merged_end.max(next_end);
+            self.ranges.remove(&next_start);
+        }
+        self.ranges.insert(merged_start, merged_end);
+    }
 }
 
 /// The token ranges that kept groups cover, merged for each file.
 struct Coverage {
-    files: Vec<Vec<(usize, usize)>>,
+    files: Vec<RangeSet>,
 }
 
 impl Coverage {
     fn new(files: usize) -> Self {
         Self {
-            files: vec![Vec::new(); files],
+            files: vec![RangeSet::default(); files],
         }
     }
 
     fn contains_all(&self, mut ranges: impl Iterator<Item = (usize, usize, usize)>) -> bool {
-        ranges.all(|(file, start, end)| contains(&self.files[file], start, end))
+        ranges.all(|(file, start, end)| self.files[file].contains(start, end))
     }
 
     fn add(&mut self, file: usize, start: usize, end: usize) {
-        insert_merged(&mut self.files[file], start, end, false);
+        self.files[file].insert(start, end, false);
     }
-}
-
-/// True when one merged range holds `start..end`.
-fn contains(ranges: &[(usize, usize)], start: usize, end: usize) -> bool {
-    let index = ranges.partition_point(|&(first, _)| first <= start);
-    index > 0 && ranges[index - 1].1 >= end
-}
-
-/// Adds `start..end` to sorted, merged ranges. With `touch`, ranges that only
-/// touch also merge.
-fn insert_merged(ranges: &mut Vec<(usize, usize)>, start: usize, end: usize, touch: bool) {
-    let gap = usize::from(touch);
-    let first = ranges.partition_point(|&(_, last)| last + gap < start);
-    let mut merged = (start, end);
-    let mut last = first;
-    while last < ranges.len() && ranges[last].0 <= merged.1 + gap {
-        merged.0 = merged.0.min(ranges[last].0);
-        merged.1 = merged.1.max(ranges[last].1);
-        last += 1;
-    }
-    ranges.splice(first..last, [merged]);
 }
 
 /// The line ranges that kept groups cover, merged for each file.
 #[derive(Default)]
 struct LineCoverage {
-    files: BTreeMap<String, Vec<(usize, usize)>>,
+    files: FxHashMap<String, RangeSet>,
 }
 
 impl LineCoverage {
     fn contains_all(&self, instances: &[Instance]) -> bool {
         instances.iter().all(|instance| {
             self.files.get(&instance.file).is_some_and(|ranges| {
-                contains(
-                    ranges,
-                    instance.start_line as usize,
-                    instance.end_line as usize,
-                )
+                ranges.contains(instance.start_line as usize, instance.end_line as usize)
             })
         })
     }
@@ -942,8 +1045,7 @@ impl LineCoverage {
     fn add(&mut self, instances: &[Instance]) {
         for instance in instances {
             let ranges = self.files.entry(instance.file.clone()).or_default();
-            insert_merged(
-                ranges,
+            ranges.insert(
                 instance.start_line as usize,
                 instance.end_line as usize,
                 false,
@@ -966,7 +1068,7 @@ fn line_group(files: &[&File], group: &Raw, settings: &Duplication) -> Option<(C
                 file: files[place.file].path.clone(),
                 start_line: first.line,
                 end_line: last.end_line,
-                start_col: first.column,
+                start_col: first.column(),
                 end_col: last.end_column,
             }
         })
@@ -988,41 +1090,29 @@ fn line_group(files: &[&File], group: &Raw, settings: &Duplication) -> Option<(C
             return None;
         }
     }
-    instances.sort_by(|a, b| (&a.file, a.start_line).cmp(&(&b.file, b.start_line)));
-    let mut joined: Vec<Instance> = Vec::with_capacity(instances.len());
-    for instance in instances {
-        if let Some(last) = joined.last_mut()
-            && last.file == instance.file
-            && instance.start_line <= last.end_line
-        {
-            if instance.end_line > last.end_line {
-                last.end_line = instance.end_line;
-                last.end_col = instance.end_col;
-            }
-            continue;
-        }
-        joined.push(instance);
-    }
-    if joined.len() < 2 {
-        return None;
-    }
+    // `drop_overlaps` already removed overlapping token spans in each file.
+    // Two distinct copies can still share a boundary line when one repeat
+    // extends to tokens at the start of the next item, so keep each instance.
+    instances.sort_by(|a, b| {
+        (&a.file, a.start_line, a.start_col).cmp(&(&b.file, b.start_line, b.start_col))
+    });
     // The hash reads the hash of each normalized token, not its rank. A rank
     // depends on each token of the workspace, so a change in another file
     // would change the fingerprint.
     let first = group.places[0];
-    let mut bytes = Vec::with_capacity(group.length * 8);
+    let mut hasher = Xxh3::new();
     for token in &files[first.file].tokens[first.start..first.start + group.length] {
-        bytes.extend_from_slice(&token.hash.to_le_bytes());
+        hasher.update(&token.hash.to_le_bytes());
     }
     Some((
         CloneGroup {
             fingerprint: String::new(),
-            instances: joined,
+            instances,
             token_count: u32::try_from(group.length).unwrap_or(u32::MAX),
             line_count,
             actions: Vec::new(),
         },
-        xxh3_64(&bytes),
+        hasher.digest(),
     ))
 }
 
@@ -1042,7 +1132,7 @@ fn first_key(group: &CloneGroup) -> (&str, u32) {
 /// Sets `dup:` and 8 hex digits, or 16 digits for each group whose short
 /// fingerprint another group also has.
 fn set_fingerprints(groups: &mut [(CloneGroup, u64)]) {
-    let mut seen: BTreeMap<u64, usize> = BTreeMap::new();
+    let mut seen: FxHashMap<u64, usize> = FxHashMap::default();
     for (_, hash) in groups.iter() {
         *seen.entry(hash >> 32).or_default() += 1;
     }
@@ -1115,11 +1205,10 @@ fn families(groups: &[CloneGroup]) -> Vec<CloneFamily> {
 fn stats(files: &[&File], text: &[u32], groups: &[CloneGroup]) -> Stats {
     let total_lines: u64 = files.iter().map(|file| u64::from(file.lines)).sum();
     let total_tokens = (text.len() - files.len()) as u64;
-    let mut lines: BTreeMap<&str, Vec<(usize, usize)>> = BTreeMap::new();
+    let mut lines: FxHashMap<&str, RangeSet> = FxHashMap::default();
     for instance in groups.iter().flat_map(|group| &group.instances) {
         let ranges = lines.entry(instance.file.as_str()).or_default();
-        insert_merged(
-            ranges,
+        ranges.insert(
             instance.start_line as usize,
             instance.end_line as usize,
             true,
@@ -1127,8 +1216,8 @@ fn stats(files: &[&File], text: &[u32], groups: &[CloneGroup]) -> Stats {
     }
     let duplicated_lines: u64 = lines
         .values()
-        .flatten()
-        .map(|(start, end)| (end - start + 1) as u64)
+        .flat_map(|set| set.ranges.iter())
+        .map(|(&start, &end)| (end - start + 1) as u64)
         .sum();
     let duplicated_tokens: u64 = groups
         .iter()
@@ -1158,7 +1247,8 @@ fn stats(files: &[&File], text: &[u32], groups: &[CloneGroup]) -> Stats {
     }
 }
 
-fn human(report: &Report<Summary, CloneGroup>) -> String {
+/// The human body of the `dupes` report without its gate block.
+pub fn human_body(report: &Report<Summary, CloneGroup>) -> String {
     let stats = &report.summary.stats;
     let mut text = format!(
         "cargo fallow dupes: {} {}, {} clone {}, {} of {} lines duplicated ({:.2}%)\n",
@@ -1194,26 +1284,29 @@ fn human(report: &Report<Summary, CloneGroup>) -> String {
             let _ = writeln!(
                 text,
                 "    {}:{}-{}",
-                instance.file, instance.start_line, instance.end_line
+                printable(&instance.file),
+                instance.start_line,
+                instance.end_line
             );
         }
     }
     for file in &report.summary.skipped_files {
-        let _ = writeln!(text, "  skipped {}: {}", file.path, file.reason);
+        let _ = writeln!(
+            text,
+            "  skipped {}: {}",
+            printable(&file.path),
+            printable(&file.reason)
+        );
     }
-    text.push_str(&gates_text(&report.gate_outcomes));
     text
 }
 
-fn sarif_log(
-    findings: &[shared::Finding],
-    report: &Report<Summary, CloneGroup>,
-) -> serde_json::Value {
-    let rules = BTreeMap::from([(
+/// The SARIF rule descriptions of the `dupes` check.
+pub fn sarif_rules() -> BTreeMap<String, String> {
+    BTreeMap::from([(
         "code-duplication".to_owned(),
         "A block of code has a copy in the workspace.".to_owned(),
-    )]);
-    sarif::log(&rules, findings, &report.gate_outcomes)
+    )])
 }
 
 #[cfg(test)]

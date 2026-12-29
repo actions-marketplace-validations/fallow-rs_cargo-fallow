@@ -5,10 +5,12 @@ use std::fmt::Write as _;
 
 use serde::Serialize;
 
-use super::{Finding, Options, Surface, analyze, skip_generated};
+use super::{Finding, Options, Surface, analyze_with_context, skip_generated};
+use crate::console::printable;
 use crate::error::{CliError, ErrorCode};
-use crate::graph::extract::{Binding, ItemKind, Origin, RefKind};
-use crate::graph::resolve::{Class, Credit, Resolver, Source};
+use crate::graph::extract::{Binding, ItemKind, Origin};
+use crate::graph::refs::RefForm;
+use crate::graph::resolve::{Class, Credit, Source};
 use crate::graph::{CrateKind, Graph, ItemId, crate_name};
 
 /// The `kind` of the trace document.
@@ -17,6 +19,8 @@ pub const KIND: &str = "visibility-trace";
 /// The trace of one item path. The field order is the wire order.
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct VisibilityTrace {
+    /// The version of the shared report protocol.
+    pub protocol_version: u32,
     /// The version of the trace shape.
     pub schema_version: u32,
     /// The version of cargo-fallow.
@@ -59,8 +63,9 @@ pub struct TracedItem {
     pub is_used: bool,
     /// The finding kinds of the item in the fast mode.
     pub findings: Vec<&'static str>,
-    /// The finding kinds that only an untyped credit stops. `--precise` mode
-    /// decides them.
+    /// The finding kinds that only an untyped credit or a gap of the graph
+    /// stops. `--precise` mode does not decide a kind when `holds` has
+    /// `graph-gap`.
     pub undecided: Vec<&'static str>,
     /// The facts other than a use that keep the item or its visibility, for
     /// example `glob-reexport` or `trait-impl`.
@@ -117,12 +122,9 @@ pub fn trace(
     target: &str,
 ) -> Result<VisibilityTrace, CliError> {
     let items = matching_items(graph, target)?;
-    let mut analysis = analyze(graph, options);
+    let (mut analysis, credits, surface) = analyze_with_context(graph, options);
     skip_generated(graph, &mut analysis);
     analysis.retain_kinds(kinds);
-    let resolver = Resolver::new(graph);
-    let credits = resolver.credits();
-    let surface = Surface::new(graph, &resolver, options);
     let kinds = |list: &[Finding], item: ItemId| -> Vec<&'static str> {
         list.iter()
             .filter(|finding| finding.item == item)
@@ -148,7 +150,7 @@ pub fn trace(
                 crate_kind: krate.kind.label(),
                 item_kind: entry.kind.label(),
                 visibility: super::report::written(&entry.vis, entry.kind),
-                file: entry.file.clone(),
+                file: graph.item_file(entry).to_owned(),
                 line: entry.line,
                 exported: surface.exported(item),
                 is_used: !uses.is_empty() || !holds.is_empty(),
@@ -161,6 +163,7 @@ pub fn trace(
         })
         .collect();
     Ok(VisibilityTrace {
+        protocol_version: crate::report::PROTOCOL_VERSION,
         schema_version: crate::trace::SCHEMA_VERSION,
         version: crate::report::TOOL_VERSION,
         kind: KIND,
@@ -257,7 +260,7 @@ fn module_is_test(graph: &Graph, credit: &Credit) -> bool {
 fn place(graph: &Graph, source: Source) -> (String, Option<u32>) {
     let (file, line) = match source {
         Source::Import(index) => (graph.imports[index].file, graph.imports[index].line),
-        Source::Ref(index) => (graph.refs[index].file, graph.refs[index].line),
+        Source::Ref(index) => (graph.reference(index).file, graph.reference(index).line),
     };
     let path = usize::try_from(file)
         .ok()
@@ -277,26 +280,26 @@ fn credit_label(graph: &Graph, credit: &Credit) -> &'static str {
                 "import"
             };
         }
-        Source::Ref(index) => &graph.refs[index],
+        Source::Ref(index) => graph.reference(index),
     };
     match reference.origin {
         Origin::Doc => return "doc-code",
         Origin::DocLink => return "doc-link",
         Origin::Attr => return "attribute",
-        Origin::Macro | Origin::PublicMacro if !matches!(reference.kind, RefKind::Macro(_)) => {
+        Origin::Macro | Origin::PublicMacro if reference.form() != RefForm::Macro => {
             return "macro-tokens";
         }
         _ => {}
     }
-    match &reference.kind {
-        RefKind::Path { .. } if credit.class == Class::Exact => "path",
-        RefKind::Path { .. } => "name-match",
-        RefKind::Method(_) => "method-name",
-        RefKind::Field(_) => "field-name",
-        RefKind::Member(_) => "member-name",
-        RefKind::RecordField { .. } => "record-field",
-        RefKind::Macro(_) => "macro-call",
-        RefKind::Attribute(_) => "attribute",
+    match reference.form() {
+        RefForm::Path if credit.class == Class::Exact => "path",
+        RefForm::Path => "name-match",
+        RefForm::Method => "method-name",
+        RefForm::Field => "field-name",
+        RefForm::Member => "member-name",
+        RefForm::RecordField => "record-field",
+        RefForm::Macro => "macro-call",
+        RefForm::Attribute => "attribute",
     }
 }
 
@@ -339,6 +342,8 @@ fn holds_of(
         (reexports, "module-with-reexports"),
         (entry.flags.macro_export, "macro-export"),
         (surface.macro_covered[item], "attribute-macro"),
+        (entry.flags.in_macro, "macro-module"),
+        (super::only_doc_tests(graph, item), "doc-test-item"),
         (surface.dead_allowed[item], "allow-dead-code"),
         (entry.flags.external, "external-symbol"),
         (entry.flags.trait_impl, "trait-impl"),
@@ -348,12 +353,12 @@ fn holds_of(
         (derived, "derive"),
         (main, "main-function"),
         (
-            graph.generated_files.contains(&entry.file),
+            graph.generated_files.contains(graph.item_file(entry)),
             "generated-file",
         ),
         (
             opaque.iter().any(|finding| finding.item == item),
-            "opaque-include",
+            "graph-gap",
         ),
     ];
     facts
@@ -376,6 +381,9 @@ fn reason(
         None => {}
     }
     if let Some(kind) = undecided.first() {
+        if holds.contains(&"graph-gap") {
+            return format!("undecided {kind}: code that the graph does not have can use the item");
+        }
         return format!(
             "undecided {kind}: only an untyped credit keeps the item. Run `--precise` to decide it"
         );
@@ -397,7 +405,11 @@ impl VisibilityTrace {
     /// The trace as text for a person.
     pub fn human(&self) -> String {
         let mut text = String::new();
-        let _ = writeln!(text, "cargo fallow visibility --trace {}", self.trace);
+        let _ = writeln!(
+            text,
+            "cargo fallow visibility --trace {}",
+            printable(&self.trace)
+        );
         for item in &self.items {
             write_item(&mut text, item);
         }
@@ -415,18 +427,18 @@ fn write_item(text: &mut String, item: &TracedItem) {
     let _ = writeln!(
         text,
         "\n{}::{} ({} {} in {} of `{}`) at {}:{}",
-        item.krate,
-        item.path,
-        visibility,
+        printable(&item.krate),
+        printable(&item.path),
+        printable(visibility),
         item.item_kind,
         item.crate_kind,
-        item.package,
-        item.file,
+        printable(&item.package),
+        printable(&item.file),
         item.line
     );
-    let _ = writeln!(text, "  {}", item.reason);
+    let _ = writeln!(text, "  {}", printable(&item.reason));
     if !item.holds.is_empty() {
-        let _ = writeln!(text, "  holds: {}", item.holds.join(", "));
+        let _ = writeln!(text, "  holds: {}", printable(&item.holds.join(", ")));
     }
     if item.uses.is_empty() {
         let _ = writeln!(text, "  no use in the workspace");
@@ -448,11 +460,11 @@ fn write_use(text: &mut String, entry: &TracedUse) {
     let _ = writeln!(
         text,
         "  {}:{} {} in {} `{}` ({})",
-        entry.file,
+        printable(&entry.file),
         crate::trace::line_text(entry.line),
         entry.credit,
         entry.crate_kind,
-        entry.krate,
+        printable(&entry.krate),
         notes.join(", ")
     );
 }

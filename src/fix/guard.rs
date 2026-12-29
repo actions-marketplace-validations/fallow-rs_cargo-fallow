@@ -9,8 +9,8 @@
 
 use std::collections::BTreeSet;
 
-use super::check::Diagnostic;
 use super::deps::{Edit, WORKSPACE_SECTION};
+use crate::workspace::Diagnostic;
 use crate::workspace::Member;
 
 /// The `skip_reason` of a guarded edit when the workspace does not build
@@ -191,7 +191,6 @@ mod tests {
             version: "0.1.0".to_owned(),
             manifest_path: manifest_path.to_owned(),
             targets: Vec::new(),
-            dependencies: Vec::new(),
             links: Vec::new(),
             features: Vec::new(),
             published: false,

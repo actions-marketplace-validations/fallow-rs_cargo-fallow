@@ -8,6 +8,7 @@
     reason = "a test fails loudly when its setup does not work"
 )]
 
+use std::fmt::Write;
 use std::fs;
 use std::path::Path;
 
@@ -202,7 +203,7 @@ pub fn c(y: u8) -> bool { y == 3 }
 
 pub fn uninit(y: bool) -> u8 {
     let x;
-    if y && { x = 1; true } {
+    if y && { x = 1; x == 1 } {
         x
     } else {
         0
@@ -215,9 +216,18 @@ pub fn e(y: u8) -> bool { y == 5 }
     let stage = stage(&[("src/lib.rs", lib)]);
     let report = &stage.report;
     assert_eq!(report["status"], "compiled", "{report}");
-    // `==` five times, the `&&`, and the negated `if`.
-    assert_eq!(number(report, "candidates"), 7);
-    assert_eq!(number(report, "kept"), 5, "{report}");
+    // The compiler still reads the inner comparison without the two outer switches.
+    assert_eq!(number(report, "candidates"), 8);
+    assert_eq!(number(report, "kept"), 6, "{report}");
+    assert_eq!(number(report, "kept_compile_checked"), 6, "{report}");
+    assert_eq!(report["probe_verified"], true, "{report}");
+    let inner = stage.full["mutants"]
+        .as_array()
+        .expect("mutants")
+        .iter()
+        .find(|row| row["original"] == "x == 1")
+        .expect("the nested comparison");
+    assert_eq!(inner["status"], "pending", "{inner}");
     let removed = report["removed"].as_array().expect("removed");
     assert_eq!(removed.len(), 2);
     assert!(
@@ -226,6 +236,92 @@ pub fn e(y: u8) -> bool { y == 5 }
     );
     assert!(removed.iter().all(|item| item["line"] == 8), "{report}");
     assert!(number(report, "rounds") > 2);
+}
+
+fn comparisons(count: usize) -> String {
+    let mut lib = String::new();
+    for i in 1..=count {
+        writeln!(lib, "pub fn f{i}(y: u8) -> bool {{ y == {} }}", i % count)
+            .expect("write the function");
+    }
+    lib
+}
+
+#[test]
+fn repeated_bisections_keep_the_valid_schema_mutants() {
+    let mut lib = comparisons(200);
+    lib.push_str(
+        "pub fn uninit(y: bool) -> u8 { let x; if y && { x = 1; true } { x } else { 0 } }\n\
+         #[test] fn t() { assert!(f1(1)); }\n",
+    );
+    let stage = stage(&[("src/lib.rs", &lib)]);
+    let report = &stage.report;
+    assert_eq!(report["status"], "compiled", "{report}");
+    assert_eq!(number(report, "kept"), 200);
+    assert_eq!(number(report, "kept_compile_checked"), 200);
+    assert_eq!(stage.full["summary"]["pending"], 200);
+    assert_eq!(stage.full["summary"]["compile_error"], 2);
+    for row in stage.full["mutants"].as_array().expect("mutants") {
+        let expected = if row["line"] == 201 {
+            "compile_error"
+        } else {
+            "pending"
+        };
+        assert_eq!(row["status"], expected, "{row}");
+    }
+}
+
+#[test]
+fn a_schema_that_never_compiles_reports_the_last_failure_at_the_total_cap() {
+    let mut lib = comparisons(64);
+    // Each nonempty schema defines a second module with this name.
+    lib.push_str("mod __fallow_schema { pub fn active() -> u64 { 0 } }\n");
+    let stage = stage(&[("src/lib.rs", &lib)]);
+    let report = &stage.report;
+    assert_eq!(report["status"], "never_compiled", "{report}");
+    assert_eq!(report["rounds"], -1);
+    let log = report["round_log"].as_array().expect("round log");
+    assert_eq!(log.len(), 64);
+    assert_eq!(log.last().expect("the last round")["success"], false);
+    assert_eq!(report["last_errors"][0]["code"], "E0428");
+    assert!(stage.full["baseline"]["schema"].is_null());
+}
+
+#[test]
+fn a_removed_switch_does_not_hide_the_probe_of_a_nested_comparison() {
+    let lib = r"
+pub fn uninit(y: bool) -> u8 {
+    let x;
+    if y && {
+        x = 1;
+        #[cfg(any())]
+        let _ = x == 2;
+        x == 1
+    } { x } else { 0 }
+}
+";
+    // A real value for one outer probe hides its name from the compiler errors.
+    let first = stage(&[("src/lib.rs", lib)]);
+    let outer = first.report["removed"][0]["id"]
+        .as_str()
+        .expect("the outer switch");
+    let lib = format!(
+        "{lib}pub const __fallow_probe_{}: bool = true;\n",
+        outer.trim_start_matches('0')
+    );
+    let stage = stage(&[("src/lib.rs", &lib)]);
+    let report = &stage.report;
+    assert_eq!(report["kept"], 2, "{report}");
+    assert_eq!(report["kept_compile_checked"], 1, "{report}");
+    assert_eq!(report["probe_verified"], true, "{report}");
+    let rows = stage.full["mutants"].as_array().expect("mutants");
+    for (expression, status) in [("x == 1", "pending"), ("x == 2", "no_coverage")] {
+        let row = rows
+            .iter()
+            .find(|row| row["original"] == expression)
+            .expect("the nested comparison");
+        assert_eq!(row["status"], status, "{row}");
+    }
 }
 
 #[test]

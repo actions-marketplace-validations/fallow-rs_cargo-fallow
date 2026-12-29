@@ -13,15 +13,18 @@
 //! some packages must not read. The rule uses the module that the glob path
 //! resolves to, so an alias of the crate does not hide it.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::console::warn;
 use crate::error::CliError;
-use crate::graph::extract::{Binding, ItemKind, Origin, RefKind, Vis};
+use crate::graph::extract::{Binding, ItemKind, Origin, Vis};
+use crate::graph::refs::RefView;
 use crate::graph::resolve::{PathResolution, Resolver};
-use crate::graph::{self, Graph, ItemId, ModuleId};
-use crate::render::warn;
+use crate::graph::{self, Graph, ImportScope, ItemId, ModuleId};
 use crate::structure::boundaries::{Finding, Kind, Names, Origin as FindingOrigin, fill, invalid};
 use crate::structure::config::{ItemRule, ReexportRule};
 use crate::structure::report::Action;
@@ -40,18 +43,18 @@ pub struct Outcome {
 /// Checks the item rules and the glob re-export rules on the module graph.
 pub fn check(
     module_graph: &Graph,
+    resolver: &Resolver<'_>,
     items: &[ItemRule],
     reexports: &[ReexportRule],
     names: &Names<'_>,
 ) -> Result<Outcome, CliError> {
-    if items.is_empty() && reexports.is_empty() {
-        return Ok(Outcome::default());
-    }
-    let resolver = Resolver::new(module_graph);
     let context = Context {
         graph: module_graph,
-        resolver: &resolver,
+        resolver,
         index: ImportIndex::new(module_graph),
+        impl_self_cache: RefCell::new(FxHashMap::default()),
+        import_cache: RefCell::new(FxHashMap::default()),
+        glob_cache: RefCell::new(FxHashMap::default()),
     };
     let mut outcome = Outcome::default();
     for rule in items {
@@ -78,10 +81,15 @@ enum Place {
     Module(ModuleId),
 }
 
+type GlobTargets = (Vec<ModuleId>, Vec<ItemId>);
+
 struct Context<'g> {
     graph: &'g Graph,
     resolver: &'g Resolver<'g>,
     index: ImportIndex<'g>,
+    impl_self_cache: RefCell<FxHashMap<ItemId, Option<ItemId>>>,
+    import_cache: RefCell<FxHashMap<usize, Rc<PathResolution>>>,
+    glob_cache: RefCell<FxHashMap<usize, Rc<GlobTargets>>>,
 }
 
 /// The imports of each module, by binding.
@@ -141,8 +149,16 @@ impl Context<'_> {
         let from = names.expand(&rule.rule, &rule.from)?;
         let deny = self.places(&rule.rule, &rule.deny, true)?;
         let via = self.via_places(rule)?;
+        if deny.is_empty() {
+            return Ok(());
+        }
         let denied_names = self.denied_names(&deny);
-        let checked = |krate: usize| from.contains(&self.graph.crates[krate].package);
+        let checked: Vec<bool> = self
+            .graph
+            .crates
+            .iter()
+            .map(|krate| from.contains(&krate.package))
+            .collect();
         let mut found: BTreeMap<(String, u32, String), Finding> = BTreeMap::new();
         let settled = self.import_findings(rule, &checked, &deny, &via, &mut found);
         let scope = RuleScope {
@@ -151,8 +167,8 @@ impl Context<'_> {
             denied_names: &denied_names,
             settled: &settled,
         };
-        for reference in &self.graph.refs {
-            if !checked(reference.krate) || outside_code(reference.origin) {
+        for reference in self.graph.refs() {
+            if !checked[reference.krate] || outside_code(reference.origin) {
                 continue;
             }
             match self.reference_verdict(reference, &scope) {
@@ -180,17 +196,21 @@ impl Context<'_> {
     fn import_findings(
         &self,
         rule: &ItemRule,
-        checked: &impl Fn(usize) -> bool,
+        checked: &[bool],
         deny: &Places,
         via: &Places,
         found: &mut BTreeMap<(String, u32, String), Finding>,
     ) -> FxHashSet<usize> {
         let mut settled: FxHashSet<usize> = FxHashSet::default();
         for (index, import) in self.graph.imports.iter().enumerate() {
-            if !checked(import.krate) || import.binding == Binding::Glob {
+            if !checked[import.krate] || import.binding == Binding::Glob {
                 continue;
             }
-            let resolved = self.resolver.resolve_import(index);
+            let resolved = self.resolve_import(index);
+            // A guessed first name can be a module that the graph does not see.
+            if resolved.guessed {
+                continue;
+            }
             if self.goes_via(&resolved, via) {
                 settled.insert(index);
                 continue;
@@ -201,7 +221,10 @@ impl Context<'_> {
                     krate: import.krate,
                     file: import.file,
                     line: import.line,
-                    origin: FindingOrigin::Code,
+                    origin: match import.scope {
+                        ImportScope::Macro => FindingOrigin::Macro,
+                        _ => FindingOrigin::Code,
+                    },
                 };
                 self.record(rule, &use_site, to, found);
             }
@@ -212,20 +235,17 @@ impl Context<'_> {
     /// Decides what one path, method call or field access gives for a rule.
     fn reference_verdict<'p>(
         &self,
-        reference: &graph::Ref,
+        reference: RefView<'_>,
         scope: &RuleScope<'p>,
     ) -> RefVerdict<'p> {
-        let (segments, global) = match &reference.kind {
-            RefKind::Path { segments, global }
-            | RefKind::RecordField {
-                segments, global, ..
-            } => (segments, *global),
-            RefKind::Method(name) | RefKind::Field(name) | RefKind::Member(name) => {
-                return RefVerdict::unresolved(scope.denied_names.contains(name.as_str()));
-            }
-            RefKind::Macro(_) | RefKind::Attribute(_) => return RefVerdict::Skip,
+        let Some(path) = reference.written_path() else {
+            let member = reference.member_name();
+            return RefVerdict::unresolved(
+                member.is_some_and(|name| scope.denied_names.contains(name)),
+            );
         };
-        let Some(first) = segments.first() else {
+        let global = path.is_global();
+        let Some(first) = path.first() else {
             return RefVerdict::Skip;
         };
         if !global
@@ -239,11 +259,23 @@ impl Context<'_> {
         {
             return RefVerdict::Skip;
         }
-        let resolved = self
+        let mut resolved = self
             .resolver
-            .resolve(reference.krate, reference.module, segments, global);
+            .resolve_ref_path(reference.krate, reference.module, path);
+        if reference.origin == Origin::Pattern {
+            if !resolved.exact || resolved.guessed {
+                return RefVerdict::Skip;
+            }
+            resolved
+                .items
+                .retain(|&item| self.resolver.is_pattern_item(item));
+            resolved.modules.clear();
+            if resolved.items.is_empty() {
+                return RefVerdict::Skip;
+            }
+        }
         if !resolved.exact {
-            let last = segments.last().map_or_default(String::as_str);
+            let last = path.last().unwrap_or_default();
             return RefVerdict::unresolved(scope.denied_names.contains(last));
         }
         // A guessed first name that resolves is outside the workspace.
@@ -309,17 +341,27 @@ impl Context<'_> {
     ) -> Result<Vec<Finding>, CliError> {
         let from = names.expand(&rule.rule, &rule.from)?;
         let deny = self.places(&rule.rule, &rule.deny, false)?;
+        if deny.is_empty() {
+            return Ok(Vec::new());
+        }
+        let checked: Vec<bool> = self
+            .graph
+            .crates
+            .iter()
+            .map(|krate| from.contains(&krate.package))
+            .collect();
         let mut found = Vec::new();
         for (index, import) in self.graph.imports.iter().enumerate() {
-            let krate = &self.graph.crates[import.krate];
             if import.binding != Binding::Glob
                 || import.vis != Vis::Public
-                || !from.contains(&krate.package)
+                || !checked[import.krate]
                 || !self.exported_module(import.module)
             {
                 continue;
             }
-            let (modules, enums) = self.glob_targets(index);
+            let krate = &self.graph.crates[import.krate];
+            let targets = self.glob_targets(index);
+            let (modules, enums) = &*targets;
             let hit = modules
                 .iter()
                 .find_map(|&module| self.module_in(module, &deny))
@@ -437,15 +479,32 @@ impl Context<'_> {
             .collect()
     }
 
+    fn resolve_import(&self, index: usize) -> Rc<PathResolution> {
+        if let Some(cached) = self.import_cache.borrow().get(&index) {
+            return Rc::clone(cached);
+        }
+        let resolved = Rc::new(self.resolver.resolve_import(index));
+        self.import_cache
+            .borrow_mut()
+            .insert(index, Rc::clone(&resolved));
+        resolved
+    }
+
+    fn impl_self(&self, parent: ItemId) -> Option<ItemId> {
+        if let Some(&cached) = self.impl_self_cache.borrow().get(&parent) {
+            return cached;
+        }
+        let resolved = self.resolver.impl_self(parent);
+        self.impl_self_cache.borrow_mut().insert(parent, resolved);
+        resolved
+    }
+
     fn owner(&self, item: ItemId) -> Owner {
         let Some(parent) = self.graph.items[item].parent else {
             return Owner::None;
         };
         if self.graph.items[parent].kind == ItemKind::Impl {
-            return self
-                .resolver
-                .impl_self(parent)
-                .map_or(Owner::Unknown, Owner::Known);
+            return self.impl_self(parent).map_or(Owner::Unknown, Owner::Known);
         }
         Owner::Known(parent)
     }
@@ -466,6 +525,9 @@ impl Context<'_> {
 
     /// True when the path goes through a place of `via`.
     fn goes_via(&self, resolved: &PathResolution, via: &Places) -> bool {
+        if via.is_empty() {
+            return false;
+        }
         resolved
             .through
             .iter()
@@ -496,12 +558,15 @@ impl Context<'_> {
         if let Some(named) = self.index.named.get(&(module, name)) {
             return named.iter().any(|index| settled.contains(index));
         }
-        let globs = self.index.globs.get(&module).cloned().unwrap_or_default();
-        globs.into_iter().any(|index| {
-            self.glob_targets(index)
+        let Some(globs) = self.index.globs.get(&module) else {
+            return false;
+        };
+        globs.iter().any(|&index| {
+            let targets = self.glob_targets(index);
+            targets
                 .0
-                .into_iter()
-                .any(|source| self.bound_through(source, name, via, settled, visited))
+                .iter()
+                .any(|&source| self.bound_through(source, name, via, settled, visited))
         })
     }
 
@@ -521,22 +586,31 @@ impl Context<'_> {
 
     /// The modules and the enums that a glob import reads, when its path
     /// resolves to its end.
-    fn glob_targets(&self, index: usize) -> (Vec<ModuleId>, Vec<ItemId>) {
-        let resolved = self.resolver.resolve_import(index);
-        if !resolved.exact || resolved.guessed {
-            return (Vec::new(), Vec::new());
+    fn glob_targets(&self, index: usize) -> Rc<GlobTargets> {
+        if let Some(cached) = self.glob_cache.borrow().get(&index) {
+            return Rc::clone(cached);
         }
-        let mut modules = resolved.modules;
-        let mut enums = Vec::new();
-        for item in resolved.items {
-            let entry = &self.graph.items[item];
-            match (entry.child_module, entry.kind) {
-                (Some(child), _) => modules.push(child),
-                (None, ItemKind::Enum) => enums.push(item),
-                _ => {}
+        let resolved = self.resolve_import(index);
+        let targets = if !resolved.exact || resolved.guessed {
+            (Vec::new(), Vec::new())
+        } else {
+            let mut modules = resolved.modules.clone();
+            let mut enums = Vec::new();
+            for &item in &resolved.items {
+                let entry = &self.graph.items[item];
+                match (entry.child_module, entry.kind) {
+                    (Some(child), _) => modules.push(child),
+                    (None, ItemKind::Enum) => enums.push(item),
+                    _ => {}
+                }
             }
-        }
-        (modules, enums)
+            (modules, enums)
+        };
+        let targets = Rc::new(targets);
+        self.glob_cache
+            .borrow_mut()
+            .insert(index, Rc::clone(&targets));
+        targets
     }
 
     /// True when another crate can name the module: each module on the way
@@ -545,10 +619,13 @@ impl Context<'_> {
         let mut current = Some(module);
         while let Some(id) = current {
             let entry = &self.graph.modules[id];
-            if entry
-                .item
-                .is_some_and(|item| self.graph.items[item].vis != Vis::Public)
-            {
+            // The graph has no item for a module in macro tokens, and it does not know
+            // the visibility of that module.
+            let public = entry.item.map_or_else(
+                || entry.parent.is_none(),
+                |item| self.graph.items[item].vis == Vis::Public,
+            );
+            if !public {
                 return false;
             }
             current = entry.parent;
@@ -560,6 +637,9 @@ impl Context<'_> {
     /// items of a denied module do not count: a whole crate has too many
     /// common names, so the count would tell nothing.
     fn denied_names(&self, deny: &Places) -> FxHashSet<&str> {
+        if deny.items.is_empty() {
+            return FxHashSet::default();
+        }
         self.graph
             .items
             .iter()

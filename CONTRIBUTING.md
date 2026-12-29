@@ -61,9 +61,40 @@ cargo deny check
 `Cargo.toml` enables the Clippy `pedantic`, `nursery` and `cargo` groups and a
 set of restriction lints. Do not use `#[allow]` without a `reason`. Use
 `writeln!` on a locked stdout or stderr, not `println!`. Do not call
-`std::process::exit`. Only the workspace loader in `src/workspace.rs`,
-`src/mutation/process.rs` and the git reader in `src/structure/git.rs` can spawn
-a process. `.clippy.toml` holds that rule.
+`std::process::exit`. Only four files can spawn a process: `src/workspace.rs`
+(cargo and `rustfmt`), `src/diff.rs` and `src/hooks/base.rs` (`git`), and
+`src/mutation/process.rs` (each process of `mutants`, `tests map` and
+`visibility --precise`). `.clippy.toml` holds that rule.
+
+## Module layers
+
+The top-level modules under `src/` form nine layers (`L0` to `L8`) with no
+import cycle. A module uses only modules of its own layer or of a lower layer.
+The `[[workspace.metadata.fallow.boundaries.modules]]` rules in `Cargo.toml`
+enforce no upward imports across layers in the `boundaries` self-gate. They do
+not check cycles inside one layer without an explicit order rule.
+
+| Layer | Modules |
+| --- | --- |
+| `L8` | `cli`, `schema`, `explain` (and `lib.rs` as dispatch) |
+| `L7` | `check`, `fix`, `init`, `hooks`, `agent` |
+| `L6` | `render` |
+| `L5` | `runner`, `part` |
+| `L4` | `deps`, `files`, `visibility`, `structure`, `api`, `hotspots`, `health`, `trace` |
+| `L3` | `rules`, `suppress`, `baseline`, `gates`, `scope`, `policy`, `section`, `rule_texts` |
+| `L2` | `source_set`, `graph` |
+| `L1` | `parse`, `attrs`, `modules`, `macro_modules`, `workspace`, `diff` |
+| `L0` | `error`, `finding`, `report`, `registry`, `fsio`, `work`, `format`, `console` |
+
+`mutation` and `affected` are side trees. They use `L0` to `L2` (plus
+`structure::complexity` and `structure::source` for `affected`). Only a module
+of `L5` or higher uses a side tree, with one exception: `visibility::precise`
+uses `mutation::guard` and `mutation::process`.
+
+Two rules also guard order inside `L4`: `structure` does not use `api`, and
+`visibility` does not use `deps`.
+
+Add a new module to one layer rule in `Cargo.toml`, and to the rules above it.
 
 ## Mutants command
 
@@ -112,21 +143,29 @@ hooks.
 | Dependency policy | `cargo deny check` | none | `ci.yml` |
 | Security advisories | `cargo audit` | none | `ci.yml` |
 | Unused dependencies | `cargo shear` | pre-push | `ci.yml` |
+| Dependency closure budget | `node scripts/check-budgets.mjs closure` | none | `ci.yml`, in the Linux musl build job |
+| Binary size budget | `node scripts/check-budgets.mjs binary-size --binary <path> --key <key>` | none | `ci.yml`, in the Linux musl build job |
+| Equal output of two runs | `node scripts/check-budgets.mjs equal-runs --binary <path>` | none | `ci.yml`, in the Linux musl build job |
 | Workflow syntax | `actionlint` | none | none |
 | Workflow security | `uvx zizmor@1.26.1 --min-confidence medium --format plain .github/ action.yml` | none | `ci.yml` |
 | GitHub Action scripts | `shellcheck -x action/scripts/*.sh action/tests/run.sh` and `bash action/tests/run.sh` | none | `github-action.yml` |
 | GitHub Action self-test | The action of the checkout on this repository | none | `github-action.yml`, Linux, macOS and Windows |
-| Self-test gates (deps, boundaries, size, complexity, files) | `sh scripts/self-gates.sh` | pre-push | `github-action.yml` |
+| Self-test gates (deps, boundaries, size, complexity, files, visibility, duplicated lines) | `sh scripts/self-gates.sh` | pre-push | `github-action.yml` |
 | MSRV | `cargo +1.98.0 check --locked` and `cargo +1.98.0 check --locked --features precise` | none | `ci.yml` |
 | Commit messages | `commitlint` | commit-msg | `commitlint.yml` |
 | DCO sign-off | `node .github/scripts/check-dco.mjs` | commit-msg | `commitlint.yml` |
-| Line coverage | `cargo llvm-cov --features precise` on Linux | none | `coverage.yml`, weekly, floor 95.0% |
 | Fuzz smoke | `cargo +nightly-2026-07-20 fuzz run fuzz_parse -- -max_total_time=30` | none | `fuzz-smoke.yml`, main and weekly |
 | Visibility audit | `scripts/check-hawk.sh` | none | `hawk.yml`, weekly |
 | GitLab template scripts | `shellcheck -x ci/scripts/*.sh ci/tests/run.sh` and `bash ci/tests/run.sh` | none | `gitlab-template.yml` |
 | Corpus regression | `scripts/corpus-run.sh` and `node scripts/corpus-check.mjs`, see `tests/corpus/README.md` | none | `corpus.yml`, weekly and on each release commit |
 
 A file over 2000 lines must not grow. Move new code to a new module.
+
+`scripts/budgets.json` holds the budgets. The count of the crates in the
+dependency closure must be equal to its budget, for the default features and
+for `--features precise`. The Linux musl binary of the `ci-release` profile
+must not be larger than its budget. To change a budget, edit that file in the
+same pull request and give the reason in the description.
 
 fallow runs `actionlint` by hand only, not in a hook or in CI. Do the same:
 run `actionlint` after you change a workflow. `.github/actionlint.yaml` holds
@@ -135,7 +174,7 @@ its configuration.
 `mise.toml` pins the version of each local tool. Run `mise install` to get
 them, or install each tool by hand at the version in that file. The tools
 are `typos`, `cargo-shear`, `cargo-deny`, `cargo-audit`,
-`cargo-nextest`, the `llvm-tools` component, `cargo-llvm-cov`, `actionlint`, `zizmor`, Node.js 22 and
+`cargo-nextest`, the `llvm-tools` component, `actionlint`, `zizmor`, Node.js 26 and
 Python 3. The Hawk audit needs `cargo hawk` 0.1.18 on the toolchain in `rust-toolchain.toml`.
 
 ### Gates that this repository does not have yet
@@ -145,10 +184,15 @@ These fallow gates do not apply now:
 - Miri: the crate has no unsafe code, and `unsafe_code` is `forbid`.
 - The napi, VS Code, Zed, Docker and npm jobs: the crate has no such
   surface.
-- CodeQL and OpenSSF Scorecard: both need the public GitHub repository.
-- Benchmarks: the crate has no hot path to measure yet.
-- Mutation testing on this crate: `cargo fallow mutants` exists, and M1 adds the
-  CI job. `--fail-on-survivors` is the gate of that job.
+- CodeQL and OpenSSF Scorecard: this repository has no workflow for them yet.
+- Benchmarks: no CI job runs benchmarks yet. Measure `check` locally with
+  `cargo build --profile ci-release --locked` and
+  `perf stat -e instructions:u -- target/ci-release/cargo-fallow fallow check --format json --offline --quiet`.
+  Set `CARGO_FALLOW_WORK_COUNTERS=1` to write `_meta.work` counters into the
+  JSON report.
+- Mutation testing on this crate: `cargo fallow mutants` exists, but no CI job
+  runs it on this crate. `github-action.yml` runs it on a fixture crate only.
+  `--fail-on-survivors` is the gate flag for such a job.
 
 ## Changelog
 

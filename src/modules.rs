@@ -5,7 +5,8 @@
 //! attributes gives one [`ModuleDecl`] for each file, so the walk reaches each
 //! platform file. The caller loads each file and returns the module
 //! declarations of that file, so the mutation command and the module graph use
-//! one walk. A declaration inside a macro call is not visible to the parser.
+//! one walk. The parser gives the input of a macro call as tokens, so
+//! [`super::macro_modules`] reads the declarations in a macro call.
 //!
 //! A `path` attribute on an inline module sets the folder of the modules in
 //! it, like rustc does: `#[path = "imp"] mod outer { mod inner; }` loads
@@ -14,13 +15,37 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::{self, ErrorKind};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
-use ra_ap_syntax::AstNode;
 use ra_ap_syntax::ast::{self, HasName};
+use ra_ap_syntax::{AstNode, SyntaxNode};
 
 use crate::attrs::{ModuleFile, module_files};
 use crate::parse::Edition;
+use crate::workspace::Workspace;
+
+/// The standard target folders of a package.
+const TARGET_FOLDERS: [&str; 4] = ["src", "tests", "benches", "examples"];
+
+/// The folder names that hold test data, not code of a target.
+const FIXTURE_FOLDERS: [&str; 14] = [
+    "fixture",
+    "fixtures",
+    "testdata",
+    "test-data",
+    "test_data",
+    "data",
+    "snapshots",
+    "ui",
+    "compile-fail",
+    "compile_fail",
+    "corpus",
+    "samples",
+    "inputs",
+    "resources",
+];
 
 /// The folder of the nested modules of an inline module, when a `path`
 /// attribute on an enclosing inline module sets it.
@@ -52,8 +77,9 @@ pub struct ModuleDecl {
     /// tests is on the module.
     pub cfg_off: bool,
     /// True when the module exists only in a test build, for example with
-    /// `#[cfg(test)]`. The source walk of the structure checks sets it for
-    /// `#[cfg(test)]`. Each walk sets it for a `cfg_attr(test, path = "..")` file.
+    /// `#[cfg(test)]`. The graph and the source walk of the structure checks
+    /// set it for `#[cfg(test)]`. Each walk sets it for a
+    /// `cfg_attr(test, path = "..")` file.
     pub test_only: bool,
 }
 
@@ -64,40 +90,55 @@ pub struct ModuleDecl {
 const MAX_INLINE_FOLDERS: usize = 64;
 
 impl ModuleDecl {
+    /// The path of the module from the module of the declaring file.
+    pub fn module_path(&self) -> Vec<String> {
+        let mut path = self.inline_path.clone();
+        path.push(self.name.clone());
+        path
+    }
+
     /// One declaration for each file that the `mod name;` item `module` can
     /// load. The `path` attributes of the enclosing inline modules and of
     /// `module` give the candidates. The `cfg` and test flags of each
     /// attribute add to the flags of the declaration.
     pub fn for_module(self, module: &ast::Module) -> Vec<Self> {
-        let mut outer: Vec<ast::Module> = module
-            .syntax()
-            .ancestors()
-            .skip(1)
-            .filter_map(ast::Module::cast)
-            .collect();
-        outer.reverse();
+        self.for_files(&enclosing_modules(module.syntax()), &module_files(module))
+    }
+
+    /// [`ModuleDecl::for_module`] for a `mod name;` item in the tokens of a
+    /// macro call. `around` holds the inline modules around the call.
+    pub fn for_module_in_call(self, around: &[InlineModule], module: &ast::Module) -> Vec<Self> {
+        let outer = [around, &enclosing_modules(module.syntax())].concat();
+        self.for_files(&outer, &module_files(module))
+    }
+
+    /// One declaration for each folder that the inline modules around `place`
+    /// can have.
+    pub fn in_folders_of(self, place: &SyntaxNode) -> Vec<Self> {
+        self.for_files(&enclosing_modules(place), &[ModuleFile::plain()])
+    }
+
+    /// One declaration for each combination of a folder of the inline modules
+    /// `outer`, outermost first, and a file.
+    fn for_files(self, outer: &[InlineModule], files: &[ModuleFile]) -> Vec<Self> {
         let mut folders = vec![(Folder::default(), ModuleFile::plain())];
         for (depth, inline) in outer.iter().enumerate() {
-            let name = inline
-                .name()
-                .map_or_default(|name| crate::attrs::plain_name(&name));
-            let choices = module_files(inline);
-            let name = name.as_str();
+            let name = inline.name.as_str();
             folders = folders
                 .iter()
                 .flat_map(|(folder, flags)| {
-                    choices
+                    inline
+                        .files
                         .iter()
                         .map(move |choice| (folder.nested(depth, name, choice), flags.join(choice)))
                 })
                 .take(MAX_INLINE_FOLDERS)
                 .collect();
         }
-        let files = module_files(module);
         let mut decls = Vec::with_capacity(folders.len() * files.len());
         for (folder, flags) in folders {
             let inline_folder = folder.finish();
-            for file in &files {
+            for file in files {
                 let file = flags.join(file);
                 decls.push(Self {
                     path_attr: file.path,
@@ -111,6 +152,31 @@ impl ModuleDecl {
         }
         decls
     }
+}
+
+/// An inline module around a declaration.
+#[derive(Debug, Clone)]
+pub struct InlineModule {
+    name: String,
+    /// The folder choices that its `path` attributes give.
+    files: Vec<ModuleFile>,
+}
+
+/// The inline modules around `place`, outermost first.
+pub fn enclosing_modules(place: &SyntaxNode) -> Vec<InlineModule> {
+    let mut outer: Vec<InlineModule> = place
+        .ancestors()
+        .skip(1)
+        .filter_map(ast::Module::cast)
+        .map(|module| InlineModule {
+            name: module
+                .name()
+                .map_or_default(|name| crate::attrs::plain_name(&name)),
+            files: module_files(&module),
+        })
+        .collect();
+    outer.reverse();
+    outer
 }
 
 /// The folder of the inline modules so far, relative to the module folder of
@@ -185,7 +251,7 @@ pub struct Visit {
 }
 
 /// A file that the walk reached but cannot use.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkippedFile {
     /// The path relative to the workspace root.
     pub path: String,
@@ -193,28 +259,107 @@ pub struct SkippedFile {
     pub reason: String,
 }
 
+/// Caches the sorted `.rs` file paths below each workspace folder.
+pub struct FolderLists {
+    workspace: PathBuf,
+    entries: Mutex<BTreeMap<PathBuf, Arc<[String]>>>,
+}
+
+impl FolderLists {
+    /// Creates an empty folder cache rooted at `workspace`.
+    pub fn new(workspace: &Path) -> Self {
+        Self {
+            workspace: workspace.to_path_buf(),
+            entries: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn list(&self, folder: &Path) -> Arc<[String]> {
+        let cached = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(folder)
+            .map(Arc::clone);
+        if let Some(cached) = cached {
+            return cached;
+        }
+        let mut all = BTreeSet::new();
+        list_rust_files(&self.workspace, folder, &mut all);
+        let paths: Arc<[String]> = all.into_iter().collect();
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(entries.entry(folder.to_path_buf()).or_insert(paths))
+    }
+}
+
 /// The result of a walk.
 #[derive(Debug, Clone)]
 pub struct Walk<T> {
     /// The loaded files, sorted by path.
     pub files: Vec<T>,
-    /// The files that a declaration reached, but that the loader refused.
+    /// The files that the walk could not inspect, read or parse.
     pub skipped: Vec<SkippedFile>,
-    /// The `.rs` files under the target root folders that the walk did not reach.
-    pub unreached: u32,
+    folders: BTreeSet<PathBuf>,
+    seen: BTreeSet<String>,
+}
+
+impl<T> Walk<T> {
+    /// Counts `.rs` files under the target root folders that the walk did not
+    /// reach.
+    pub fn unreached(&self, lists: &FolderLists) -> u32 {
+        let count = if self.folders.len() == 1
+            && let Some(folder) = self.folders.iter().next()
+        {
+            lists
+                .list(folder)
+                .iter()
+                .filter(|path| !self.seen.contains(path.as_str()))
+                .count()
+        } else {
+            let mut all = BTreeSet::new();
+            for folder in &self.folders {
+                all.extend(lists.list(folder).iter().cloned());
+            }
+            all.iter().filter(|path| !self.seen.contains(*path)).count()
+        };
+        u32::try_from(count).unwrap_or(u32::MAX)
+    }
 }
 
 /// Walks the module tree of each target root.
 ///
 /// `load` reads one file. It returns the loaded value and the module
 /// declarations of the file, or the reason why it cannot use the file. A file
-/// that two roots reach is loaded once.
+/// that two roots reach is loaded once. The loader can also report errors
+/// from a module folder without a failure of the file that declares it.
 pub fn walk<T>(
     workspace: &Path,
     roots: &[TargetRoot],
-    mut load: impl FnMut(&Visit) -> Result<(T, Vec<ModuleDecl>), String>,
+    mut load: impl FnMut(&Visit, &mut Vec<SkippedFile>) -> Result<(T, Vec<ModuleDecl>), String>,
 ) -> Walk<T> {
     let mut files: BTreeMap<String, T> = BTreeMap::new();
+    let walked = walk_modules(workspace, roots, &mut |visit, unread| {
+        let (file, modules) = load(visit, unread)?;
+        files.insert(visit.path.clone(), file);
+        Ok(modules)
+    });
+    Walk {
+        files: files.into_values().collect(),
+        skipped: walked.skipped,
+        folders: walked.folders,
+        seen: walked.seen,
+    }
+}
+
+/// Reads the module declarations of one file for [`walk_modules`].
+type Load<'a> = dyn FnMut(&Visit, &mut Vec<SkippedFile>) -> Result<Vec<ModuleDecl>, String> + 'a;
+
+/// The steps of [`walk`] that do not depend on the type of a loaded file. The
+/// loader is a trait object, so the binary has one copy of these steps.
+fn walk_modules(workspace: &Path, roots: &[TargetRoot], load: &mut Load<'_>) -> Walk<()> {
     let mut skipped = Vec::new();
     let mut seen = BTreeSet::new();
     let mut folders = BTreeSet::new();
@@ -242,38 +387,56 @@ pub fn walk<T>(
         if !seen.insert(next.path.clone()) {
             continue;
         }
-        match load(&next) {
-            Ok((file, modules)) => {
-                let dir = child_dir(&next.path, next.is_mod_rs);
-                for module in &modules {
-                    let child = resolve_module(workspace, &next.path, &dir, module);
-                    let test_only = next.test_only || module.test_only;
-                    let stack = if test_only { &mut tests } else { &mut queue };
-                    stack.extend(child.map(|(path, is_mod_rs)| Visit {
-                        path,
-                        edition: next.edition,
-                        is_root: false,
-                        is_mod_rs,
-                        under_cfg: next.under_cfg || module.under_cfg,
-                        cfg_off: next.cfg_off || module.cfg_off,
-                        module_path: child_module_path(&next.module_path, module),
-                        test_only,
-                    }));
+        let mut unread = Vec::new();
+        match load(&next, &mut unread) {
+            Ok(modules) => {
+                for child in children(workspace, &next, &modules) {
+                    match child {
+                        Ok(visit) if visit.test_only => tests.push(visit),
+                        Ok(visit) => queue.push(visit),
+                        Err(file) => unread.push(file),
+                    }
                 }
-                files.insert(next.path.clone(), file);
             }
             Err(reason) => skipped.push(SkippedFile {
                 path: next.path,
                 reason,
             }),
         }
+        skipped.extend(
+            unread
+                .into_iter()
+                .filter(|file| seen.insert(file.path.clone())),
+        );
     }
-    let unreached = count_unreached(workspace, &folders, &seen);
     Walk {
-        files: files.into_values().collect(),
+        files: Vec::new(),
         skipped,
-        unreached,
+        folders,
+        seen,
     }
+}
+
+/// Resolves each child of `parent` to a visit or a file that the walk cannot inspect.
+pub fn children(
+    workspace: &Path,
+    parent: &Visit,
+    modules: &[ModuleDecl],
+) -> impl Iterator<Item = Result<Visit, SkippedFile>> {
+    let dir = child_dir(&parent.path, parent.is_mod_rs);
+    modules.iter().filter_map(move |module| {
+        let child = resolve_module(workspace, &parent.path, &dir, module)?;
+        Some(child.map(|(path, is_mod_rs)| Visit {
+            path,
+            edition: parent.edition,
+            is_root: false,
+            is_mod_rs,
+            under_cfg: parent.under_cfg || module.under_cfg,
+            cfg_off: parent.cfg_off || module.cfg_off,
+            module_path: child_module_path(&parent.module_path, module),
+            test_only: parent.test_only || module.test_only,
+        }))
+    })
 }
 
 fn child_module_path(parent: &[String], module: &ModuleDecl) -> Vec<String> {
@@ -285,7 +448,7 @@ fn child_module_path(parent: &[String], module: &ModuleDecl) -> Vec<String> {
 
 /// The folder of the modules that a file declares: the folder of the file for
 /// a root or a `mod.rs` file, else a subfolder with the file stem.
-fn child_dir(path: &str, is_mod_rs: bool) -> PathBuf {
+pub fn child_dir(path: &str, is_mod_rs: bool) -> PathBuf {
     let path = Path::new(path);
     let parent = path.parent().unwrap_or_else(|| Path::new(""));
     match (is_mod_rs, path.file_stem()) {
@@ -294,18 +457,56 @@ fn child_dir(path: &str, is_mod_rs: bool) -> PathBuf {
     }
 }
 
+/// The folder of the files of `module`, a declaration in the file of `visit`.
+pub fn module_folder(visit: &Visit, module: &ModuleDecl) -> Option<PathBuf> {
+    let dir = child_dir(&visit.path, visit.is_mod_rs);
+    folder_in(&visit.path, &dir, module, false)
+}
+
+/// The folder of the inline modules around `module`: the module folder `dir`
+/// of the file plus their names, or the folder that a `path` attribute sets.
+/// Each `\` of a `path` value is a `/` when `slashes` is true.
+fn folder_in(
+    declaring_file: &str,
+    dir: &Path,
+    module: &ModuleDecl,
+    slashes: bool,
+) -> Option<PathBuf> {
+    let Some(moved) = &module.inline_folder else {
+        let mut base = dir.to_path_buf();
+        base.extend(&module.inline_path);
+        return Some(base);
+    };
+    let path = path_value(&moved.path, slashes);
+    if moved.from_file_folder {
+        Some(Path::new(declaring_file).parent()?.join(path))
+    } else {
+        Some(dir.join(path))
+    }
+}
+
+/// A `path` value, with each `\` as `/` when `slashes` is true.
+fn path_value(path: &Path, slashes: bool) -> PathBuf {
+    if slashes {
+        PathBuf::from(path.to_string_lossy().replace('\\', "/"))
+    } else {
+        path.to_path_buf()
+    }
+}
+
 /// The file of a module declaration, and whether it counts as a `mod.rs` file.
+/// Only `None` permits a fallback. An error identifies the path that failed.
 ///
 /// rustc on Windows reads `\` in a `path` value as a folder separator, and
 /// rustc on other hosts reads it as part of a name. The walk tries the value as
 /// it is, then with `/` for each `\`. A crate for Windows then has the same
 /// files on each host.
-fn resolve_module(
+pub fn resolve_module(
     workspace: &Path,
     declaring_file: &str,
     dir: &Path,
     module: &ModuleDecl,
-) -> Option<(String, bool)> {
+) -> Option<Result<(String, bool), SkippedFile>> {
     let found = resolve_in(workspace, declaring_file, dir, module, false);
     let has_backslash = module.path_attr.iter().any(|path| path.contains('\\'))
         || module
@@ -326,27 +527,8 @@ fn resolve_in(
     dir: &Path,
     module: &ModuleDecl,
     slashes: bool,
-) -> Option<(String, bool)> {
-    let value = |path: &Path| -> PathBuf {
-        if slashes {
-            PathBuf::from(path.to_string_lossy().replace('\\', "/"))
-        } else {
-            path.to_path_buf()
-        }
-    };
-    // The folder of the enclosing inline modules: the module folder of the
-    // file plus their names, or the folder that a `path` attribute sets.
-    let folder = match &module.inline_folder {
-        None => {
-            let mut base = dir.to_path_buf();
-            base.extend(&module.inline_path);
-            base
-        }
-        Some(moved) if moved.from_file_folder => {
-            Path::new(declaring_file).parent()?.join(value(&moved.path))
-        }
-        Some(moved) => dir.join(value(&moved.path)),
-    };
+) -> Option<Result<(String, bool), SkippedFile>> {
+    let folder = folder_in(declaring_file, dir, module, slashes)?;
     if let Some(attr) = &module.path_attr {
         // Outside an inline module, the path starts at the folder of the
         // declaring file. Inside one, it starts at the folder of the inline
@@ -356,15 +538,40 @@ fn resolve_in(
         } else {
             folder
         };
-        let path = normalize(&base.join(value(Path::new(attr))))?;
-        return workspace.join(&path).is_file().then_some((path, true));
+        let path = normalize(&base.join(path_value(Path::new(attr), slashes)))?;
+        return probe(workspace, path, true);
     }
     let flat = normalize(&folder.join(format!("{}.rs", module.name)))?;
-    if workspace.join(&flat).is_file() {
-        return Some((flat, false));
+    probe(workspace, flat, false).or_else(|| {
+        let nested = normalize(&folder.join(&module.name).join("mod.rs"))?;
+        probe(workspace, nested, true)
+    })
+}
+
+/// Only an absent candidate or a non-file permits another spelling of the module.
+fn probe(
+    workspace: &Path,
+    path: String,
+    is_mod_rs: bool,
+) -> Option<Result<(String, bool), SkippedFile>> {
+    module_file(workspace, path).map(|file| file.map(|path| (path, is_mod_rs)))
+}
+
+/// A module candidate is absent, a regular file, or a path that the walk cannot inspect.
+pub fn module_file(workspace: &Path, path: String) -> Option<Result<String, SkippedFile>> {
+    match fs::metadata(workspace.join(&path)) {
+        Ok(meta) => meta.is_file().then_some(Ok(path)),
+        Err(error) if missing(&error) => None,
+        Err(error) => Some(Err(SkippedFile {
+            path,
+            reason: format!("cannot inspect the file: {error}"),
+        })),
     }
-    let nested = normalize(&folder.join(&module.name).join("mod.rs"))?;
-    workspace.join(&nested).is_file().then_some((nested, true))
+}
+
+/// True when the path does not exist or a parent is not a folder.
+pub fn missing(error: &io::Error) -> bool {
+    matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
 }
 
 /// Removes `.` and `..` from a relative path and joins it with `/`. Returns
@@ -384,16 +591,8 @@ pub fn normalize(path: &Path) -> Option<String> {
     Some(parts.join("/"))
 }
 
-fn count_unreached(workspace: &Path, folders: &BTreeSet<PathBuf>, seen: &BTreeSet<String>) -> u32 {
-    let mut all = BTreeSet::new();
-    for folder in folders {
-        list_rust_files(workspace, folder, &mut all);
-    }
-    let unreached = all.iter().filter(|path| !seen.contains(*path)).count();
-    u32::try_from(unreached).unwrap_or(u32::MAX)
-}
-
-fn list_rust_files(workspace: &Path, folder: &Path, into: &mut BTreeSet<String>) {
+/// Adds each `.rs` file below `folder`, relative to `workspace`.
+pub fn list_rust_files(workspace: &Path, folder: &Path, into: &mut BTreeSet<String>) {
     let Ok(entries) = fs::read_dir(workspace.join(folder)) else {
         return;
     };
@@ -410,9 +609,100 @@ fn list_rust_files(workspace: &Path, folder: &Path, into: &mut BTreeSet<String>)
     }
 }
 
+/// True when `path` is one of `prefixes` or is in a folder of `prefixes`.
+pub fn matches_prefix(path: &str, prefixes: &[String]) -> bool {
+    prefixes.iter().any(|prefix| {
+        let prefix = prefix.trim_end_matches('/');
+        prefix.is_empty()
+            || path == prefix
+            || path
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+/// The `.rs` files in the target folders of each member, with their package.
+pub fn target_files(root: &Path, workspace: &Workspace) -> BTreeMap<String, String> {
+    let mut found = BTreeMap::new();
+    for member in &workspace.members {
+        let package = parent(&member.manifest_path);
+        let mut folders: BTreeSet<String> = TARGET_FOLDERS
+            .iter()
+            .filter_map(|folder| normalize(&Path::new(package).join(folder)))
+            .collect();
+        // A target root in the package folder itself, for example `build.rs`,
+        // adds no folder: the package folder holds other packages and tools.
+        folders.extend(
+            member
+                .targets
+                .iter()
+                .map(|target| parent(&target.src_path).to_owned())
+                .filter(|folder| {
+                    folder != package && matches_prefix(folder, &[package.to_owned()])
+                }),
+        );
+        let mut files = BTreeSet::new();
+        for folder in &folders {
+            list_target_folder(root, folder, &mut files);
+        }
+        found.extend(files.into_iter().map(|path| (path, member.name.clone())));
+    }
+    found
+}
+
+/// Lists the `.rs` files under `folder`, without the folders that hold
+/// another package, test data, build output or hidden files.
+fn list_target_folder(root: &Path, folder: &str, into: &mut BTreeSet<String>) {
+    let Ok(entries) = fs::read_dir(root.join(folder)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(path) = normalize(&Path::new(folder).join(&name)) else {
+            continue;
+        };
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            let skip = name.starts_with('.')
+                || name == "target"
+                || FIXTURE_FOLDERS.contains(&name.as_str())
+                || root.join(&path).join("Cargo.toml").is_file();
+            if !skip {
+                list_target_folder(root, &path, into);
+            }
+        } else if !kind.is_symlink() && is_rust_file(&name) {
+            into.insert(path);
+        }
+    }
+}
+
+/// True for a `.rs` file name. Cargo and rustc use the lower-case extension
+/// only.
+pub fn is_rust_file(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .is_some_and(|extension| extension == "rs")
+}
+
+/// The folder of a path with `/` separators, or `""` at the top.
+pub fn parent(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(folder, _)| folder)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_prefix_matches_the_path_and_its_folder_only() {
+        let prefixes = vec!["crates/cli/src/".to_owned(), "a.rs".to_owned()];
+        assert!(matches_prefix("crates/cli/src/x.rs", &prefixes));
+        assert!(matches_prefix("a.rs", &prefixes));
+        assert!(!matches_prefix("crates/cli/srcx/x.rs", &prefixes));
+        assert!(!matches_prefix("b/a.rs", &prefixes));
+    }
 
     #[test]
     fn normalize_removes_dots_and_refuses_an_escape() {
@@ -462,7 +752,7 @@ mod tests {
             &dir,
             &decl("y", &["m"], Some("x.rs")),
         );
-        assert_eq!(found, Some(("src/a/m/x.rs".to_owned(), true)));
+        assert_eq!(found, Some(Ok(("src/a/m/x.rs".to_owned(), true))));
     }
 
     /// An inline folder as `(from_file_folder, path)`, the `path` value and
@@ -556,6 +846,36 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_probe_of_the_flat_file_does_not_select_mod_rs() {
+        let Ok(tmp) = tempfile::tempdir() else {
+            panic!("a temporary directory");
+        };
+        write_files(tmp.path(), &["src/foo/mod.rs", "src/bar"]);
+        let resolve = |name| {
+            resolve_module(
+                tmp.path(),
+                "src/lib.rs",
+                Path::new("src"),
+                &decl(name, &[], None),
+            )
+        };
+        assert_eq!(resolve("bar"), None);
+        assert_eq!(
+            resolve("foo"),
+            Some(Ok(("src/foo/mod.rs".to_owned(), true)))
+        );
+        // A link to itself makes the probe fail even for a privileged user.
+        let Ok(()) = std::os::unix::fs::symlink("foo.rs", tmp.path().join("src/foo.rs")) else {
+            panic!("create the link");
+        };
+        let Some(Err(file)) = resolve("foo") else {
+            panic!("the walk must report the failed probe");
+        };
+        assert_eq!(file.path, "src/foo.rs");
+    }
+
     #[test]
     fn an_inline_folder_starts_at_the_file_folder_or_the_module_folder() {
         let Ok(tmp) = tempfile::tempdir() else {
@@ -576,15 +896,15 @@ mod tests {
         };
         assert_eq!(
             moved(true, "imp", "x", None),
-            Some(("src/imp/x.rs".to_owned(), false))
+            Some(Ok(("src/imp/x.rs".to_owned(), false)))
         );
         assert_eq!(
             moved(false, "m/imp", "y", None),
-            Some(("src/a/m/imp/y.rs".to_owned(), false))
+            Some(Ok(("src/a/m/imp/y.rs".to_owned(), false)))
         );
         assert_eq!(
             moved(true, "imp", "other", Some("z.rs")),
-            Some(("src/imp/z.rs".to_owned(), true))
+            Some(Ok(("src/imp/z.rs".to_owned(), true)))
         );
     }
 
@@ -601,7 +921,7 @@ mod tests {
             dir,
             &decl("w", &[], Some("plat\\win.rs")),
         );
-        assert_eq!(found, Some(("src/plat/win.rs".to_owned(), true)));
+        assert_eq!(found, Some(Ok(("src/plat/win.rs".to_owned(), true))));
         let mut nested = decl("inner", &["o"], None);
         nested.inline_folder = Some(InlineFolder {
             from_file_folder: true,
@@ -609,7 +929,7 @@ mod tests {
         });
         assert_eq!(
             resolve_module(tmp.path(), "src/lib.rs", dir, &nested),
-            Some(("src/win/inner.rs".to_owned(), false))
+            Some(Ok(("src/win/inner.rs".to_owned(), false)))
         );
     }
 
@@ -639,7 +959,7 @@ mod tests {
             edition: Edition::Edition2021,
             test_only: false,
         }];
-        let walked = walk(dir.path(), &roots, |visit| {
+        let walked = walk(dir.path(), &roots, |visit, _| {
             let modules = match visit.path.as_str() {
                 "src/lib.rs" => vec![
                     decl("a", &[], None),
@@ -661,6 +981,6 @@ mod tests {
                 ("src/outer/c.rs".to_owned(), "outer::c".to_owned()),
             ]
         );
-        assert_eq!(walked.unreached, 1);
+        assert_eq!(walked.unreached(&FolderLists::new(dir.path())), 1);
     }
 }

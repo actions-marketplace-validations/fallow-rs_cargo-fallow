@@ -17,9 +17,8 @@ You can also run the binary directly: `cargo-fallow check`.
 The command runs these static checks: `parse`, `deps`, `files`, `visibility`
 (fast mode), `boundaries`, `size`, `complexity` and `dupes`. It reads
 `cargo metadata` and builds the module graph one time for all of them. For
-the structure checks, it parses each source file one time. The result of a
-check is the same as the result of its own command, and the check has its own
-gate.
+the structure checks, it parses each source file one time. Each check has
+its own gate.
 
 The checks run in parallel threads. Each phase writes a start line to stderr,
 and a second line with its time when it ends, for example
@@ -52,11 +51,22 @@ separate commands.
 | `--save-snapshot [PATH]` | Save a health snapshot. See [Snapshots and trend](#snapshots-and-trend). |
 | `--trend`, `--trend-from <PATH>` | Add `health_trend`: the change against a snapshot. |
 | `--coverage <LCOV>`, `--coverage-root <PATH>` | Give each function a CRAP score from an LCOV file. Needs the complexity check. See [CRAP score](structure.md#crap-score). |
+| `--preview` | Enable opt-in preview rules (such as `test-integrity`) at `warn` severity unless overridden in `[workspace.metadata.fallow.rules]`. See [Test integrity (preview)](test-integrity.md). |
 
 The `deps` check resolves the dependencies with `cargo metadata`, so Cargo can
-use the network. The run does not change `Cargo.lock`. For a run without
-network access, use `--offline`. For a run that does not resolve the
-dependencies, use `--skip deps`.
+use the network. The command [restores `Cargo.lock`](dependencies.md) after
+the check. If you mount `Cargo.lock` as a separate file, use `--locked`.
+For a run without network access, use `--offline`. For a run that does not
+resolve the dependencies, use `--skip deps`.
+
+When `deps` runs, all checks use the package IDs that Cargo selects.
+Without `deps`, the graph uses the same rules as `api`, `visibility`,
+`boundaries`, `tests` and `mutants` use on their own.
+The package name must match. A path must lead to the member folder.
+Without a path, the version requirement must permit the member version.
+A Git dependency without a version can also use a prerelease.
+These rules keep possible local patches. They can also include a member
+when Cargo would select a compatible registry package.
 
 Each check uses the same configuration as its command, in
 `[workspace.metadata.fallow.<check>]`. `check` has no flag that changes a
@@ -67,6 +77,22 @@ it. One `check` run then covers each gate. The flags need the size check: a
 run that leaves out `size` exits 2. A growth finding depends on the old
 version, so a run with one of the flags does not judge stale baseline
 entries, the same as `size`.
+
+## Input files
+
+Use regular UTF-8 files for these inputs. A symbolic link can point to a
+regular file. For a [configured baseline](adoption.md#baselines), the target
+must stay inside the workspace. The command exits 2 for a directory, a pipe,
+a socket, a device or a file that exceeds its limit.
+
+| Input | Maximum size |
+| --- | ---: |
+| `--baseline` or the `baseline` key | 64 MiB |
+| `--trend-from` | 1 MiB |
+| `--coverage` | 512 MiB |
+
+The same limits apply to the individual checks. With `--trend`, the command
+skips a snapshot that exceeds the limit and tries the next older file.
 
 ## Health score
 
@@ -96,16 +122,17 @@ Rust functions are longer than JavaScript functions, so the `unit_size`
 weight is 0.2, not 0.5. [`docs/health-score.md`](health-score.md) has the
 corpus data for this weight.
 
-The code rounds each input to one decimal before it applies the weight. It
-rounds each penalty again after the weight. When a check did not run, it gives
-no penalty, and `penalties` has no key for that check. The `metrics` object
-has the inputs.
+The code rounds each input, except the duplication percentage, to one decimal
+before it applies the weight. It rounds each penalty again after the weight.
+When a check did not run, it gives no penalty, and `penalties` has no key for
+that check. The `metrics` object has the inputs.
 
 Some code does not count:
 
 - The function count of `size` leaves out the files in the `exclude` list of
   `size`. The function count of `complexity` leaves out the files in the
   `exclude` list of `complexity`.
+- An `unused-workspace-dependency` finding does not count for `unused_deps`.
 - The `pub` items of a crate in `exclude-crates` of `visibility`, and of a
   library whose items are an external API, do not count. Without
   `public-crates`, that is each library that a registry can publish.
@@ -131,7 +158,9 @@ measures, the least maintainable first. Each entry has `path`,
 `maintainability_index`, `complexity_density` (the cyclomatic complexity of
 all functions per line), `total_cyclomatic`, `total_cognitive`,
 `function_count` and `lines`. A run with the visibility check adds
-`dead_code_ratio`: the `dead-public` findings per `pub` item of the file.
+`dead_code_ratio`: the `dead-public` findings per `pub` item of the file. A run
+with `--changed-since`, `--package`, a baseline, or a `kinds` list without
+`dead-public` does not add it.
 
 ```text
 maintainability_index = 100 - density x 30 x min(lines / 50, 1) - dead_code_ratio x 20
@@ -142,19 +171,20 @@ term. The Rust formula leaves it out.
 
 `hotspots` ranks the files that are complex and change often, the riskiest
 first. The run reads `git log --numstat` for the `--since` window, without
-merge commits. A commit of 90 days ago counts half, so `weighted_commits`
+merge commits. For a date, `--since` requires a valid calendar date in
+`YYYY-MM-DD` format. A commit of 90 days ago counts half, so `weighted_commits`
 favors recent work. A file needs `--min-commits` commits and some complexity:
-a file with no branch is not a hotspot. The score is the
-weighted commits times the complexity density, each divided by the largest
-value of the ranked files, on a scale of 0 to 100. Each entry has `path`,
-`score`, `commits`, `weighted_commits`, `lines_added`, `lines_deleted`,
-`complexity_density` and `trend`. The trend compares the commits in the newer
-half of the `--since` window with the commits in the older half:
-`accelerating` over 1.5 times, `cooling` under 0.67 times, else `stable`. A
-month counts 30 days. A path can hold any character, because the run reads
-the git log with NUL separators.
-`hotspot_summary` has `since`, `min_commits`, `files_analyzed`,
-`files_excluded` and `shallow_clone`.
+a file with no function is not a hotspot. The score is the weighted commits
+times the complexity density, each divided by the largest value of the ranked
+files, on a scale of 0 to 100. Each entry has `path`, `score`, `commits`,
+`weighted_commits`, `lines_added`, `lines_deleted`, `complexity_density` and
+`trend`. The trend compares the commits in the newer half of the `--since`
+window with the commits in the older half: `accelerating` over 1.5 times,
+`cooling` under 0.67 times, else `stable`. When the older half has no commit,
+two or more commits in the newer half give `accelerating`, and one commit gives
+`stable`. A month counts 30 days. A path can hold any character, because the run
+reads the git log with NUL separators. `hotspot_summary` has `since`,
+`min_commits`, `files_analyzed`, `files_excluded` and `shallow_clone`.
 
 A shallow clone has a cut history, so the run gives a warning and no hotspot.
 In GitHub Actions, use `fetch-depth: 0`.

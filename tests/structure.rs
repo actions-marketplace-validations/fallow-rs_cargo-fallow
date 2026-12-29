@@ -76,9 +76,10 @@ impl Fixture {
     }
 }
 
-/// Runs git in `dir` with a fixed test identity.
-fn git_in(dir: &Path, args: &[&str]) {
-    let status = StdCommand::new("git")
+/// A git command in `dir` with a fixed test identity.
+fn git_command(dir: &Path) -> StdCommand {
+    let mut command = StdCommand::new("git");
+    command
         .current_dir(dir)
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
@@ -92,10 +93,13 @@ fn git_in(dir: &Path, args: &[&str]) {
             "commit.gpgsign=false",
             "-c",
             "init.defaultBranch=main",
-        ])
-        .args(args)
-        .output()
-        .expect("run git");
+        ]);
+    command
+}
+
+/// Runs git in `dir` with a fixed test identity.
+fn git_in(dir: &Path, args: &[&str]) {
+    let status = git_command(dir).args(args).output().expect("run git");
     assert!(status.status.success(), "git {args:?} failed: {status:?}");
 }
 
@@ -571,12 +575,17 @@ fn size_ignores_git_variables_that_point_to_another_repository() {
     let fixture = committed();
     fixture.write("crates/app/src/big.rs", &"// x\n".repeat(41));
     fixture.git(&["add", "--all"]);
+    let other = committed();
+    let other_index = other.root().join(".git/index");
     let run = fixture.run_with_env(
         &["size", "--staged", "--fail-on-growth", "--format", "json"],
         &[
             ("GIT_DIR", "/nonexistent/.git"),
             ("GIT_WORK_TREE", "/nonexistent"),
-            ("GIT_INDEX_FILE", "/nonexistent/index"),
+            (
+                "GIT_INDEX_FILE",
+                other_index.to_str().expect("a UTF-8 path"),
+            ),
             ("GIT_OBJECT_DIRECTORY", "/nonexistent/objects"),
             ("GIT_CEILING_DIRECTORIES", "/"),
         ],
@@ -584,6 +593,306 @@ fn size_ignores_git_variables_that_point_to_another_repository() {
     assert_eq!(run.code, 1, "{}", run.stdout);
     let report: Value = serde_json::from_str(&run.stdout).expect("the output is JSON");
     assert_eq!(strings(&report, "kind"), ["new-large-file"], "{report:#}");
+}
+
+/// `git commit -a` and `git commit <path>` give the hook a temporary index. The
+/// default index then does not hold the change of the commit.
+#[cfg(unix)]
+#[test]
+fn size_staged_in_a_hook_reads_the_index_of_the_commit() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = committed();
+    let report_path = fixture.root().join(".git/size-report.json");
+    let hook = fixture.root().join(".git/hooks/pre-commit");
+    fs::create_dir_all(hook.parent().expect("a parent folder")).expect("create the hooks folder");
+    fs::write(
+        &hook,
+        "#!/bin/sh\nexec \"$FALLOW_BIN\" fallow size --staged --fail-on-growth --format json --quiet > \"$FALLOW_REPORT\"\n",
+    )
+    .expect("write the hook");
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).expect("make the hook run");
+
+    let core = fs::read_to_string(fixture.root().join("crates/core/src/lib.rs")).expect("read");
+    fixture.write(
+        "crates/core/src/lib.rs",
+        &format!("{core}\npub fn more() {{}}\n"),
+    );
+    // The default index holds only this file. `git commit <path>` leaves it out.
+    fixture.write("crates/app/src/big.rs", &"// x\n".repeat(41));
+    fixture.git(&["add", "crates/app/src/big.rs"]);
+
+    for (args, expected) in [
+        (
+            &["commit", "-m", "test", "crates/core/src/lib.rs"][..],
+            &["crates/core/src/lib.rs"][..],
+        ),
+        (
+            &["commit", "-a", "-m", "test"],
+            &["crates/app/src/big.rs", "crates/core/src/lib.rs"],
+        ),
+    ] {
+        let output = git_command(fixture.root())
+            .args(["-c", "core.hooksPath=.git/hooks"])
+            .env("FALLOW_BIN", assert_cmd::cargo::cargo_bin("cargo-fallow"))
+            .env("FALLOW_REPORT", &report_path)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(!output.status.success(), "{args:?}: the hook must fail");
+        let report = fs::read_to_string(&report_path).expect("read the report");
+        let report: Value = serde_json::from_str(&report).expect("the output is JSON");
+        assert_eq!(strings(&report, "path"), expected, "{args:?}: {report:#}");
+    }
+}
+
+/// The gate must read a custom index of this repository, also from a linked
+/// worktree, and leave out each index of another repository.
+#[test]
+fn size_staged_reads_only_an_index_of_its_repository() {
+    let fixture = committed();
+    let git_dir = fixture.root().join(".git");
+    let notes = fixture.root().join("notes");
+    fs::create_dir(&notes).expect("create a folder");
+    fs::write(notes.join("HEAD"), "not a git folder").expect("write a file");
+    fs::copy(git_dir.join("index"), git_dir.join("custom")).expect("copy the index");
+    fs::copy(git_dir.join("index"), notes.join("custom")).expect("copy the index");
+    fs::create_dir(git_dir.join("indexes")).expect("create a folder");
+    fs::copy(git_dir.join("index"), git_dir.join("indexes/other")).expect("copy the index");
+
+    let linked = Fixture {
+        dir: tempfile::tempdir().expect("create a temporary directory"),
+    };
+    let linked_path = linked.root().to_str().expect("a UTF-8 path");
+    fixture.git(&["worktree", "add", "--quiet", "--detach", linked_path]);
+    let other = committed();
+    let growth = "// x\n".repeat(41);
+    for work in [&fixture, &linked, &other] {
+        work.write("crates/app/src/big.rs", &growth);
+        work.git(&["add", "crates/app/src/big.rs"]);
+    }
+
+    // Each index file is a copy without the growth. A run that reads it passes.
+    for (work, index, code) in [
+        (&fixture, git_dir.join("custom"), 0),
+        (&fixture, notes.join("custom"), 0),
+        (&linked, git_dir.join("custom"), 0),
+        (&other, git_dir.join("custom"), 1),
+        (&other, git_dir.join("indexes/other"), 1),
+    ] {
+        let run = work.run_with_env(
+            &["size", "--staged", "--fail-on-growth", "--format", "json"],
+            &[("GIT_INDEX_FILE", index.to_str().expect("a UTF-8 path"))],
+        );
+        assert_eq!(run.code, code, "{}: {}", index.display(), run.stdout);
+    }
+}
+
+/// `--changed-since` reads the working tree. A staged file that is equal to the
+/// ref in the working tree must not leave the growth gate. The findings of the
+/// working tree keep their scope.
+#[test]
+fn size_staged_growth_stays_in_the_scope_of_changed_since() {
+    let fixture = committed();
+    fixture.write("crates/app/src/old.rs", &"// x\n".repeat(41));
+    fixture.git(&["add", "--all"]);
+    fixture.git(&["commit", "--quiet", "-m", "large file"]);
+    let default_index = fixture.root().join(".git/index");
+    let clean_index = fixture.root().join(".git/clean");
+    let commit_index = fixture.root().join(".git/commit");
+    fs::copy(&default_index, &clean_index).expect("copy the index");
+
+    let core = fs::read_to_string(fixture.root().join("crates/core/src/lib.rs")).expect("read");
+    fixture.write(
+        "crates/core/src/lib.rs",
+        &format!("{core}\npub fn more() {{}}\n"),
+    );
+    fixture.git(&["mv", "crates/app/src/old.rs", "crates/app/src/new.rs"]);
+    fixture.write("crates/app/src/new.rs", &"// x\n".repeat(42));
+    fixture.git(&["add", "--all"]);
+    fixture.git(&["restore", "--source", "HEAD", "--worktree", "."]);
+    assert!(!fixture.root().join("crates/app/src/new.rs").exists());
+
+    let growth = |command: &[&str], index: Option<&Path>, code: i32| -> Value {
+        let args = [
+            command,
+            &["--staged", "--changed-since", "HEAD", "--format", "json"],
+        ]
+        .concat();
+        let index = index.map(|index| index.to_str().expect("a UTF-8 path"));
+        let env: Vec<(&str, &str)> = index
+            .map(|index| ("GIT_INDEX_FILE", index))
+            .into_iter()
+            .collect();
+        let run = fixture.run_with_env(&args, &env);
+        assert_eq!(run.code, code, "{args:?} {index:?}: {}", run.stdout);
+        serde_json::from_str(&run.stdout).expect("the output is JSON")
+    };
+    let size = ["size", "--fail-on-growth"];
+    let check = ["check", "--only", "size", "--fail-on-issues"];
+    let grown = ["crates/app/src/new.rs", "crates/core/src/lib.rs"];
+
+    let report = growth(&size, None, 1);
+    assert_eq!(strings(&report, "path"), grown, "{report:#}");
+    assert_eq!(report["findings"][0]["old_path"], "crates/app/src/old.rs");
+    // The working file is over the limit and did not change.
+    assert_eq!(
+        report["summary"]["large_files"],
+        serde_json::json!([]),
+        "{report:#}"
+    );
+    growth(&check, None, 1);
+    growth(&[&size[..], &["--package", "core"]].concat(), None, 1);
+    let report = growth(&[&size[..], &["--package", "app"]].concat(), None, 1);
+    assert_eq!(strings(&report, "path"), grown[..1], "{report:#}");
+
+    // The index of a commit has the growth, and the default index does not.
+    fs::rename(&default_index, &commit_index).expect("move the index");
+    fs::rename(&clean_index, &default_index).expect("move the index");
+    growth(&size, None, 0);
+    growth(&check, None, 0);
+    let report = growth(&size, Some(&commit_index), 1);
+    assert_eq!(strings(&report, "path"), grown, "{report:#}");
+    growth(&check, Some(&commit_index), 1);
+
+    // A change of the working tree only gives no growth finding, and the other
+    // size results still report it.
+    fixture.write(
+        "crates/core/src/lib.rs",
+        &format!("{core}\npub fn more() {{}}\n"),
+    );
+    let report = growth(&size, None, 0);
+    assert_eq!(
+        report["summary"]["large_files"][0]["path"], "crates/core/src/lib.rs",
+        "{report:#}"
+    );
+}
+
+/// `--base` measures HEAD, and `--changed-since` reads the working tree. A
+/// commit that grew a file must not leave the growth gate when the working file
+/// is equal to the ref. The two flags can name different refs.
+#[test]
+fn size_base_growth_stays_in_the_scope_of_changed_since() {
+    let fixture = committed();
+    let core_path = "crates/core/src/lib.rs";
+    let core = fs::read_to_string(fixture.root().join(core_path)).expect("read");
+    fixture.git(&["branch", "first"]);
+    fixture.write("crates/app/src/big.rs", &"// x\n".repeat(41));
+    fixture.git(&["add", "--all"]);
+    fixture.git(&["commit", "--quiet", "-m", "grow app"]);
+    fixture.git(&["branch", "second"]);
+    fixture.write(core_path, &format!("{core}\npub fn more() {{}}\n"));
+    fixture.git(&["commit", "--quiet", "--all", "-m", "grow core"]);
+    // The working file of the core package loses the growth of the last commit.
+    fixture.git(&["restore", "--source", "second", "--worktree", "."]);
+
+    let app = "crates/app/src/big.rs";
+    let size = ["size", "--fail-on-growth"];
+    let check = ["check", "--only", "size", "--fail-on-issues"];
+    for (base, since, package, expected) in [
+        ("second", "second", None, &[core_path][..]),
+        ("first", "second", None, &[core_path]),
+        ("second", "first", None, &[core_path]),
+        ("first", "first", None, &[app, core_path]),
+        ("first", "second", Some("core"), &[core_path]),
+        ("first", "second", Some("app"), &[]),
+        ("first", "HEAD", Some("app"), &[]),
+    ] {
+        let mut flags = vec!["--base", base, "--changed-since", since];
+        flags.extend(package.into_iter().flat_map(|name| ["--package", name]));
+        let code = i32::from(!expected.is_empty());
+        let (size_code, report) = fixture.json(&[&size[..], &flags].concat());
+        assert_eq!(size_code, code, "{flags:?}: {report:#}");
+        assert_eq!(strings(&report, "path"), expected, "{flags:?}: {report:#}");
+        let (check_code, report) = fixture.json(&[&check[..], &flags].concat());
+        assert_eq!(check_code, code, "{flags:?}: {report:#}");
+    }
+
+    // The other results keep the scope of the working tree.
+    let (_, report) = fixture.json(&["size", "--base", "second", "--changed-since", "second"]);
+    assert_eq!(
+        report["changed_since"]["changed_files"],
+        serde_json::json!([]),
+        "{report:#}"
+    );
+    assert_eq!(
+        report["summary"]["large_files"],
+        serde_json::json!([]),
+        "{report:#}"
+    );
+}
+
+/// The growth rule of `--staged` measures the index. A suppression comment that
+/// is only in the working file must not hide the growth, and a comment that is
+/// only in the index must hide it.
+#[test]
+fn size_staged_reads_the_suppression_comment_from_the_index() {
+    let fixture = committed();
+    let path = "crates/app/src/big.rs";
+    let plain = "// x\n".repeat(41);
+    let marked = format!("// fallow-ignore-file size\n{plain}");
+    let default_index = fixture.root().join(".git/index");
+    let clean_index = fixture.root().join(".git/clean");
+    let commit_index = fixture.root().join(".git/commit");
+    fs::copy(&default_index, &clean_index).expect("copy the index");
+
+    for (staged, working, code) in [(&plain, &marked, 1), (&marked, &plain, 0)] {
+        fixture.write(path, staged);
+        fixture.git(&["add", path]);
+        fs::copy(&default_index, &commit_index).expect("copy the index");
+        fixture.write(path, working);
+        let commit = commit_index.to_str().expect("a UTF-8 path");
+        for env in [&[][..], &[("GIT_INDEX_FILE", commit)]] {
+            if !env.is_empty() {
+                // Only the index of the commit has the staged file.
+                fs::copy(&clean_index, &default_index).expect("copy the index");
+            }
+            for command in [
+                &["size", "--fail-on-growth"][..],
+                &["check", "--only", "size", "--fail-on-issues"],
+            ] {
+                let args = [command, &["--staged", "--format", "json"]].concat();
+                let run = fixture.run_with_env(&args, env);
+                assert_eq!(run.code, code, "{args:?} {env:?}: {}", run.stdout);
+                let report: Value = serde_json::from_str(&run.stdout).expect("the output is JSON");
+                let section = if command[0] == "check" {
+                    &report["sections"]["size"]
+                } else {
+                    &report
+                };
+                assert_eq!(section["suppressed"], 1 - code, "{args:?}: {report:#}");
+            }
+        }
+    }
+}
+
+/// Git reads an index file that does not exist as an empty index, so the gate
+/// would pass.
+#[test]
+fn size_staged_fails_when_the_index_file_does_not_exist() {
+    let fixture = committed();
+    fs::remove_file(fixture.root().join(".git/index")).expect("remove the index");
+    for index in ["missing-index", ".git/index"] {
+        let run = fixture.run_with_env(
+            &["size", "--staged", "--fail-on-growth", "--format", "json"],
+            &[("GIT_INDEX_FILE", index)],
+        );
+        assert_eq!(run.code, 2, "{index}: {}", run.stdout);
+        assert!(run.stdout.contains("GIT_INDEX_FILE"), "{}", run.stdout);
+    }
+}
+
+#[test]
+fn a_run_without_staged_ignores_the_index_file_variable() {
+    let fixture = committed();
+    fixture.write("broken-index", "this is not an index");
+    for args in [
+        &["size", "--base", "main"][..],
+        &["size", "--changed-since", "main"],
+    ] {
+        let run = fixture.run_with_env(args, &[("GIT_INDEX_FILE", "broken-index")]);
+        assert_eq!(run.code, 0, "{args:?}: {}", run.stdout);
+    }
 }
 
 #[test]
@@ -614,6 +923,45 @@ fn size_fails_when_git_cannot_read_a_changed_blob() {
         "100644,1234567890123456789012345678901234567890,crates/app/src/ghost.rs",
     ]);
     let (code, report) = fixture.json(&["size", "--staged", "--fail-on-growth"]);
+    assert_eq!(code, 2, "{report}");
+    assert!(
+        report["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("cannot read")),
+        "{report}"
+    );
+}
+
+#[test]
+fn size_fails_when_old_blob_object_is_missing() {
+    let fixture = committed();
+    fixture.git(&["checkout", "--quiet", "-b", "topic"]);
+    // Shrink an existing file that is still over the 40-line limit.
+    let core = fs::read_to_string(fixture.root().join("crates/core/src/lib.rs")).expect("read");
+    let mut shrunk = core
+        .lines()
+        .take(core.lines().count() - 1)
+        .collect::<Vec<_>>()
+        .join("\n");
+    shrunk.push('\n');
+    fixture.write("crates/core/src/lib.rs", &shrunk);
+    fixture.git(&["commit", "--quiet", "--all", "-m", "shrink"]);
+    // Remove the loose object of the base blob so git cannot read the old version.
+    let oid = StdCommand::new("git")
+        .current_dir(fixture.root())
+        .args(["rev-parse", "main:crates/core/src/lib.rs"])
+        .output()
+        .expect("run git");
+    assert!(oid.status.success());
+    let oid = String::from_utf8_lossy(&oid.stdout).trim().to_owned();
+    let object_path = fixture
+        .root()
+        .join(".git/objects")
+        .join(&oid[..2])
+        .join(&oid[2..]);
+    fs::remove_file(object_path).expect("remove base loose object");
+
+    let (code, report) = fixture.json(&["size", "--base", "main", "--fail-on-growth"]);
     assert_eq!(code, 2, "{report}");
     assert!(
         report["message"]
@@ -870,7 +1218,7 @@ fn an_untracked_file_puts_the_manifest_findings_of_its_package_in_scope() {
 
 #[test]
 fn changed_since_keeps_a_clone_group_with_one_changed_copy_and_skips_the_threshold() {
-    // A second clone group in two files that do not change.
+    // Another clone group in two files that do not change.
     let fixture = Fixture::new();
     let copy = "\npub fn tally(values: &[u32]) -> u32 {\n    let mut total = 0;\n    for value in values {\n        if *value > 3 {\n            total += value * 2;\n        } else {\n            total += value + 7;\n        }\n    }\n    total\n}\n";
     for path in ["crates/app/src/render.rs", "crates/app/src/engine.rs"] {
@@ -910,7 +1258,7 @@ fn changed_since_keeps_a_clone_group_with_one_changed_copy_and_skips_the_thresho
         report["gate_outcomes"]["duplication-threshold"].is_null(),
         "{report:#}"
     );
-    assert_eq!(full["summary"]["stats"]["clone_groups"], 2, "{full:#}");
+    assert_eq!(full["summary"]["stats"]["clone_groups"], 3, "{full:#}");
     assert_eq!(groups.len(), 1, "{report:#}");
     assert_eq!(report["summary"]["stats"]["clone_groups"], groups.len());
     let families = report["summary"]["clone_families"]
@@ -1256,10 +1604,7 @@ fn a_narrowing_flag_or_a_save_does_not_judge_or_enforce_the_baseline() {
         "--fail-on-stale-baseline",
     ]);
     assert_eq!(code, 0, "{report:#}");
-    assert_eq!(
-        report["gate_outcomes"]["stale-baseline"]["status"],
-        "skipped"
-    );
+    assert_eq!(report["gate_outcomes"]["stale-baseline"]["status"], "pass");
     let (_, _) = fixture.json(&["dupes", "--min-tokens", "30", "--save-baseline", path]);
     let (code, report) = fixture.json(&[
         "dupes",
@@ -1306,6 +1651,276 @@ fn a_narrowing_flag_or_a_save_does_not_judge_or_enforce_the_baseline() {
     let (_, report) = fixture.json(&["check", "--skip", "deps", "--baseline", path]);
     assert_eq!(report["health"]["scope"], "baseline", "{report:#}");
     assert!(report["health"]["penalties"].is_null());
+}
+
+#[test]
+fn check_sarif_reports_the_stale_baseline_gate() {
+    let fixture = Fixture::new();
+    let path = fixture.root().join("baseline.json");
+    let path = path.to_str().expect("UTF-8 path");
+    let (_, _) = fixture.json(&["complexity", "--save-baseline", path]);
+
+    // A passing baseline emits no `stale-baseline` notification.
+    let pass_sarif = fixture.run(&[
+        "check",
+        "--only",
+        "complexity",
+        "--baseline",
+        path,
+        "--fail-on-stale-baseline",
+        "--format",
+        "sarif",
+    ]);
+    assert_eq!(pass_sarif.code, 0, "{}", pass_sarif.stdout);
+    let pass_log: Value = serde_json::from_str(&pass_sarif.stdout).expect("valid SARIF JSON");
+    assert!(
+        pass_log["runs"][0]["invocations"][0]["toolExecutionNotifications"].is_null(),
+        "{pass_log:#}"
+    );
+
+    fixture.write("crates/core/src/lib.rs", "pub fn small() {}\n");
+
+    let enforced = fixture.run(&[
+        "check",
+        "--only",
+        "complexity",
+        "--baseline",
+        path,
+        "--fail-on-stale-baseline",
+        "--format",
+        "sarif",
+    ]);
+    assert_eq!(enforced.code, 1, "{}", enforced.stdout);
+    let enforced_log: Value = serde_json::from_str(&enforced.stdout).expect("valid SARIF JSON");
+    let enforced_notes = enforced_log["runs"][0]["invocations"][0]["toolExecutionNotifications"]
+        .as_array()
+        .expect("check SARIF includes toolExecutionNotifications");
+    let stale_enforced: Vec<&Value> = enforced_notes
+        .iter()
+        .filter(|note| note["descriptor"]["id"] == "stale-baseline")
+        .collect();
+    assert_eq!(stale_enforced.len(), 1, "{enforced_log:#}");
+    assert_eq!(stale_enforced[0]["level"], "error");
+    assert_eq!(
+        stale_enforced[0]["message"]["text"],
+        "The `stale-baseline` gate failed (enforced)."
+    );
+
+    let warn = fixture.run(&[
+        "check",
+        "--only",
+        "complexity",
+        "--baseline",
+        path,
+        "--format",
+        "sarif",
+    ]);
+    assert_eq!(warn.code, 0, "{}", warn.stdout);
+    let warn_log: Value = serde_json::from_str(&warn.stdout).expect("valid SARIF JSON");
+    let warn_notes = warn_log["runs"][0]["invocations"][0]["toolExecutionNotifications"]
+        .as_array()
+        .expect("check SARIF includes toolExecutionNotifications");
+    let stale_warn: Vec<&Value> = warn_notes
+        .iter()
+        .filter(|note| note["descriptor"]["id"] == "stale-baseline")
+        .collect();
+    assert_eq!(stale_warn.len(), 1, "{warn_log:#}");
+    assert_eq!(stale_warn[0]["level"], "warning");
+    assert_eq!(
+        stale_warn[0]["message"]["text"],
+        "The `stale-baseline` gate failed (not enforced)."
+    );
+}
+
+#[test]
+fn save_baseline_reports_gates_as_not_enforced_in_human_and_sarif() {
+    let fixture = Fixture::new();
+    let path = fixture.root().join("baseline.json");
+    let path = path.to_str().expect("UTF-8 path");
+
+    let human = fixture.run(&[
+        "complexity",
+        "--fail-on-complexity",
+        "--save-baseline",
+        path,
+    ]);
+    assert_eq!(human.code, 0, "{}", human.stdout);
+    assert!(
+        human.stdout.contains("health-findings: fail, not enforced"),
+        "{}",
+        human.stdout
+    );
+
+    let sarif = fixture.run(&[
+        "complexity",
+        "--fail-on-complexity",
+        "--save-baseline",
+        path,
+        "--format",
+        "sarif",
+    ]);
+    assert_eq!(sarif.code, 0, "{}", sarif.stdout);
+    assert!(sarif.stdout.contains("(not enforced)"), "{}", sarif.stdout);
+    assert!(!sarif.stdout.contains("(enforced)"), "{}", sarif.stdout);
+
+    let check_sarif = fixture.run(&[
+        "check",
+        "--only",
+        "complexity",
+        "--fail-on-issues",
+        "--save-baseline",
+        path,
+        "--format",
+        "sarif",
+    ]);
+    assert_eq!(check_sarif.code, 0, "{}", check_sarif.stdout);
+    assert!(
+        check_sarif.stdout.contains("(not enforced)"),
+        "{}",
+        check_sarif.stdout
+    );
+    assert!(
+        !check_sarif.stdout.contains("(enforced)"),
+        "{}",
+        check_sarif.stdout
+    );
+}
+
+#[test]
+fn single_command_markdown_includes_scope_notes() {
+    let fixture = Fixture::new();
+    let markdown = fixture.run(&["complexity", "--package", "core", "--format", "markdown"]);
+    assert_eq!(markdown.code, 0, "{}", markdown.stdout);
+    assert!(
+        markdown.stdout.contains("Scope: package core"),
+        "{}",
+        markdown.stdout
+    );
+}
+
+fn stale_rules(report: &Value) -> Vec<&str> {
+    let mut rules: Vec<&str> = report["baseline"]["stale"]
+        .as_array()
+        .expect("stale is an array")
+        .iter()
+        .filter_map(|entry| entry["rule"].as_str())
+        .collect();
+    rules.sort_unstable();
+    rules
+}
+
+fn baseline_json(kind: &str, entries: &[(&str, &str, &str)]) -> String {
+    let findings: Vec<Value> = entries
+        .iter()
+        .map(|(check, rule, id)| serde_json::json!({ "check": check, "rule": rule, "id": id }))
+        .collect();
+    serde_json::json!({
+        "schema_version": 1,
+        "kind": kind,
+        "language": "rust",
+        "identity": "cargo-fallow-finding-id-v1",
+        "findings": findings,
+    })
+    .to_string()
+}
+
+#[test]
+fn a_run_judges_only_the_baseline_entries_of_the_rules_that_it_looks_for() {
+    let fixture = Fixture::new();
+    let path = fixture.root().join("baseline.json");
+    let path_str = path.to_str().expect("UTF-8 path");
+
+    // Part 1: visibility respects `kinds` in both `visibility` and `check`.
+    fixture.write(
+        "baseline.json",
+        &baseline_json(
+            "visibility",
+            &[("visibility", "dead-public", "removed-dead-public")],
+        ),
+    );
+    let manifest = fs::read_to_string(fixture.root().join("Cargo.toml")).expect("read Cargo.toml");
+    let commands: [&[&str]; 2] = [
+        &[
+            "visibility",
+            "--baseline",
+            path_str,
+            "--fail-on-stale-baseline",
+        ],
+        &[
+            "check",
+            "--only",
+            "visibility",
+            "--baseline",
+            path_str,
+            "--fail-on-stale-baseline",
+        ],
+    ];
+    fixture.write(
+        "Cargo.toml",
+        &format!(
+            "{manifest}\n[workspace.metadata.fallow.visibility]\nkinds = [\"unnecessary-public\"]\n"
+        ),
+    );
+    for args in commands {
+        let (code, report) = fixture.json(args);
+        assert_eq!(code, 0, "{report:#}");
+        assert_eq!(report["gate_outcomes"]["stale-baseline"]["status"], "pass");
+        assert_eq!(report["baseline"]["stale"], serde_json::json!([]));
+    }
+
+    fixture.write(
+        "Cargo.toml",
+        &format!("{manifest}\n[workspace.metadata.fallow.visibility]\nkinds = [\"dead-public\"]\n"),
+    );
+    for args in commands {
+        let (code, report) = fixture.json(args);
+        assert_eq!(code, 1, "{report:#}");
+        assert_eq!(report["gate_outcomes"]["stale-baseline"]["status"], "fail");
+    }
+
+    // Part 2: `size` without `--base`/`--staged` and `complexity-crap` without `--coverage`.
+    let fixture = Fixture::new();
+    let path = fixture.root().join("baseline.json");
+    let path_str = path.to_str().expect("UTF-8 path");
+    fixture.write(
+        "baseline.json",
+        &baseline_json(
+            "check",
+            &[
+                ("complexity", "complexity", "stale-complexity"),
+                ("complexity", "complexity-crap", "stale-crap"),
+                ("size", "grown-file", "stale-grown"),
+            ],
+        ),
+    );
+    let (_, without_coverage) =
+        fixture.json(&["check", "--only", "size,complexity", "--baseline", path_str]);
+    assert_eq!(
+        stale_rules(&without_coverage),
+        ["complexity"],
+        "{without_coverage:#}"
+    );
+
+    let lcov = fixture.root().join("lcov.info");
+    let lcov_str = lcov.to_str().expect("UTF-8 path");
+    fixture.write(
+        "lcov.info",
+        "SF:crates/core/src/lib.rs\nDA:1,1\nend_of_record\n",
+    );
+    let (_, with_coverage) = fixture.json(&[
+        "check",
+        "--only",
+        "size,complexity",
+        "--baseline",
+        path_str,
+        "--coverage",
+        lcov_str,
+    ]);
+    assert_eq!(
+        stale_rules(&with_coverage),
+        ["complexity", "complexity-crap"],
+        "{with_coverage:#}"
+    );
 }
 
 #[test]
@@ -1462,7 +2077,8 @@ fn compact_writes_one_line_for_each_finding() {
     // A run with no finding writes nothing.
     let empty = fixture.run(&["size", "--format", "compact"]);
     assert_eq!((empty.code, empty.stdout.as_str()), (0, ""));
-    // Each command has the format.
+    // Each command has the format. An unreferenced file gives `files` a finding.
+    fixture.write("crates/app/src/orphan.rs", "pub fn orphan() {}\n");
     for command in [
         "check",
         "deps",
@@ -1473,6 +2089,7 @@ fn compact_writes_one_line_for_each_finding() {
     ] {
         let run = fixture.run(&[command, "--format", "compact"]);
         assert_eq!(run.code, 0, "{command}");
+        assert!(!run.stdout.trim().is_empty(), "{command}");
         for line in run.stdout.lines() {
             assert!(line.contains(": "), "{command}: {line}");
         }
@@ -1565,7 +2182,7 @@ fn action_jq(filter: &str, input: &str, args: &[(&str, &str)]) -> Option<String>
     for (name, value) in args {
         command.args(["--arg", name, value]);
     }
-    let output = command
+    let output = match command
         .arg("-f")
         .arg(
             Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1574,12 +2191,18 @@ fn action_jq(filter: &str, input: &str, args: &[(&str, &str)]) -> Option<String>
         )
         .arg(input)
         .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        // jq on Windows writes CRLF line ends. The annotations use LF.
-        .then(|| String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"))
+    {
+        Ok(output) => output,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(err) => panic!("run jq: {err}"),
+    };
+    assert!(
+        output.status.success(),
+        "jq {filter} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // jq on Windows writes CRLF line ends. The annotations use LF.
+    Some(String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"))
 }
 
 #[test]
@@ -1587,20 +2210,21 @@ fn github_annotations_equal_the_filter_of_the_action() {
     let fixture = committed();
     for command in ["check", "boundaries", "complexity", "dupes", "visibility"] {
         let sarif = fixture.run(&[command, "--format", "sarif"]);
+        assert_eq!(sarif.code, 0, "{command}");
         let path = fixture.root().join("../log.sarif");
         fs::write(&path, &sarif.stdout).expect("write the log");
         let annotations = fixture.run(&[command, "--format", "github-annotations"]);
         assert_eq!(annotations.code, 0, "{command}");
+        assert!(!annotations.stdout.is_empty(), "{command}");
         let Some(expected) = action_jq(
             "annotations.jq",
             path.to_str().expect("UTF-8"),
             &[("max", "50"), ("prefix", "")],
         ) else {
             // A machine without jq cannot run the filter. The CI runners have it.
-            return;
+            continue;
         };
         assert_eq!(annotations.stdout, expected, "{command}");
-        assert!(!annotations.stdout.is_empty(), "{command}");
     }
 }
 
@@ -1625,7 +2249,13 @@ fn github_annotations_start_at_the_repository_root() {
         ])
         .output()
         .expect("run cargo-fallow");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let text = String::from_utf8_lossy(&output.stdout);
+    assert!(!text.trim().is_empty(), "{text}");
     assert!(
         text.lines()
             .all(|line| line.contains("file=tools/ws/crates/")),
@@ -1640,6 +2270,11 @@ fn github_annotations_start_at_the_repository_root() {
         .args(["fallow", "boundaries", "--format", "sarif", "--quiet"])
         .output()
         .expect("run cargo-fallow");
+    assert!(
+        sarif.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sarif.stderr)
+    );
     let path = repo.join("log.sarif");
     fs::write(&path, &sarif.stdout).expect("write the log");
     if let Some(expected) = action_jq(
@@ -1689,6 +2324,16 @@ fn github_summary_has_the_gates_and_the_findings() {
             .starts_with("::error title=cargo-fallow CARGO_FALLOW_INVALID_ARGUMENT::"),
         "{}",
         error.stdout
+    );
+    // A usage error stops before a command runs. It has the same form.
+    let usage = fixture.run(&["size", "--no-such-flag", "--format", "github-annotations"]);
+    assert_eq!(usage.code, 2);
+    assert!(
+        usage
+            .stdout
+            .starts_with("::error title=cargo-fallow CARGO_FALLOW_INVALID_ARGUMENT::"),
+        "{}",
+        usage.stdout
     );
     let summary = fixture.run(&[
         "size",
@@ -1812,13 +2457,12 @@ fn a_rule_level_turns_a_rule_off_or_changes_its_gate() {
         2.0
     );
     let sarif = fixture.run(&["visibility", "--format", "sarif"]);
+    assert_eq!(sarif.code, 0, "{}", sarif.stdout);
     let log: Value = serde_json::from_str(&sarif.stdout).expect("SARIF");
+    let results = log["runs"][0]["results"].as_array().expect("results");
+    assert!(!results.is_empty(), "{log:#}");
     assert!(
-        log["runs"][0]["results"]
-            .as_array()
-            .expect("results")
-            .iter()
-            .all(|result| result["level"] == "error"),
+        results.iter().all(|result| result["level"] == "error"),
         "{log:#}"
     );
 }
@@ -1983,4 +2627,36 @@ fn the_error_severity_gate_counts_only_the_errors_of_deps() {
         Some(deps as f64),
         "{errors:?}"
     );
+}
+
+#[test]
+fn dupes_rejects_non_finite_and_negative_threshold_values() {
+    let fixture = Fixture::new();
+    for args in [
+        &["dupes", "--threshold", "NaN"][..],
+        &["dupes", "--threshold", "inf"],
+        &["dupes", "--threshold=-inf"],
+        &["dupes", "--threshold=-1"],
+    ] {
+        let (code, report) = fixture.json(args);
+        assert_eq!(code, 2, "{args:?}: {report:#}");
+        assert_eq!(
+            report["code"], "CARGO_FALLOW_INVALID_ARGUMENT",
+            "{args:?}: {report:#}"
+        );
+    }
+
+    let manifest = fs::read_to_string(fixture.manifest()).expect("read the manifest");
+    fixture.write(
+        "Cargo.toml",
+        &format!("{manifest}\n[workspace.metadata.fallow.dupes]\nthreshold = -1\n"),
+    );
+    for args in [&["dupes"][..], &["check", "--only", "dupes"]] {
+        let (code, report) = fixture.json(args);
+        assert_eq!(code, 2, "{args:?}: {report:#}");
+        assert_eq!(
+            report["code"], "CARGO_FALLOW_INVALID_CONFIG",
+            "{args:?}: {report:#}"
+        );
+    }
 }

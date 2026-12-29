@@ -3,12 +3,14 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use fallow_report_protocol::{GateFile, GateOutcome, GateStatus};
+use fallow_report_protocol::{GateFile, GateOutcome, GateStatus, TypeAwareStatus};
 use serde::Serialize;
 
-use crate::gates::RustGateName;
+use crate::console::printable;
 use crate::graph::Graph;
 use crate::graph::extract::{ItemKind, Vis};
+use crate::report::RustGateName;
+use crate::section::{Checked, Facts, Section};
 use crate::visibility::precise::PreciseSummary;
 use crate::visibility::{Analysis, Finding, FindingKind};
 
@@ -18,7 +20,7 @@ pub const SCHEMA_VERSION: u32 = 1;
 
 /// The severity of each finding. The JSON severity and the SARIF level both
 /// come from it. The rules table can change both later.
-const SEVERITY: crate::finding::Severity = crate::finding::Severity::Error;
+pub const SEVERITY: crate::finding::Severity = crate::finding::Severity::Error;
 /// The `kind` of the report.
 pub const KIND: &str = "visibility";
 /// The type of the action of a finding on an item with a visibility keyword.
@@ -29,6 +31,8 @@ pub const REMOVE_ACTION: &str = "remove-item";
 /// The report.
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct VisibilityReport {
+    /// The version of the shared report protocol.
+    pub protocol_version: u32,
     /// The version of the report shape.
     pub schema_version: u32,
     /// The version of cargo-fallow.
@@ -37,6 +41,8 @@ pub struct VisibilityReport {
     pub kind: &'static str,
     /// Always `rust`.
     pub language: &'static str,
+    /// The type analysis status of the run.
+    pub type_aware: TypeAwareStatus,
     /// `fast` or `precise`.
     #[schemars(extend("enum" = ["fast", "precise"]))]
     pub mode: &'static str,
@@ -56,7 +62,8 @@ pub struct VisibilityReport {
     pub findings: Vec<FindingRow>,
     /// The candidates that only an untyped credit keeps: a method call, a field
     /// access, or a name in macro tokens or in an attribute. They are not
-    /// findings. `--precise` mode decides them.
+    /// findings. `--precise` mode decides them. It also has the candidates that
+    /// code in a gap of the graph can use, see `graph.gaps`.
     pub undecided: Vec<FindingRow>,
 }
 
@@ -72,6 +79,9 @@ pub struct Summary {
     pub unnecessary_restricted_visibility: usize,
     /// The undecided candidates.
     pub undecided: usize,
+    /// The undecided candidates that code in a gap can use. `--precise` mode
+    /// does not decide them.
+    pub held: usize,
 }
 
 /// The size of the graph.
@@ -88,8 +98,31 @@ pub struct GraphSummary {
     /// The files that a declaration reached but that did not parse. Their
     /// items and uses are not in the graph.
     pub skipped_files: Vec<SkippedRow>,
+    /// The code that the graph does not have.
+    pub gaps: Vec<GapRow>,
     /// The `.rs` files under the root folders that no declaration reached.
     pub unreached_files: u32,
+}
+
+/// Code of one crate that the graph does not have.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub struct GapRow {
+    /// `unread-file`: a file that cannot be read or parsed. `opaque-include`:
+    /// an `include!` call whose file is not known or cannot be read.
+    /// `macro-include`: a call of a macro that adds the code of a file.
+    #[schemars(extend("enum" = ["unread-file", "opaque-include", "macro-include"]))]
+    pub kind: &'static str,
+    /// The package.
+    pub package: String,
+    /// The crate name.
+    #[serde(rename = "crate")]
+    pub krate: String,
+    /// The unread file or the file of the call.
+    pub path: String,
+    /// The line of the call. `None` for an unread file.
+    pub line: Option<u32>,
+    /// The reason.
+    pub reason: String,
 }
 
 /// One crate of the graph.
@@ -181,7 +214,9 @@ pub struct Action {
     /// change can still need a change in other code, so `fix` leaves out an
     /// edit that breaks the build. An undecided candidate, a `remove-item`
     /// step, a `dead-public` finding and a `test_only` finding stay false: a
-    /// smaller keyword on them makes the compiler report dead code.
+    /// smaller keyword on them makes the compiler report dead code. A name in
+    /// a `pub use` with a `{...}` group stays false too: the keyword applies
+    /// to each name of the group.
     pub auto_fixable: bool,
     /// What the step does.
     pub description: &'static str,
@@ -229,29 +264,28 @@ impl VisibilityReport {
             precise,
             enforced,
         } = inputs;
-        let rows = |findings: &[Finding]| -> Vec<FindingRow> {
-            let mut rows: Vec<FindingRow> =
-                findings.iter().map(|finding| row(graph, finding)).collect();
+        let rows = |findings: &[Finding], decided: bool| -> Vec<FindingRow> {
+            let mut rows: Vec<FindingRow> = findings
+                .iter()
+                .map(|finding| {
+                    let mut row = row(graph, finding);
+                    for action in &mut row.actions {
+                        action.auto_fixable = decided && fixable(graph, finding, action);
+                    }
+                    row
+                })
+                .collect();
             rows.sort_by(|a, b| {
                 (&a.file, a.line, a.column, a.kind, &a.item)
                     .cmp(&(&b.file, b.line, b.column, b.kind, &b.item))
             });
             rows
         };
-        let mut findings = rows(&analysis.findings);
-        for row in &mut findings {
-            // A smaller keyword on a dead item, or on an item that only tests
-            // use, makes the compiler report dead code, so these stay for a
-            // person.
-            let narrows = row.kind != FindingKind::DeadPublic.label() && !row.test_only;
-            for action in &mut row.actions {
-                action.auto_fixable =
-                    narrows && action.kind == CHANGE_ACTION && action.range.is_some();
-            }
-        }
-        let undecided = rows(&analysis.undecided);
+        let findings = rows(&analysis.findings, true);
+        let undecided = rows(&analysis.undecided, false);
         let mut summary = Summary {
             undecided: undecided.len(),
+            held: analysis.opaque.len(),
             ..Summary::default()
         };
         for finding in &analysis.findings {
@@ -269,10 +303,14 @@ impl VisibilityReport {
             findings_gate(&findings, enforced),
         );
         Self {
+            protocol_version: crate::report::PROTOCOL_VERSION,
             schema_version: SCHEMA_VERSION,
             version: crate::report::TOOL_VERSION,
             kind: KIND,
             language: "rust",
+            type_aware: precise
+                .as_ref()
+                .map_or_else(TypeAwareStatus::default, PreciseSummary::type_aware),
             mode: if precise.is_some() { "precise" } else { "fast" },
             total_issues: findings.len(),
             summary,
@@ -284,11 +322,22 @@ impl VisibilityReport {
                 items: graph.items.len(),
                 files: graph.files,
                 skipped_files: graph
-                    .skipped
-                    .iter()
+                    .unread_files()
                     .map(|file| SkippedRow {
                         path: file.path.clone(),
                         reason: file.reason.clone(),
+                    })
+                    .collect(),
+                gaps: graph
+                    .gaps
+                    .iter()
+                    .map(|gap| GapRow {
+                        kind: gap.kind.label(),
+                        package: graph.crates[gap.krate].package.clone(),
+                        krate: graph.crates[gap.krate].name.clone(),
+                        path: gap.path.clone(),
+                        line: gap.line,
+                        reason: gap.reason.clone(),
                     })
                     .collect(),
                 unreached_files: graph.unreached,
@@ -304,8 +353,8 @@ impl VisibilityReport {
         }
     }
 
-    /// The report as text for a person.
-    pub fn human(&self) -> String {
+    /// The human body of the `visibility` report without its gate block.
+    pub fn human_body(&self) -> String {
         let mut text = String::new();
         let _ = writeln!(text, "cargo fallow visibility ({} mode)", self.mode);
         for finding in &self.findings {
@@ -319,12 +368,12 @@ impl VisibilityReport {
             let _ = writeln!(
                 text,
                 "  {}:{}:{} {} {} `{}`: {}{}",
-                finding.file,
+                printable(&finding.file),
                 finding.line,
                 finding.column,
                 finding.kind,
                 finding.item_kind,
-                finding.item,
+                printable(&finding.item),
                 change,
                 if finding.test_only {
                     " (only tests use it)"
@@ -343,7 +392,8 @@ impl VisibilityReport {
             s.unnecessary_public,
             s.unnecessary_restricted_visibility
         );
-        if s.undecided > 0 {
+        let untyped = s.undecided - s.held;
+        if untyped > 0 {
             let hint = if self.precise.is_none() {
                 " Run with `--precise` to decide them."
             } else {
@@ -351,12 +401,19 @@ impl VisibilityReport {
             };
             let _ = writeln!(
                 text,
-                "{} candidates stay undecided, so they are not findings.{hint}",
-                s.undecided
+                "{untyped} candidates stay undecided, so they are not findings.{hint}"
+            );
+        }
+        if s.held > 0 {
+            let _ = writeln!(
+                text,
+                "{} candidates stay undecided, because code that the graph does not have can use \
+                 them. The JSON report lists that code in `graph.gaps`.",
+                s.held
             );
         }
         if let Some(precise) = &self.precise {
-            let _ = writeln!(text, "{}", precise.human_line());
+            let _ = writeln!(text, "{}", printable(&precise.human_line()));
         }
         if !self.graph.skipped_files.is_empty() {
             let _ = writeln!(
@@ -365,15 +422,7 @@ impl VisibilityReport {
                 self.graph.skipped_files.len()
             );
         }
-        text.push_str("\nGates:\n");
-        for (name, outcome) in &self.gate_outcomes {
-            let _ = writeln!(
-                text,
-                "  {}: {}",
-                name.as_str(),
-                crate::render::gate_text(outcome)
-            );
-        }
+        text.push('\n');
         text
     }
 
@@ -417,67 +466,29 @@ impl VisibilityReport {
             .collect()
     }
 
-    /// The section of the report.
-    pub fn section(&self) -> Result<crate::section::Section, crate::error::CliError> {
-        Ok(crate::section::Section {
-            human: self.human(),
-            json: crate::section::to_value(self)?,
-            sarif: self.sarif(),
-            findings: self.shared_findings(),
-            gates: self.gate_outcomes.clone(),
-        })
-    }
-
-    /// The report as a SARIF log. Each finding is a result at the level of
-    /// its severity.
-    pub fn sarif(&self) -> serde_json::Value {
-        use serde_json::json;
-        let level = SEVERITY.sarif_level();
-        let results: Vec<serde_json::Value> = self
-            .findings
-            .iter()
-            .map(|finding| {
-                json!({
-                    "ruleId": finding.kind,
-                    "level": level,
-                    "message": { "text": message(finding) },
-                    "locations": [{
-                        "physicalLocation": {
-                            "artifactLocation": { "uri": finding.file },
-                            "region": {
-                                "startLine": finding.line,
-                                "startColumn": finding.column,
-                            },
-                        }
-                    }],
-                })
-            })
-            .collect();
-        let mut kinds: Vec<&'static str> = self.findings.iter().map(|row| row.kind).collect();
-        kinds.sort_unstable();
-        kinds.dedup();
-        let rules: Vec<serde_json::Value> = kinds
-            .into_iter()
-            .map(|kind| json!({ "id": kind, "shortDescription": { "text": rule_text(kind) } }))
-            .collect();
-        let mut log = crate::render::sarif_document(&rules, &self.gate_outcomes, &results);
-        if let Some(precise) = self.precise.as_ref().filter(|precise| precise.incomplete()) {
-            // The fast findings are in the log, but the worker did not decide
-            // each candidate, so the run did not do all that it was asked.
-            let invocation = &mut log["runs"][0]["invocations"][0];
-            invocation["executionSuccessful"] = json!(false);
-            let note = json!({
-                "level": "warning",
-                "message": { "text": precise.human_line() },
-                "descriptor": { "id": "visibility-precise" },
-            });
-            match invocation["toolExecutionNotifications"].as_array_mut() {
-                Some(notes) => notes.push(note),
-                None => invocation["toolExecutionNotifications"] = json!([note]),
-            }
+    /// The report with its section.
+    pub fn checked(self) -> Checked<Self> {
+        Checked {
+            section: Section {
+                findings: self.shared_findings(),
+                facts: Facts::new(self.kind, self.total_issues),
+                gates: self.gate_outcomes.clone(),
+            },
+            report: self,
         }
-        log
     }
+}
+
+/// True when `fix` applies the action of a decided finding. A smaller keyword
+/// on a dead item, or on an item that only tests use, makes the compiler
+/// report dead code. The keyword of a `use` group also changes the names that
+/// keep their uses. These actions stay for a person.
+fn fixable(graph: &Graph, finding: &Finding, action: &Action) -> bool {
+    finding.kind != FindingKind::DeadPublic
+        && !finding.test_only
+        && !graph.items[finding.item].in_use_group
+        && action.kind == CHANGE_ACTION
+        && action.range.is_some()
 }
 
 fn crate_row(graph: &Graph, entry: &crate::graph::Crate) -> CrateRow {
@@ -506,7 +517,8 @@ fn removes(finding: &FindingRow) -> bool {
     finding.item_kind == ItemKind::Variant.label()
 }
 
-fn message(finding: &FindingRow) -> String {
+/// The message of a finding.
+pub fn message(finding: &FindingRow) -> String {
     if removes(finding) {
         return format!(
             "No code reaches the {} `{}`. An enum variant has no visibility keyword. Remove \
@@ -537,14 +549,6 @@ fn message(finding: &FindingRow) -> String {
             "Only its own module uses the {} `{}`. Make it {to}.",
             finding.item_kind, finding.item
         ),
-    }
-}
-
-fn rule_text(kind: &str) -> &'static str {
-    match kind {
-        "dead-public" => "A `pub` item that no code reaches.",
-        "unnecessary-public" => "A `pub` item that only its own crate uses.",
-        _ => "A restricted item that only its own module uses.",
     }
 }
 
@@ -645,14 +649,14 @@ fn row(graph: &Graph, finding: &Finding) -> FindingRow {
         krate: krate.name.clone(),
         item: graph.item_path(finding.item),
         item_kind: item.kind.label(),
-        file: item.file.clone(),
+        file: graph.item_file(item).to_owned(),
         line: item.line,
         column: item.column,
         end_line: item.end_line,
         visibility: written.clone(),
         suggested: suggested.clone(),
         test_only: finding.test_only,
-        actions: actions(finding, written, suggested, range),
+        actions: actions(finding, item.in_use_group, written, suggested, range),
     }
 }
 
@@ -661,6 +665,7 @@ fn row(graph: &Graph, finding: &Finding) -> FindingRow {
 /// `#[cfg(test)]`.
 fn actions(
     finding: &Finding,
+    in_use_group: bool,
     written: String,
     suggested: String,
     range: Option<Range>,
@@ -670,6 +675,8 @@ fn actions(
         auto_fixable: false,
         description: if finding.test_only {
             TEST_ONLY_STEP
+        } else if in_use_group && finding.kind == FindingKind::UnnecessaryPublic {
+            USE_GROUP_STEP
         } else {
             description(finding.kind)
         },
@@ -698,6 +705,11 @@ const TEST_ONLY_STEP: &str = "Only test code uses the item. Put `#[cfg(test)]` o
                               into the test module. A smaller keyword alone makes the compiler \
                               report dead code.";
 
+/// The step of an `unnecessary-public` finding on a name in a `use` group.
+const USE_GROUP_STEP: &str = "Move the name out of the `{...}` group into its own \
+                              `pub(crate) use`. The keyword of the group applies to each of its \
+                              names, so `fix` does not apply this step.";
+
 /// A variant has no visibility keyword of its own, so its one step is to
 /// remove it.
 fn variant_row(graph: &Graph, finding: &Finding) -> FindingRow {
@@ -709,7 +721,7 @@ fn variant_row(graph: &Graph, finding: &Finding) -> FindingRow {
         krate: krate.name.clone(),
         item: graph.item_path(finding.item),
         item_kind: item.kind.label(),
-        file: item.file.clone(),
+        file: graph.item_file(item).to_owned(),
         line: item.line,
         column: item.column,
         end_line: item.end_line,

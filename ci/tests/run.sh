@@ -343,6 +343,30 @@ assert_contains "$(cat "$TEMPLATE")" "codequality: gl-code-quality-report.json" 
 assert_contains "$(cat "$SCRIPTS/run.sh")" "CARGO_FALLOW_CODE_QUALITY_FILE:=gl-code-quality-report.json" "run.sh writes the file of the template"
 assert_not_contains "$(cat "$TEMPLATE")" "$(printf '\t')" "the template has no tab"
 assert_contains "$(cat "$TEMPLATE")" 'CARGO_FALLOW_REF: ""' "the template downloads no script of an unpinned ref by default"
+# `cargo install` builds crates from crates.io and runs their build scripts.
+# The note token must not be in the environment of that build.
+assert_equals "$(grep -c '^ *cargo install ' "$TEMPLATE")" "0" "no cargo install runs with the note token"
+assert_equals "$(grep -c '^ *env -u GITLAB_TOKEN cargo install ' "$TEMPLATE")" "2" "each cargo install unsets the note token"
+
+# Run the install block with a cached binary and a local cargo stub.
+sed -n '/^ *case "[$]CARGO_FALLOW_INSTALL" in$/,/^ *esac$/p' "$TEMPLATE" > "$WORK/install.sh"
+CACHE="$WORK/.cargo-fallow-install/bin"
+mkdir -p "$CACHE"
+cat > "$CACHE/cargo-fallow" << 'EOF'
+#!/bin/sh
+echo "cargo-fallow $CACHED_VERSION"
+EOF
+cat > "$BIN/cargo" << 'EOF'
+#!/bin/sh
+echo "$@"
+EOF
+chmod +x "$CACHE/cargo-fallow" "$BIN/cargo"
+install_with_cache() {
+  env -i PATH="$BASE_PATH" CI_PROJECT_DIR="$WORK" CARGO_FALLOW_INSTALL=cargo \
+    CARGO_FALLOW_VERSION=0.7.1 CACHED_VERSION="$1" sh -e "$WORK/install.sh"
+}
+assert_equals "$(install_with_cache 0.7.1)" "" "the template reuses the pinned version"
+assert_contains "$(install_with_cache 0.7.10)" "--version 0.7.1 cargo-fallow" "a version prefix is not a cache hit"
 
 # A second run gives each script a jq that writes CRLF, as jq on Windows does.
 CRLF_FAILED=0

@@ -6,7 +6,7 @@ use crate::mutation::coverage::LineRange;
 use crate::mutation::files::CrateFile;
 use crate::mutation::id::id_text;
 use crate::mutation::report::MutantRow;
-use crate::mutation::rewrites::{FileRewrites, Rewrite, find_rewrites, schema_sites};
+use crate::mutation::rewrites::{FileRewrites, ProbeSpot, Rewrite, find_rewrites, schema_sites};
 use crate::mutation::schema::mutated_text;
 use crate::mutation::sites::{Shape, Site};
 use crate::mutation::status::{Status, Tier};
@@ -28,6 +28,8 @@ pub struct Planned {
     /// True when the mutant is in a constant context. A coverage map says nothing
     /// about such code, because the compiler can evaluate it.
     pub constant: bool,
+    /// The place of the probe in a rebuild.
+    pub probe: ProbeSpot,
     /// The row of the report.
     pub row: MutantRow,
 }
@@ -104,6 +106,9 @@ pub fn schema_mutants(files: &[CrateFile]) -> Vec<Planned> {
                             under_cfg: site.under_cfg,
                         },
                     ),
+                    // Only a mutant of a schema operator can start as a rebuild,
+                    // and its site is an expression.
+                    probe: ProbeSpot::Wrap(range.clone()),
                     range,
                     text,
                     constant: false,
@@ -132,6 +137,7 @@ fn rebuild_mutant(file: &CrateFile, index: usize, rewrite: &Rewrite) -> Planned 
         range: rewrite.range.clone(),
         text: rewrite.replacement.clone(),
         constant: rewrite.constant,
+        probe: rewrite.probe.clone(),
         row: row(
             file,
             &RowInput {
@@ -183,7 +189,7 @@ fn row(file: &CrateFile, input: &RowInput<'_>) -> MutantRow {
         line,
         column,
         original: short_text(&file.original[input.range.clone()]),
-        replacement: input.replacement.to_owned(),
+        replacement: short_text(input.replacement),
         status: Status::Pending,
         reason: None,
         killed_by: None,
@@ -292,5 +298,31 @@ mod tests {
         let short = short_text(&long);
         assert!(short.len() <= ORIGINAL_LIMIT);
         assert!(short.chars().all(|c| c == 'é'));
+    }
+
+    #[test]
+    fn a_multiline_replacement_collapses_in_the_row_but_stays_exact_in_text() {
+        let source = "fn f(x: u64) -> u32 {\n    x\n        as u32\n        >> 3\n}\n";
+        let Ok(found) = find_rewrites(source, crate::parse::Edition::Edition2021, "src/lib.rs")
+        else {
+            panic!("the source parses");
+        };
+        let file = CrateFile {
+            path: "src/lib.rs".to_owned(),
+            original: source.to_owned(),
+            edition: crate::parse::Edition::Edition2021,
+            found: crate::mutation::sites::FileSites::default(),
+            under_cfg: false,
+            is_root: true,
+        };
+        let planned = rebuild_mutants(&[file], &[found]);
+        let Some(shift) = planned
+            .iter()
+            .find(|item| item.row.operator == "arithmetic-operator")
+        else {
+            panic!("the shift is planned");
+        };
+        assert_eq!(shift.text, "(x\n        as u32) <<");
+        assert_eq!(shift.row.replacement, "(x as u32) <<");
     }
 }

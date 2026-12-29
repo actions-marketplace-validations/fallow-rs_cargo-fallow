@@ -20,20 +20,22 @@
 //! - [`removal`] compiles, removes the mutants that break the build, and repeats.
 //! - [`testrun`] runs nextest and the doctests and reads the results.
 //! - [`guard`], [`probe`] and [`process`] keep the machine safe: a mutant runs
-//!   only under a time limit and a memory limit.
+//!   only under a time limit and a memory limit. [`wrapper`] adds the compiler
+//!   flags of each build.
 //! - [`coverage`] builds the map from each test to its lines, [`selection`] picks
 //!   the tests of one mutant, and [`cache`] and [`journal`] keep the map and the
 //!   results for the next run.
 //! - [`status`] holds the status set and the retry rules.
 //! - [`diff`] reads the changed lines of `--in-diff`.
 //! - [`plan`] lists the mutants, [`list`] gives the modes with no build,
-//!   [`engine`] runs the stages, [`workdir`] holds the
+//!   [`engine`] runs the stages, [`errors`] holds its errors, [`workdir`] holds the
 //!   copies, [`run`] is the entry point, and [`report`] holds the output.
 
 mod cache;
-mod coverage;
-mod diff;
+pub mod coverage;
+pub mod diff;
 mod engine;
+mod errors;
 mod files;
 pub mod guard;
 mod id;
@@ -52,6 +54,8 @@ mod schema_build;
 mod selection;
 mod sites;
 pub mod status;
+mod target_cache;
 mod testrun;
 mod workdir;
 mod workers;
+pub mod wrapper;

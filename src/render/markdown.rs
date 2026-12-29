@@ -11,7 +11,7 @@ use fallow_report_protocol::{GateOutcome, GateStatus};
 
 use super::compact::one_line;
 use crate::finding::{Finding, Location};
-use crate::gates::RustGateName;
+use crate::report::RustGateName;
 
 /// The largest number of rows in the table of one check.
 pub const ROW_CAP: usize = 50;
@@ -232,7 +232,7 @@ mod tests {
         Finding::new(Draft {
             check: "complexity",
             rule: "complexity",
-            severity: Severity::Warning,
+            severity: Severity::Warn,
             message: format!("`f{index}` is a | b\nlong"),
             location: Location::at("src/a b.rs", 3, 1),
             identity: &["x"],

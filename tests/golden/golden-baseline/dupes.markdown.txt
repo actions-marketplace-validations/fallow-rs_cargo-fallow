@@ -1,0 +1,12 @@
+## cargo fallow dupes: no issues found
+
+Baseline: `fallow-baseline.json`, 2 findings left out, 0 stale
+
+| Gate | Status | Enforced |
+| --- | --- | --- |
+| `duplication-findings` | pass | no |
+| `stale-baseline` | pass | yes |
+
+### dupes (0)
+
+No issues.

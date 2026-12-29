@@ -9,11 +9,11 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use crate::console;
 use crate::error::{CliError, ErrorCode};
 use crate::mutation::coverage::LineRange;
 use crate::mutation::files::CrateFile;
 use crate::mutation::plan::lines_of;
-use crate::render;
 
 /// The last line of a range that covers a whole file.
 const WHOLE_FILE: LineRange = (1, u32::MAX);
@@ -80,7 +80,7 @@ impl Changed {
             .map_err(|error| failed("list the untracked files", &error))?;
         let parsed = parse_unified(&diff);
         if !parsed.quoted.is_empty() {
-            render::warn(&format!(
+            console::warn(&format!(
                 "git quotes these paths, so `--in-diff` does not see their changes: {}",
                 parsed.quoted.join(", ")
             ));
@@ -177,6 +177,8 @@ fn parse_unified(text: &str) -> ParsedDiff {
             continue;
         }
         if let Some(path) = line.strip_prefix("+++ ") {
+            // git ends the header with a tab when the path has a space.
+            let path = path.strip_suffix('\t').unwrap_or(path);
             current = path.strip_prefix("b/");
             if path.starts_with('"') {
                 parsed.quoted.push(path.to_owned());
@@ -199,7 +201,7 @@ fn parse_unified(text: &str) -> ParsedDiff {
 }
 
 /// The `(start, count)` pairs of a hunk header: `@@ -1,2 +3,4 @@ context`.
-fn hunk_counts(line: &str) -> Option<((u32, u32), (u32, u32))> {
+pub fn hunk_counts(line: &str) -> Option<((u32, u32), (u32, u32))> {
     let rest = line.strip_prefix("@@ -")?;
     let (old, rest) = rest.split_once(" +")?;
     let (new, _) = rest.split_once(" @@")?;
@@ -230,6 +232,8 @@ mod tests {
     fn a_hunk_gives_its_new_lines() {
         let diff = "diff --git a/x.rs b/x.rs\n--- a/x.rs\n+++ b/x.rs\n@@ -1,2 +1,3 @@ fn f()\n-a\n-b\n+c\n+d\n+e\n@@ -9 +10 @@\n-f\n+g\n";
         assert_eq!(ranges(diff, "x.rs"), [(1, 3), (10, 10)]);
+        let space = "--- a/my part.rs\t\n+++ b/my part.rs\t\n@@ -1 +1 @@\n-a\n+b\n";
+        assert_eq!(ranges(space, "my part.rs"), [(1, 1)]);
     }
 
     #[test]

@@ -18,14 +18,14 @@ use clap::{Args, Subcommand, ValueEnum};
 use fallow_report_protocol::exit_code::{EXIT_INVALID_INPUT, EXIT_OK};
 use serde::Serialize;
 
-use crate::cli::Format;
+use crate::console;
 use crate::error::CliError;
+use crate::format::Format;
 use crate::hooks::files::{self, Outcome, ScriptState};
 use crate::hooks::install::{self as hooks, FileOutcome, file_error};
 use crate::hooks::settings::{self, Harness};
-use crate::render;
 use crate::report::TOOL_VERSION;
-use crate::section::pretty;
+use crate::section::report_text;
 
 /// The skill text, from `skills/cargo-fallow/SKILL.md`.
 const SKILL: &str = include_str!("../../skills/cargo-fallow/SKILL.md");
@@ -79,7 +79,7 @@ pub struct InstallArgs {
     #[arg(long)]
     pub force: bool,
     /// The output format: `human` or `json`.
-    #[arg(long, default_value = "human", value_parser = crate::cli::human_or_json())]
+    #[arg(long, default_value = "human", value_parser = crate::format::human_or_json())]
     pub format: Format,
 }
 
@@ -104,7 +104,7 @@ pub struct StatusArgs {
     #[arg(long, value_name = "PATH")]
     pub manifest_path: Option<PathBuf>,
     /// The output format: `human` or `json`.
-    #[arg(long, default_value = "human", value_parser = crate::cli::human_or_json())]
+    #[arg(long, default_value = "human", value_parser = crate::format::human_or_json())]
     pub format: Format,
 }
 
@@ -203,7 +203,7 @@ pub fn run(command: &Command) -> u8 {
         Command::Status(args) => status(args),
     };
     result.unwrap_or_else(|err| {
-        err.emit(command.format());
+        crate::render::error::emit(&err, command.format());
         EXIT_INVALID_INPUT
     })
 }
@@ -262,7 +262,7 @@ fn install_parts(args: &InstallArgs, dry_run: bool) -> Result<AgentReport, CliEr
         for &harness in &harnesses {
             let relative = skill_path(harness);
             let path = settings::safe_path(&root.root, &relative).map_err(file_error)?;
-            let outcome = files::install_script(&path, &text, SKILL_MARKER, args.force, dry_run)
+            let outcome = files::install_text(&path, &text, SKILL_MARKER, args.force, dry_run)
                 .map_err(file_error)?;
             report.push(&root.root, &relative, outcome);
         }
@@ -318,12 +318,24 @@ fn uninstall_parts(args: &InstallArgs, dry_run: bool) -> Result<AgentReport, Cli
 /// Runs `agent status`.
 pub fn status(args: &StatusArgs) -> Result<u8, CliError> {
     let root = hooks::install_root(args.manifest_path.as_deref())?;
+    let report = status_report(&root.root);
+    let text = if args.format == Format::Json {
+        report_text(&report)?
+    } else {
+        report.human()
+    };
+    console::write_report(text.trim_end()).map_err(|err| CliError::output(&err))?;
+    Ok(EXIT_OK)
+}
+
+/// The state of the guide, skills and hooks in `root`.
+pub fn status_report(root: &std::path::Path) -> AgentStatus {
     let current = skill_text();
     let skills = Harness::ALL
         .into_iter()
         .map(|harness| {
             let path = skill_path(harness);
-            let full = root.root.join(&path);
+            let full = root.join(&path);
             let state = match files::script_state(&full, SKILL_MARKER) {
                 Ok(ScriptState::Missing) | Err(_) => "absent",
                 Ok(ScriptState::User) => "edited",
@@ -342,24 +354,17 @@ pub fn status(args: &StatusArgs) -> Result<u8, CliError> {
             }
         })
         .collect();
-    let report = AgentStatus {
+    AgentStatus {
         schema_version: 1,
         kind: "agent-status",
         version: TOOL_VERSION,
         guide: GuideStatus {
             path: guide::FILE,
-            state: guide::file_state(&root.root).as_str(),
+            state: guide::file_state(root).as_str(),
         },
         skills,
-        gate: crate::hooks::install::status_report(&root.root),
-    };
-    let text = if args.format == Format::Json {
-        pretty(&report)?
-    } else {
-        report.human()
-    };
-    render::write_report(text.trim_end()).map_err(|err| CliError::output(&err))?;
-    Ok(EXIT_OK)
+        gate: crate::hooks::install::status_report(root),
+    }
 }
 
 impl AgentReport {
@@ -381,37 +386,48 @@ impl AgentReport {
 
     fn write(&self, format: Format) -> Result<u8, CliError> {
         let text = if format == Format::Json {
-            pretty(self)?
+            report_text(self)?
         } else {
             let mut text = String::new();
             for file in &self.files {
-                let _ = writeln!(text, "{} {}", file.outcome.verb(self.dry_run), file.path);
+                let _ = writeln!(
+                    text,
+                    "{} {}",
+                    file.outcome.verb(self.dry_run),
+                    console::printable(&file.path)
+                );
             }
             if self.action == "install" && !self.dry_run {
                 text.push_str("\nRun `cargo fallow agent status` to see the state.\n");
             }
             text
         };
-        render::write_report(text.trim_end()).map_err(|err| CliError::output(&err))?;
+        console::write_report(text.trim_end()).map_err(|err| CliError::output(&err))?;
         Ok(EXIT_OK)
     }
 }
 
 impl AgentStatus {
     fn human(&self) -> String {
-        let mut text = format!("guide  {}: {}\n", self.guide.state, self.guide.path);
+        let mut text = format!(
+            "guide  {}: {}\n",
+            self.guide.state,
+            console::printable(self.guide.path)
+        );
         for skill in &self.skills {
             let _ = writeln!(
                 text,
                 "skill  {} ({}): {}",
-                skill.state, skill.harness, skill.path
+                skill.state,
+                skill.harness,
+                console::printable(&skill.path)
             );
         }
         for surface in &self.gate.surfaces {
             let script = surface
                 .script
                 .as_deref()
-                .map_or_default(|script| format!(": {script}"));
+                .map_or_default(|script| format!(": {}", console::printable(script)));
             let _ = writeln!(
                 text,
                 "gate   {} ({}){script}",

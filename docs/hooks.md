@@ -40,26 +40,42 @@ two gates can run in one repository.
 For each shell command of the agent, the gate does these steps:
 
 1. It skips each command that is not a `git commit` or a `git push`. A
-   command without the words `git` and `commit` or `push` starts no process.
+   command starts `cargo-fallow` only when it contains `git` followed by
+   `commit`, `push`, `$`, or a backtick, when it contains `$` or a backtick
+   followed by `commit` or `push`, or when it contains a `\u` escape. An
+   indirect command with neither `git` nor a literal `commit` or `push` word
+   (such as `$CMD $SUB`) is skipped by the fast pre-filter so ordinary shell
+   commands stay fast. The
+   script looks for these words only after the `command` key of the payload,
+   so the name of the session folder does not count. A description after the
+   command counts. An
+   expansion after a common built-in subcommand such as `diff`, `log`, `show`
+   or `status` is an argument, so `git diff "$BASE"` is not a write. An
+   expansion still starts the check in the subcommand position (`git $SUB`),
+   after a value option (`git -C "$DIR" status`) or after any other
+   subcommand.
 2. It finds the workspace of the session folder, and of each folder that the
    command names (`cd`, `git -C`, `--work-tree`, `--git-dir`). A named folder
    counts only when it is in the same repository: in the work tree of the
    session, or in a linked worktree. The check runs `cargo metadata` in the
    folder, so a folder of another repository is not checked.
-3. It runs `cargo fallow check --fail-on-issues --offline` on the files that
+3. If no file changed since the base, the gate passes immediately. Otherwise
+   it runs `cargo fallow check --fail-on-issues --offline` on the files that
    changed since the base:
    - A commit compares with `HEAD`. Staged, unstaged and untracked changes
      count.
    - A push compares with the upstream of the branch, else with
      `origin/HEAD`, `origin/main`, `origin/master`, `main` or `master`. A push
      also runs the `file-growth` gate of `size` (`--base`).
-4. It runs the same check on the base commit, and leaves out each finding
-   that the base commit has. The result of the base commit stays as a cache
-   in the git folder (`.git/cargo-fallow-gate/`), so a retry after a block
-   runs one check. A commit cannot add a file there.
-5. When an enforced gate fails, it blocks the command (exit code 2), and
-   prints one line for each new finding, the failed gates and the path of the
-   report.
+4. If the work-tree check passes, the gate passes without checking the base
+   commit. If an enforced gate fails and no cached baseline exists for the base
+   commit, the gate runs the check on the base commit and leaves out each
+   finding that the base commit already has. The result of the base commit
+   stays as a cache in the git folder (`.git/cargo-fallow-gate/`), so a retry
+   after a block runs one check. A commit cannot add a file there.
+5. If an enforced gate fails, the hook blocks the command and exits 2.
+   It prints the failed gates and the path of the report. It also prints
+   one line for each finding that caused the block, up to 50 findings.
 
 ```text
 cargo-fallow-gate: blocked by cargo-fallow 0.2.0 in /work/ripgrep
@@ -81,10 +97,16 @@ The gate keeps the commit open, with one line on stderr, in these cases:
 
 The gate needs bash. On Windows, use Git Bash or WSL.
 
-On a workspace of about 1800 `.rs` files, a release build took 34 seconds for
-the first check of a commit (the base commit and the work tree), and 17
-seconds for a retry with the cache. The Claude Code handler has a timeout of
-300 seconds. A timeout keeps the commit open.
+The script needs LF line ends. With CRLF line ends, bash can stop with a syntax
+error, and the harness then blocks each shell command. When git writes CRLF
+files in a checkout (`core.autocrlf=true`), add `*.sh text eol=lf` to
+`.gitattributes`. Then run `cargo fallow hooks install --target agent` again: it
+writes the script with LF line ends.
+
+On a workspace of about 1800 `.rs` files, a release build took 17 seconds for
+a clean commit (work tree only) or a retry with the cache, and 34 seconds for
+the first failing check of a commit (work tree and base commit). The Claude
+Code handler has a timeout of 300 seconds. A timeout keeps the commit open.
 
 ### Settings
 
@@ -95,9 +117,11 @@ seconds for a retry with the cache. The Claude Code handler has a timeout of
 | `CARGO_FALLOW_GATE_REPORT` | The path of the JSON report. The default is `.fallow/cargo-gate-report.json` in the workspace root. A relative path is relative to the workspace root. |
 | `CARGO_FALLOW_GATE_DEBUG=1` | Also log each command that the gate skips. |
 
-The report is the JSON report of `check`. The gate never writes through a
-symbolic link: when the report path or one of its folders is a link, the gate
-writes the report to a temporary file and names that file. The gate writes
+The report is the JSON report of `check`. The gate refuses a symbolic link
+at the report file or in a folder below the workspace root. This rule also
+applies to absolute paths. For an absolute path outside the workspace, the
+gate permits links in the folders. If the gate refuses a link, it writes the
+report to a temporary file and names that file. The gate writes
 `.fallow/.gitignore` with `*`, so the report does not make the work tree
 dirty.
 
@@ -105,7 +129,8 @@ dirty.
 
 Each generated script holds a checksum. `hooks install` replaces a script
 whose checksum matches. A script that someone edited stays: `install` exits 2,
-and `uninstall` keeps it. Give `--force` to replace or remove it.
+and `uninstall` keeps it. Give `--force` to replace or remove it. CRLF line
+ends are not an edit.
 
 ## The git pre-commit hook
 
@@ -113,7 +138,10 @@ and `uninstall` keeps it. Give `--force` to replace or remove it.
 (`git rev-parse --git-path hooks`), so `core.hooksPath` and worktrees work.
 With a `.husky/` folder, the hook is `.husky/pre-commit`. When `hk.pkl`,
 `lefthook.yml` or `.pre-commit-config.yaml` exists, the command writes no file
-and prints the command to add to the pre-commit step of that tool.
+and prints the command to add to the pre-commit step of that tool. When the
+workspace is in a subfolder, the printed command sets
+`CARGO_FALLOW_GATE_MANIFEST` to the path of its `Cargo.toml`. The path is
+relative to the git top level.
 
 The hook runs the same commit check as the agent gate. It blocks only on new
 findings, and an error of the tool does not block. Skip it for one commit with

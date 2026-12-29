@@ -6,9 +6,9 @@
 
 use fallow_report_protocol::exit_code::EXIT_OK;
 
-use crate::cli::Format;
+use crate::console;
 use crate::error::{CliError, ErrorCode};
-use crate::render;
+use crate::format::Format;
 
 /// The version of the shape of each trace document. A change that removes a
 /// member or changes its type increments it.
@@ -35,10 +35,10 @@ pub fn write(
     document: &impl serde::Serialize,
 ) -> Result<u8, CliError> {
     let text = match format {
-        Format::Json => crate::section::pretty(document)?,
+        Format::Json => crate::section::report_text(document)?,
         _ => human.to_owned(),
     };
-    render::write_stdout(text.trim_end()).map_err(|err| CliError::output(&err))?;
+    console::write_stdout(text.trim_end()).map_err(|err| CliError::output(&err))?;
     Ok(EXIT_OK)
 }
 

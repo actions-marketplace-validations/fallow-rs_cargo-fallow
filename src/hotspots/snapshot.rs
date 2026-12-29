@@ -10,6 +10,8 @@ use crate::diff::git;
 use crate::error::{CliError, ErrorCode};
 use crate::health::Health;
 
+const MAX_SNAPSHOT_BYTES: u64 = 1024 * 1024;
+
 /// The `kind` of a snapshot file.
 pub const KIND: &str = "health-snapshot";
 /// The version of the snapshot shape.
@@ -202,7 +204,7 @@ pub fn save(root: &Path, given: &str, now: u64, snapshot: &Snapshot) -> Result<P
         {
             fs::create_dir_all(parent).map_err(|err| failed(&path, &err))?;
         }
-        fs::write(&path, &text).map_err(|err| failed(&path, &err))?;
+        crate::fsio::write_atomic(&path, text.as_bytes()).map_err(|err| failed(&path, &err))?;
         return Ok(path);
     }
     let folder = root.join(FOLDER);
@@ -236,7 +238,7 @@ pub fn load(path: &Path) -> Result<Snapshot, CliError> {
         )
         .with_help("Give a file that `--save-snapshot` wrote.")
     };
-    let text = fs::read_to_string(path).map_err(|err| failed(&err))?;
+    let text = crate::fsio::read_bounded(path, MAX_SNAPSHOT_BYTES).map_err(|err| failed(&err))?;
     let snapshot: Snapshot = serde_json::from_str(&text).map_err(|err| failed(&err))?;
     if snapshot.kind != KIND {
         return Err(failed(&format!("the `kind` is not `{KIND}`")));
@@ -270,7 +272,9 @@ pub fn newest(root: &Path) -> Option<(Snapshot, usize)> {
     for (_, _, path) in files.iter().rev() {
         match load(path) {
             Ok(snapshot) => return Some((snapshot, count)),
-            Err(err) => crate::render::warn(&format!("{}. The trend skips the file.", err.message)),
+            Err(err) => {
+                crate::console::warn(&format!("{}. The trend skips the file.", err.message));
+            }
         }
     }
     None

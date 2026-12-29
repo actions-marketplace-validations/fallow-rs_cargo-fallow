@@ -18,6 +18,10 @@
 //!   breaking part of its version did not change: the major version from
 //!   1.0, else the minor version.
 //!
+//! A library with a file that cannot be read or parsed, in the library or in a
+//! library that it uses, gives only the findings of the manifests. The
+//! summary names it in `skipped_packages`.
+//!
 //! The command does not judge a type change behind a re-export, a trait
 //! implementation, an auto trait, the meaning of a bound or
 //! `#[non_exhaustive]`.
@@ -33,15 +37,15 @@ use clap::Args;
 use serde::Serialize;
 
 use crate::api::surface::{CrateApi, Entry, Surface};
+use crate::console::{Progress, printable};
 use crate::error::CliError;
 use crate::finding::{self as shared, Category, Draft, Impact, Location, Severity};
-use crate::gates::RustGateName as Gate;
-use crate::render::Progress;
+use crate::gates::count_gate;
+use crate::report::RustGateName as Gate;
 use crate::scope::Scope;
-use crate::section::{Section, to_value};
+use crate::section::{Checked, Facts, Section};
 use crate::structure::CommonArgs;
-use crate::structure::report::{Action, Report, count_gate, gates_text, plural, shared_actions};
-use crate::structure::sarif;
+use crate::structure::report::{Action, Report, plural, shared_actions};
 use crate::workspace;
 
 /// The rule of a removal: `removed`, `crate-removed` or `feature-removed`.
@@ -138,6 +142,12 @@ impl Change {
         matches!(self, Self::Added | Self::CrateAdded)
     }
 
+    /// True when the finding comes from the items of the source files, and not
+    /// from a manifest.
+    const fn is_from_source(self) -> bool {
+        matches!(self, Self::Added | Self::Removed | Self::Changed)
+    }
+
     const fn rule(self) -> &'static str {
         if self.is_removal() {
             REMOVAL_RULE
@@ -183,6 +193,16 @@ pub struct Finding {
     pub actions: Vec<Action>,
 }
 
+/// A library whose items the run did not compare.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+#[schemars(rename = "ApiSkippedPackage")]
+pub struct SkippedPackage {
+    /// The package name.
+    pub package: String,
+    /// The file that cannot be read or parsed, and why.
+    pub reason: String,
+}
+
 /// The summary of an `api` run.
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 #[schemars(rename = "ApiSummary")]
@@ -199,10 +219,13 @@ pub struct Summary {
     pub removed: usize,
     /// The `changed` findings.
     pub changed: usize,
+    /// The libraries whose items the run did not compare. The `crate-added`,
+    /// `crate-removed` and `feature-removed` findings of these libraries stay.
+    pub skipped_packages: Vec<SkippedPackage>,
 }
 
-/// Runs `api`.
-pub fn run(args: &ApiArgs) -> Result<Section, CliError> {
+/// Runs `api` and gives its report, with the scope for the policy pass.
+pub fn run(args: &ApiArgs) -> Result<(Scope, Checked<Report<Summary, Finding>>), CliError> {
     let progress = Progress::new(args.common.quiet);
     progress.step("Reading cargo metadata");
     let cargo_flags = args.common.cargo.flags();
@@ -210,7 +233,7 @@ pub fn run(args: &ApiArgs) -> Result<Section, CliError> {
     let head = workspace::load(args.common.manifest_path.as_deref(), &cargo_flags)?;
     let root = head.root.as_std_path();
     let merge_base = crate::structure::git::merge_base(root, &args.base)?;
-    let scope = Scope::load(&head, &args.common.scope)?;
+    let scope = Scope::load(&head, &args.common.scope, true)?;
     let mut selection = args.head_selection(&head)?;
     progress.step("Reading the tree of the merge base");
     let tree = tree::checkout(root, &merge_base)?;
@@ -222,8 +245,10 @@ pub fn run(args: &ApiArgs) -> Result<Section, CliError> {
         selection.add_base(&base);
     }
     progress.step("Reading the API of the published libraries");
-    let before = surface::surface(&base, &selection);
-    let after = surface::surface(&head, &selection);
+    let closure = surface::library_closure([&base, &head], &selection);
+    let cache = surface::Cache::default();
+    let before = surface::surface(&base, &selection, &closure, &cache);
+    let after = surface::surface(&head, &selection, &closure, &cache);
     // `-p` keeps the findings of the packages that it names: a finding
     // belongs to its package, also when the item comes from another crate.
     let manifests: BTreeMap<&String, &String> = before
@@ -238,9 +263,13 @@ pub fn run(args: &ApiArgs) -> Result<Section, CliError> {
         .map(|(name, _)| *name)
         .collect();
     let rules = scope.rules();
+    let mut skipped = unread_libraries(&before, &after);
+    skipped.retain(|name, _| kept.contains(name));
     let mut findings = compare(&before, &after);
-    findings
-        .retain(|finding| kept.contains(&finding.krate) && !rules.is_off(&[finding.change.rule()]));
+    findings.retain(|finding| {
+        let judged = !(finding.change.is_from_source() && skipped.contains_key(&finding.krate));
+        judged && kept.contains(&finding.krate) && !rules.is_off(&[finding.change.rule()])
+    });
     let summary = Summary {
         base: args.base.clone(),
         merge_base,
@@ -251,8 +280,27 @@ pub fn run(args: &ApiArgs) -> Result<Section, CliError> {
             .iter()
             .filter(|f| f.change == Change::Changed)
             .count(),
+        skipped_packages: skipped
+            .into_iter()
+            .map(|(package, reason)| SkippedPackage { package, reason })
+            .collect(),
     };
-    scope.annotate(section(summary, findings, args.fail_on_issues, &scope)?)
+    let enforced = scope.enforces(args.fail_on_issues);
+    let checked = section(summary, findings, enforced, &scope);
+    Ok((scope, checked))
+}
+
+/// The libraries that have an unread file in one of the trees, with the reason.
+/// The reason of HEAD goes before the reason of the merge base.
+fn unread_libraries(before: &Surface, after: &Surface) -> BTreeMap<String, String> {
+    let mut unread = crate::workspace::text_map(
+        &mut before
+            .unread
+            .iter()
+            .map(|(name, reason)| (name.clone(), format!("at the merge base, {reason}"))),
+    );
+    unread.extend(after.unread.clone());
+    unread
 }
 
 /// Stops a run with a flag that judges one tree: `--baseline`,
@@ -274,7 +322,7 @@ fn section(
     findings: Vec<Finding>,
     enforced: bool,
     scope: &Scope,
-) -> Result<Section, CliError> {
+) -> Checked<Report<Summary, Finding>> {
     let mut report = Report::new("api", summary, findings);
     let counted = report
         .findings
@@ -285,13 +333,24 @@ fn section(
         .gate_outcomes
         .insert(Gate::ApiRemovals, count_gate(counted, enforced));
     let findings = shared_findings(&report);
-    Ok(Section {
-        human: human(&report),
-        json: to_value(&report)?,
-        sarif: sarif_log(&findings, &report),
-        findings,
-        gates: report.gate_outcomes,
-    })
+    let facts = Facts {
+        skipped_packages: report
+            .summary
+            .skipped_packages
+            .iter()
+            .map(|entry| entry.package.clone())
+            .collect(),
+        ..Facts::new(report.kind, report.total_issues)
+    };
+    let gates = report.gate_outcomes.clone();
+    Checked {
+        report,
+        section: Section {
+            findings,
+            facts,
+            gates,
+        },
+    }
 }
 
 /// The findings between two surfaces, sorted by crate, change and path.
@@ -361,13 +420,14 @@ fn compare_crate(
     found: &mut Vec<Finding>,
 ) {
     let breaking = versions.same_breaking_part();
+    let hold_removals = has_new_or_changed_opaque_include(old, new);
     let keys: BTreeSet<&String> = old.entries.keys().chain(new.entries.keys()).collect();
     for key in keys {
         let finding = match (old.entries.get(key), new.entries.get(key)) {
             // The members of a type alias are the members of its target,
             // which the command does not follow. A member below an alias can
             // still exist, so its removal gives no finding.
-            (Some(_), None) if below_alias(key, new) => None,
+            (Some(_), None) if hold_removals || below_alias(key, new) => None,
             (Some(before), None) => {
                 let (file, line) = removal_place(key, new);
                 Some(Finding {
@@ -409,6 +469,19 @@ fn compare_crate(
             ..base_finding(name, feature, Change::FeatureRemoved, versions)
         });
     }
+}
+
+/// True when HEAD has an unresolvable `include!` call that the merge base
+/// does not have, or has more times. A library with an unchanged generated
+/// `include!` in both trees keeps reporting genuine removals.
+fn has_new_or_changed_opaque_include(old: &CrateApi, new: &CrateApi) -> bool {
+    let mut old_iter = old.opaque_includes.iter();
+    for key in &new.opaque_includes {
+        if !old_iter.by_ref().any(|prev| prev == key) {
+            return true;
+        }
+    }
+    false
 }
 
 /// True when a key around `key` is a type alias at HEAD.
@@ -546,7 +619,7 @@ fn shared_findings(report: &Report<Summary, Finding>) -> Vec<shared::Finding> {
                 severity: if finding.breaking {
                     Severity::Error
                 } else {
-                    Severity::Warning
+                    Severity::Warn
                 },
                 message,
                 location: Location::at(finding.file.clone(), finding.line, 1),
@@ -563,19 +636,20 @@ fn shared_findings(report: &Report<Summary, Finding>) -> Vec<shared::Finding> {
         .collect()
 }
 
-fn human(report: &Report<Summary, Finding>) -> String {
+/// The human body of the `api` report without its gate block.
+pub fn human_body(report: &Report<Summary, Finding>) -> String {
     let summary = &report.summary;
     let short: String = summary.merge_base.chars().take(12).collect();
     let mut text = format!(
         "cargo fallow api: {} {} against {} (merge base {short}): {} added, {} removed, {} changed\n",
         summary.crates,
         plural(summary.crates, "published library", "published libraries"),
-        summary.base,
+        printable(&summary.base),
         summary.added,
         summary.removed,
         summary.changed,
     );
-    if report.findings.is_empty() {
+    if report.findings.is_empty() && summary.skipped_packages.is_empty() {
         text.push_str("No API change\n");
     }
     let mut by_crate: BTreeMap<&str, Vec<&Finding>> = BTreeMap::new();
@@ -583,29 +657,39 @@ fn human(report: &Report<Summary, Finding>) -> String {
         by_crate.entry(&finding.krate).or_default().push(finding);
     }
     for (name, findings) in by_crate {
-        let _ = writeln!(text, "  {name}:");
+        let _ = writeln!(text, "  {}:", printable(name));
         for finding in findings {
             let detail = match (&finding.before, &finding.after) {
-                (Some(before), Some(after)) => format!(": {before} -> {after}"),
-                (Some(before), None) => format!(": {before}"),
+                (Some(before), Some(after)) => {
+                    format!(": {} -> {}", printable(before), printable(after))
+                }
+                (Some(before), None) => format!(": {}", printable(before)),
                 _ => String::new(),
             };
             let _ = writeln!(
                 text,
                 "    {} {}{detail} ({}:{})",
                 finding.change.as_str(),
-                finding.path,
-                finding.file,
+                printable(&finding.path),
+                printable(&finding.file),
                 finding.line
             );
         }
     }
-    text.push_str(&gates_text(&report.gate_outcomes));
+    for skipped in &summary.skipped_packages {
+        let _ = writeln!(
+            text,
+            "  skipped package {}: {}",
+            printable(&skipped.package),
+            printable(&skipped.reason)
+        );
+    }
     text
 }
 
-fn sarif_log(findings: &[shared::Finding], report: &Report<Summary, Finding>) -> serde_json::Value {
-    let rules = BTreeMap::from([
+/// The SARIF rule descriptions of the `api` check.
+pub fn sarif_rules() -> BTreeMap<String, String> {
+    BTreeMap::from([
         (
             REMOVAL_RULE.to_owned(),
             "A published library removed a public path, the crate or a feature.".to_owned(),
@@ -614,8 +698,7 @@ fn sarif_log(findings: &[shared::Finding], report: &Report<Summary, Finding>) ->
             CHANGE_RULE.to_owned(),
             "The header of a public item of a published library changed.".to_owned(),
         ),
-    ]);
-    sarif::log(&rules, findings, &report.gate_outcomes)
+    ])
 }
 
 #[cfg(test)]
@@ -644,6 +727,7 @@ mod tests {
         Surface {
             crates: BTreeMap::from([("c".to_owned(), api)]),
             versions: BTreeMap::from([("c".to_owned(), "1.0.0".to_owned())]),
+            ..Surface::default()
         }
     }
 

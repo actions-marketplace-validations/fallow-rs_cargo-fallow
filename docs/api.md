@@ -2,8 +2,10 @@
 
 `cargo fallow api --base <REF>` reports the public API changes of the
 published libraries of the workspace. A published library is a library whose
-`publish` is not `false`. The command compares HEAD with the merge base of HEAD
-and the ref, the same as `size --base`. `cargo fallow check` does not run it.
+`publish` is not `false`. The command compares the working tree with the merge
+base of HEAD and the ref, so changes that are not committed count. On this page,
+the version of HEAD is the version in the working tree. `cargo fallow check`
+does not run the command.
 
 The command reads the same libraries that `visibility` treats as an external
 API (see [Visibility](visibility.md)):
@@ -33,10 +35,14 @@ cargo fallow api --base origin/main --fail-on-issues
 
 ## How the command compares
 
-The command reads the full tree of the merge base with `git archive`, runs
-`cargo metadata --no-deps` on it, and builds the module graph of both
-versions. git only reads: the command changes no index, no ref and no work
-tree.
+The command uses `git archive` to read each `.rs` file and each `Cargo.toml`
+from the merge base. It runs `cargo metadata --no-deps` on that copy.
+It builds a module graph for each version. The command leaves the index,
+refs and work tree unchanged.
+
+The command uses the [same dependency rules as `check --skip deps`](check.md).
+It compares the package name and the path or version requirement.
+A compatible version can refer to a local `[patch]` or a registry package.
 
 The key of an item is each path that another crate can write:
 
@@ -74,6 +80,28 @@ A member below a key that is a type alias at HEAD gives no `removed`
 finding. The members of the alias target can still exist, and the command
 does not follow the alias.
 
+## Files that the command cannot read
+
+The command cannot compare a library when it cannot read or parse one of the
+source files. The items of that file then look removed or added. The file can
+be in the library or in a workspace library that it uses, at the merge base or
+at HEAD. This includes a module in a folder that the command cannot access.
+A file of a dev-dependency does not count, because it adds nothing to
+the public API.
+
+The command skips the `added`, `removed` and `changed` findings of such a
+library, and the gate does not count them. The `crate-added`, `crate-removed`
+and `feature-removed` findings stay, because they come from the manifests.
+`summary.skipped_packages` names each skipped library and gives the reason. The
+human output has one line for each skipped library.
+
+The command reads literal `include!("path")` files as part of the enclosing
+module. Some `include!` calls cannot be resolved, such as generated files from
+`OUT_DIR`. For those calls, the command holds `removed` findings only when the
+call is new or changed between the merge base and HEAD. A library with an
+unchanged generated `include!` in both trees keeps reporting genuine removals
+of its other items.
+
 ## The gate
 
 The `api-removals` gate counts each `removed`, `crate-removed` and
@@ -88,13 +116,14 @@ finding does not count.
 
 Each finding has `crate`, `path`, `item_kind`, `change`, `before`, `after`,
 `file`, `line`, `version_base`, `version_head`, `breaking` and `actions`. The
-summary has `base`, `merge_base`, `crates`, `added`, `removed` and `changed`.
+summary has `base`, `merge_base`, `crates`, `added`, `removed`, `changed` and
+`skipped_packages`.
 
 - `before` and `after` are the headers, or `null`. More than one header, for
   example one for each `cfg` variant, are joined with ` | `.
 - For a removal, `file` and `line` point to the nearest item around the path
-  at HEAD, or to the root file of the library. When the library is gone, they
-  point to its manifest.
+  at HEAD, or to the root file of the library. For a removed feature or a
+  removed library, they point to the manifest.
 - SARIF, CodeClimate and the annotations show the removals and the changes.
   An addition is only in the JSON report and in the counts.
 - The rules are `api-removal`, `api-change` and `api-addition`. See

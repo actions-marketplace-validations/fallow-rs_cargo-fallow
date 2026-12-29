@@ -8,7 +8,7 @@
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -17,16 +17,12 @@ use crate::mutation::guard::{Guard, KillReason, Scope};
 use crate::mutation::probe::{Row, system_probe};
 #[cfg(unix)]
 use crate::mutation::schema::{MUTANT_FD, mutant_record};
+use crate::mutation::wrapper;
 
-/// The time between two checks of a running child.
+/// The first wait between checks of a running child.
+const INITIAL_POLL_INTERVAL: Duration = Duration::from_millis(1);
+/// The longest wait between two checks of a running child.
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
-
-/// The compiler flags of each build. The first flag keeps each lint at the warning
-/// level. A switch has parentheses and can hold a comparison that the compiler can
-/// see through, so the other flags keep those warnings out of the build output.
-const BUILD_FLAGS: &str = "--cap-lints=warn -Aunused_parens -Aunused_comparisons";
-/// The flag that keeps each lint of a doctest build at the warning level.
-const CAP_LINTS: &str = "--cap-lints=warn";
 
 /// How a child process ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,109 +68,8 @@ pub fn cargo_with_flags(dir: &Path, target_dir: &Path, jobs: usize, extra: &str)
         // The output goes to files and into the report, never to a terminal.
         .env("CARGO_TERM_COLOR", "never")
         .env_remove("FALLOW_MUTANT");
-    add_compiler_flags(&mut command, target_dir, extra);
+    wrapper::add_compiler_flags(&mut command, extra);
     command
-}
-
-/// Adds compiler flags through a small wrapper of the compiler.
-///
-/// cargo takes its flags from one source only: `CARGO_ENCODED_RUSTFLAGS`, else
-/// `RUSTFLAGS`, else the `[target]` keys of the config, else `build.rustflags`. So
-/// an environment variable can replace the flags of the project, or the project can
-/// replace the flags of this tool. A wrapper does neither. The flags of the tool go
-/// first, so `--cap-lints` of cargo for a registry package stays in force. `extra`
-/// reaches only the crates of the selected package. A wrapper
-/// of the user does not run: a compile cache only adds doubt to a comparison.
-#[cfg(unix)]
-fn add_compiler_flags(command: &mut Command, target_dir: &Path, extra: &str) {
-    let rustc = target_dir.with_extension("rustc.sh");
-    let rustdoc = target_dir.with_extension("rustdoc.sh");
-    let real_rustdoc = std::env::var("RUSTDOC").unwrap_or_else(|_| "rustdoc".to_owned());
-    // A failed write gives a clear error from cargo at the first build.
-    let _ = write_wrapper(
-        &rustc,
-        &format!(
-            "rustc=\"$1\"\nshift\n\
-             if [ -n \"$CARGO_PRIMARY_PACKAGE\" ]; then\n\
-             exec \"$rustc\" {BUILD_FLAGS} {extra} \"$@\"\n\
-             fi\n\
-             exec \"$rustc\" {BUILD_FLAGS} \"$@\"\n"
-        ),
-    );
-    // A doctest build reads the lint levels of the crate too, and the switch can
-    // start a lint that the crate forbids. This cap has no other flags: the flags
-    // of a coverage build do not belong in the doctests.
-    let _ = write_wrapper(
-        &rustdoc,
-        &format!("exec '{real_rustdoc}' {CAP_LINTS} \"$@\"\n"),
-    );
-    command.env("RUSTC_WRAPPER", rustc).env("RUSTDOC", rustdoc);
-}
-
-/// The wrappers that this process wrote, with their text. cargo runs a wrapper as
-/// the compiler, so a file that exists before the run is never trusted: the first
-/// use always writes it.
-#[cfg(unix)]
-static WRITTEN: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, String>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
-
-#[cfg(unix)]
-fn write_wrapper(path: &Path, body: &str) -> io::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
-    let text = format!("#!/bin/sh\n{body}");
-    if written_text(path).as_ref() == Some(&text) {
-        return Ok(());
-    }
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)?;
-    // A new file with a random name and an exclusive create, then a rename over the
-    // old name: no other process can supply the text, and no call sees a half file.
-    let mut file = tempfile::Builder::new()
-        .prefix(".wrapper-")
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempfile_in(parent)?;
-    file.write_all(text.as_bytes())?;
-    file.persist(path).map_err(|err| err.error)?;
-    // Two writers of one path are safe: each rename puts a whole file in place.
-    written_wrappers().insert(path.to_path_buf(), text);
-    Ok(())
-}
-
-/// The set of written wrappers. A poisoned lock only means that another thread
-/// panicked, and the map stays valid.
-#[cfg(unix)]
-fn written_wrappers()
--> std::sync::MutexGuard<'static, std::collections::BTreeMap<std::path::PathBuf, String>> {
-    WRITTEN
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// The text that this process wrote to the wrapper at `path`.
-#[cfg(unix)]
-fn written_text(path: &Path) -> Option<String> {
-    written_wrappers().get(path).cloned()
-}
-
-/// A system with no `sh` has no wrapper. There `RUSTFLAGS` replaces the flags of
-/// the Cargo config, so it gets an addition. Without it, the config variable joins
-/// the flags of the Cargo config.
-#[cfg(not(unix))]
-fn add_compiler_flags(command: &mut Command, _target_dir: &Path, extra: &str) {
-    let flags = format!("{BUILD_FLAGS} {extra}");
-    let flags = flags.trim_end();
-    command.env("RUSTC_WRAPPER", "");
-    match std::env::var("RUSTFLAGS") {
-        Ok(own) => command.env("RUSTFLAGS", format!("{own} {flags}")),
-        Err(_) => command.env("CARGO_BUILD_RUSTFLAGS", flags),
-    };
-    // rustdoc reads its own flags. A doctest build also reads the lint levels of
-    // the crate, and the switch can start a lint that the crate denies.
-    match std::env::var("RUSTDOCFLAGS") {
-        Ok(own) => command.env("RUSTDOCFLAGS", format!("{own} {CAP_LINTS}")),
-        Err(_) => command.env("CARGO_BUILD_RUSTDOCFLAGS", CAP_LINTS),
-    };
 }
 
 /// Gives `command` the record of the active mutant.
@@ -247,6 +142,7 @@ pub fn run_to_files(
     let mut child = command.spawn()?;
     let watch = guard.watch(child.id(), scope);
     let deadline = Instant::now() + limit;
+    let mut poll = INITIAL_POLL_INTERVAL;
     loop {
         if let Some(status) = child.try_wait()? {
             let reason = watch.finish();
@@ -265,7 +161,8 @@ pub fn run_to_files(
             }
             return Ok(reason.map_or(Exit::TimedOut, Exit::Killed));
         }
-        thread::sleep(POLL_INTERVAL);
+        thread::sleep(poll);
+        poll = (poll * 2).min(POLL_INTERVAL);
     }
 }
 
@@ -352,10 +249,24 @@ fn parse_commands(text: &str) -> Vec<CommandRow> {
 /// The processes with a command line that starts in `folder`, through `pgrep`.
 /// `pgrep` reads less data than `ps` with the command lines. `None` when the search
 /// fails, so the caller reads the whole table.
-pub fn processes_from(folder: &Path) -> Option<Vec<u32>> {
+#[cfg(all(test, unix))]
+fn processes_from(folder: &Path) -> Option<Vec<u32>> {
+    processes_from_pattern(&folder_pattern(folder))
+}
+
+/// The processes with a command line that starts in any folder in `folders`,
+/// through one `pgrep` call. `None` when the search fails.
+pub fn processes_from_any(folders: &[PathBuf]) -> Option<Vec<u32>> {
+    if folders.is_empty() {
+        return Some(Vec::new());
+    }
+    processes_from_pattern(&folders_pattern(folders))
+}
+
+fn processes_from_pattern(pattern: &str) -> Option<Vec<u32>> {
     let output = new_command("pgrep")
         .arg("-f")
-        .arg(folder_pattern(folder))
+        .arg(pattern)
         .stdin(Stdio::null())
         .output()
         .ok()?;
@@ -372,9 +283,31 @@ pub fn processes_from(folder: &Path) -> Option<Vec<u32>> {
     }
 }
 
+/// The extended regular expression of a command line that starts in any folder
+/// in `folders`.
+fn folders_pattern(folders: &[PathBuf]) -> String {
+    if let [one] = folders {
+        return folder_pattern(one);
+    }
+    let mut pattern = String::from("^(");
+    for (index, folder) in folders.iter().enumerate() {
+        if index > 0 {
+            pattern.push('|');
+        }
+        push_escaped_folder(&mut pattern, folder);
+    }
+    pattern.push(')');
+    pattern
+}
+
 /// The extended regular expression of a command line that starts in `folder`.
 fn folder_pattern(folder: &Path) -> String {
     let mut pattern = String::from("^");
+    push_escaped_folder(&mut pattern, folder);
+    pattern
+}
+
+fn push_escaped_folder(pattern: &mut String, folder: &Path) {
     for c in folder.to_string_lossy().chars() {
         if ".[]()*+?{}|^$\\".contains(c) {
             pattern.push('\\');
@@ -382,7 +315,6 @@ fn folder_pattern(folder: &Path) -> String {
         pattern.push(c);
     }
     pattern.push('/');
-    pattern
 }
 
 /// The processes that run a program from `folder` and that no tree in `roots` holds.
@@ -460,6 +392,15 @@ mod tests {
         );
     }
 
+    #[test]
+    fn folders_pattern_joins_multiple_folders_into_one_regex() {
+        assert_eq!(folders_pattern(&[PathBuf::from("/work")]), "^/work/");
+        assert_eq!(
+            folders_pattern(&[PathBuf::from("/work"), PathBuf::from("/cache.dir")]),
+            "^(/work/|/cache\\.dir/)"
+        );
+    }
+
     /// The search finds a program that runs from the folder, and nothing in an
     /// empty folder.
     #[cfg(unix)]
@@ -533,62 +474,21 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn a_wrapper_with_new_text_replaces_the_old_text() {
-        let Ok(dir) = tempfile::tempdir() else {
-            panic!("a temporary directory");
-        };
-        let path = dir.path().join("target.rustc.sh");
-        for body in ["exec first\n", "exec second\n"] {
-            let Ok(()) = write_wrapper(&path, body) else {
-                panic!("write the wrapper");
-            };
-        }
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap_or_default(),
-            "#!/bin/sh\nexec second\n"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_wrapper_replaces_a_file_that_exists_before_the_run() {
-        use std::os::unix::fs::PermissionsExt;
-        let Ok(dir) = tempfile::tempdir() else {
-            panic!("a temporary directory");
-        };
-        let path = dir.path().join("target.rustc.sh");
-        let Ok(()) = std::fs::write(&path, "#!/bin/sh\necho planted\n") else {
-            panic!("write the planted file");
-        };
-        let Ok(()) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o777)) else {
-            panic!("set the mode");
-        };
-        let Ok(()) = write_wrapper(&path, "exec true\n") else {
-            panic!("write the wrapper");
-        };
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap_or_default(),
-            "#!/bin/sh\nexec true\n"
-        );
-        let Ok(meta) = std::fs::metadata(&path) else {
-            panic!("read the wrapper");
-        };
-        assert_eq!(meta.permissions().mode() & 0o777, 0o700);
-    }
-
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn run(script: &str, limit: Duration) -> (Exit, String) {
         let Ok(dir) = tempfile::tempdir() else {
             panic!("a temporary directory");
         };
         let (out, err) = (dir.path().join("out"), dir.path().join("err"));
-        let mut command = new_command("sh");
-        command.args(["-c", script]);
+        let mut command = new_command(if cfg!(windows) { "cmd.exe" } else { "sh" });
+        if cfg!(windows) {
+            command.args(["/d", "/s", "/c", script]);
+        } else {
+            command.args(["-c", script]);
+        }
         let guard = Guard::disabled();
         let Ok(exit) = run_to_files(command, &out, &err, limit, &guard, Scope::Build) else {
-            panic!("sh must start");
+            panic!("the shell must start");
         };
         (exit, std::fs::read_to_string(out).unwrap_or_default())
     }
@@ -634,12 +534,17 @@ mod tests {
             .is_ok_and(|output| !output.stdout.is_empty())
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn exit_code_and_output_are_returned() {
-        let (exit, out) = run("echo hello; exit 3", Duration::from_secs(60));
+        let (script, expected) = if cfg!(windows) {
+            ("echo hello&exit /b 3", "hello\r\n")
+        } else {
+            ("echo hello; exit 3", "hello\n")
+        };
+        let (exit, out) = run(script, Duration::from_secs(60));
         assert_eq!(exit, Exit::Code(Some(3)));
-        assert_eq!(out, "hello\n");
+        assert_eq!(out, expected);
     }
 
     #[cfg(unix)]

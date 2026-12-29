@@ -840,3 +840,68 @@ fn a_helper_counts_in_each_form_of_a_normal_dependency() {
         assert_eq!(findings(&dir), helper_expected(), "form: {form}");
     }
 }
+
+/// The output calls `a::go` in a crate that has its own module `a` and a
+/// dependency `a`. A macro makes the re-export in the local module, so the graph
+/// finds only the function of the crate. The local function needs the credit by name.
+#[test]
+fn a_path_in_the_output_keeps_the_fallback_credit_when_one_branch_fails() {
+    let dir = workspace();
+    let root = dir.path();
+    write(
+        root,
+        "m/src/lib.rs",
+        "use proc_macro::TokenStream;\n\
+         macro_rules! quote { ($($t:tt)*) => { stringify!($($t)*) }; }\n\
+         #[proc_macro_attribute]\n\
+         pub fn bench(_args: TokenStream, _item: TokenStream) -> TokenStream {\n    \
+         let out = quote! { fn main() { a::go(); ::a::go(); } };\n    \
+         out.parse().expect(\"valid tokens\")\n}\n",
+    );
+    write(root, "a/src/lib.rs", "pub fn go() {}\n");
+    write(
+        root,
+        "app/src/main.rs",
+        "macro_rules! platform { ($($t:tt)*) => { $($t)* } }\n\
+         mod a {\n    mod imp { pub(crate) fn go() {} pub(crate) fn unused() {} }\n    \
+         platform! { pub(crate) use imp::*; }\n}\n\
+         #[facade::bench]\nfn main() {}\n",
+    );
+    write(root, "lonely/src/lib.rs", "pub fn used() -> i32 { 5 }\n");
+    let expected = BTreeSet::from(["unnecessary-restricted-visibility a::imp::unused".to_owned()]);
+    assert_eq!(findings(&dir), expected);
+}
+
+/// The output makes `a::Config` from a base, so it needs each field of the struct. No
+/// output names `Other`.
+#[test]
+fn a_struct_base_in_the_output_uses_each_field() {
+    let dir = workspace();
+    let root = dir.path();
+    write(
+        root,
+        "m/src/lib.rs",
+        "use proc_macro::TokenStream;\n\
+         macro_rules! quote { ($($t:tt)*) => { stringify!($($t)*) }; }\n\
+         #[proc_macro_attribute]\n\
+         pub fn bench(_args: TokenStream, _item: TokenStream) -> TokenStream {\n    \
+         let out = quote! {\n        \
+         fn main() { a::show(&a::Config { level: 1, ..Default::default() }); }\n    };\n    \
+         out.parse().expect(\"valid tokens\")\n}\n",
+    );
+    write(
+        root,
+        "a/src/lib.rs",
+        "#[derive(Default)]\npub struct Config { pub level: i32, pub idle: i32 }\n\
+         pub struct Other { pub kept: i32 }\n\
+         pub fn show(config: &Config) {\n    let other = Other { kept: config.level };\n    \
+         println!(\"{}\", other.kept + config.idle);\n}\n",
+    );
+    write(root, "app/src/main.rs", "#[facade::bench]\nfn main() {}\n");
+    write(root, "lonely/src/lib.rs", "pub fn used() -> i32 { 5 }\n");
+    let expected: BTreeSet<String> = ["unnecessary-public Other", "unnecessary-public Other::kept"]
+        .iter()
+        .map(|row| (*row).to_owned())
+        .collect();
+    assert_eq!(findings(&dir), expected);
+}

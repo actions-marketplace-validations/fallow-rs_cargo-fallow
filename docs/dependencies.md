@@ -19,6 +19,15 @@ makes true, such as `any()`, adds no file. A condition that each build makes
 true, such as `all()`, acts as a plain `#[path]` attribute. A file whose condition holds only
 in a test build, such as `cfg_attr(test, path = "mock.rs")`, is test code.
 
+A `mod name;` in the tokens of a macro call that stands in the place of an
+item, such as `cfg_unix! { mod signal; }`, adds its file too. An
+`automod::dir!` call adds each file in the module folder of the call. The
+command also reads a `mod name;` in the body of a macro that the workspace
+defines. It does not expand the macro. Each macro call in the place of an item
+can thus add that file, when the file exists. For `mod $name;`, each name in the
+tokens of the call can be the name of the module. A module in a function, such
+as `#[path = "imp.rs"] mod imp;`, adds its file too.
+
 A `path` value can be a raw string, and the command resolves its escapes like
 rustc. A `path` on an inline module sets the folder of the modules in it, so
 `#[path = "imp"] mod outer { mod inner; }` loads `imp/inner.rs`. rustc on
@@ -49,13 +58,24 @@ To resolve the dependencies, the command runs `cargo metadata` with all
 features and without `--no-deps`. The resolve gives the library name and the
 `links` key of each dependency. Cargo can use the network for the resolve. To
 prevent network access, use `--offline` or `--frozen`. Each command that
-reads the workspace accepts the three flags, but only `deps`, `check`, `fix`
+analyzes the workspace accepts the three flags, but only `deps`, `check`, `fix`
 and `init` resolve the dependencies.
 
-After the run, `Cargo.lock` is the same as before the run. If Cargo created a
-lock file, the command removes it. If Cargo changed the lock file, the command
-writes back the old bytes. Because all features are on, a feature can need a
-dependency that Cargo cannot get. In that case the run fails with exit code 2.
+The graph uses the package ID that Cargo selects for each dependency.
+A registry package and a workspace member can have the same name and version.
+In that case, only the dependency on the workspace member links to its library.
+
+If Cargo creates a lock file, the command removes it. If Cargo changes
+`Cargo.lock`, the command restores the original bytes. For a regular file,
+the command first tries a rename. Only a permission error makes the command
+try to write the bytes in place.
+
+If you mount `Cargo.lock` as a separate file, use `--locked`. The file system
+can let Cargo change the file but refuse the rename. If the restore fails,
+the command exits with code 2 and the file can keep the changes from Cargo.
+
+Because all features are on, a feature can need a dependency that Cargo
+cannot get. In that case the run fails with exit code 2.
 
 | Rule | Severity | Meaning |
 | --- | --- | --- |
@@ -63,7 +83,7 @@ dependency that Cargo cannot get. In that case the run fails with exit code 2.
 | `unused-dev-dependency` | error | No test, bench, example, doc test or `cfg(test)` code uses the entry. |
 | `unused-build-dependency` | error | The build script does not use the entry. |
 | `misplaced-dependency` | error | Only tests, benches, examples or doc tests use the `[dependencies]` entry. `used_by` names them. |
-| `unused-workspace-dependency` | error | No workspace member inherits the `[workspace.dependencies]` entry, or each member entry that inherits it is unused. |
+| `unused-workspace-dependency` | error | No workspace member inherits the `[workspace.dependencies]` entry, or each member entry that inherits it has a visible removal finding. |
 | `unused-optional-dependency` | warn | No code uses the optional dependency. A feature enables it. |
 | `feature-only-dependency` | warn | No code uses the dependency, and a feature sets its features (`dep/feature`). |
 | `redundant-ignore` | warn | An ignore entry hides no finding. |
@@ -75,7 +95,8 @@ Each finding has the fields `package`, `manifest_path`, `line`, `section`,
 rename) and `actions`. `cargo fallow fix` applies each action with
 `auto_fixable: true`. Some `error` findings need a decision from a person (see
 [Fix](fix.md#fix)). Their actions have `auto_fixable: false`, and so do the
-actions of each warning.
+actions of each rule with the severity `warn` in this table. A level in
+`[workspace.metadata.fallow.rules]` does not change `auto_fixable`.
 
 The `error-severity-findings` gate counts the `error` findings only. The gate
 fails the run only when you give `--fail-on-issues`.
@@ -92,26 +113,42 @@ command counts the dependency as used, or does not report it:
   `include!(concat!(env!("OUT_DIR"), "/gen.rs"))`, can add code that the
   command cannot read. If the package has a build script, the command counts
   these dependencies as used in that target: each `name::` in the text of the
-  build script, and the runtime crate of an `X-build` or `X-codegen` build
-  dependency. If the package has no build script, the
-  command counts each dependency as used. A literal `include!` path that the
-  command cannot read or parse gets the same treatment.
-- If a file of a package does not parse, the command does not check the
+  build script, and the runtime crates of the build dependencies. An `X-build`
+  or `X-codegen` build dependency credits `X`, and known generators credit
+  extra runtime crates: `tonic-prost-build` (`tonic`, `prost`, `prost-types`),
+  `tonic-build` (`prost`, `prost-types`), `prost-build` (`prost-types`),
+  `grpc-protobuf-build` (`grpc`, `protobuf`) and `pbjson-build` (`serde`). If
+  the package has no build script, the command counts each dependency as used.
+- A literal `include!` path that the command cannot read or parse, or a call of
+  a macro with an `include!` in its definition, counts the same. The command
+  knows the macros of the workspace and `tonic::include_proto!`.
+- If a file that a package declares does not parse, the command does not check the
   dependencies of that package. The report lists the package in `skipped`.
 - The command does not report a dev-dependency that repeats a normal
   dependency. Such an entry often turns on more features for the tests.
 - If `[dev-dependencies]` has `trybuild`, `macrotest`, `ui_test` or
   `compiletest_rs`, the package gets no dev-dependency findings. These
-  harnesses build test files that no target declares.
+  harnesses build test files that no target declares. A `[dependencies]` entry
+  of such a package gets no finding when only a file in the `tests` folder names
+  it. `ui_test` builds with `[dependencies]` only, so with `ui_test` such an
+  entry also gets no finding when a test uses it.
 - If code uses a macro crate `X_derive`, `X_derives`, `X_macro`, `X_macros`,
   `X_impl`, `X_internal` or `X_attributes`, the crate `X` is in use too. The
   output of the macro names `X`, as `serde_derive` output names `serde`.
+- If code names a proc-macro crate of the workspace, or a crate that re-exports
+  its macro, each name in the `quote!` tokens of that crate counts too. The
+  output of the macro is code of the package with the call.
+- If code calls a `#[macro_export]` macro of a workspace crate that it can reach
+  through its dependencies, each name in the definition of the macro counts too.
+  Without `$crate`, such a name is a crate of the package with the call.
 - Two macro crates have a runtime crate with a different name. A use of
   `num-derive` counts as a use of `num-traits`, and a use of `serde_repr`
   counts as a use of `serde`. For a different pair, add the runtime crate to
   the `ignored` list.
 - The command reads each `cfg` branch. Thus a `[target.'cfg(..)'.dependencies]`
-  entry is in use when `#[cfg(..)]` code uses it.
+  entry is in use when `#[cfg(..)]` code uses it. A dotted key such as
+  `dependencies.beta = { workspace = true }` under `[target.'cfg(unix)']`
+  also counts as a reference to the workspace entry.
 
 Some crates are in `Cargo.toml` only to turn on a feature of another
 dependency. Such a crate looks unused. Add its name to an ignore list:
@@ -228,10 +265,10 @@ The rule judges only the features that no user outside the workspace can
 turn on: the features of a package with `publish = false`. A package that a
 registry can publish gets no finding, because users can turn on its
 features with a dependency entry or with `cargo install --features`. A
-library in `exclude-crates` of `[workspace.metadata.fallow.visibility]` gets
-no finding either. A feature with a value, for example `["dep:serde"]` or
-`["log/std"]`, turns on a dependency or a feature, so the rule does not
-report it.
+library in `exclude-crates` or `public-crates` of
+`[workspace.metadata.fallow.visibility]` gets no finding either. A feature with
+a value, for example `["dep:serde"]` or `["log/std"]`, turns on a dependency or
+a feature, so the rule does not report it.
 
 A feature gets credit when one of these names it:
 

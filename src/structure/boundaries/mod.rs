@@ -27,30 +27,32 @@ use std::path::Path;
 use std::thread;
 
 use ra_ap_parser::LexedStr;
-use ra_ap_syntax::ast::{self, AstNode, HasName};
-use ra_ap_syntax::{SyntaxKind, SyntaxNode};
+use ra_ap_syntax::ast::{self, AstNode, HasAttrs, HasName};
+use ra_ap_syntax::{NodeOrToken, SyntaxKind, SyntaxNode, T, TextSize};
+use rustc_hash::FxHashSet;
 use serde::Serialize;
 
+use crate::console::{Progress, printable, warn};
 use crate::error::{CliError, ErrorCode};
 use crate::finding::{self as shared, Category, Draft, Impact, Location, Severity};
-use crate::gates::RustGateName as Gate;
-use crate::gates::parse_edition;
-use crate::graph::{self, Graph};
+use crate::graph::Graph;
+use crate::graph::resolve::Resolver;
+use crate::macro_modules;
 use crate::modules::{ModuleDecl, TargetRoot, Walk, walk};
 use crate::parse::{Edition, with_parsed};
-use crate::render::{Progress, warn};
-use crate::rules::Level;
+use crate::report::RustGateName as Gate;
 use crate::scope::Scope;
-use crate::section::{Section, to_value};
-use crate::structure::BoundariesArgs;
-mod sources;
+use crate::section::{Checked, Facts, Section};
+use crate::workspace::parse_edition;
+pub mod sources;
 
+use crate::gates::count_gate;
+use crate::modules::matches_prefix;
 use crate::structure::config::{
-    self, CrateRule, DependencyKind, ModuleRule, SourceRule, SourceScope, matches_prefix,
+    self, CrateRule, DependencyKind, ModuleRule, SourceRule, SourceScope,
 };
-use crate::structure::report::{Action, Report, count_gate, gates_text, plural, shared_actions};
-use crate::structure::sarif;
-use crate::structure::source::is_space_or_comment;
+use crate::structure::report::{Action, Report, plural, shared_actions};
+use crate::structure::source::{self, LineIndex, is_space_or_comment};
 use crate::workspace::{self, LinkKind, Member, Workspace};
 
 /// The `deny` value that names each workspace package.
@@ -185,38 +187,36 @@ pub struct Summary {
     pub source_files: usize,
 }
 
-pub fn run(args: &BoundariesArgs) -> Result<Section, CliError> {
-    let progress = Progress::new(args.common.quiet);
-    progress.step("Reading cargo metadata");
-    let workspace = workspace::load(
-        args.common.manifest_path.as_deref(),
-        &args.common.cargo.flags(),
-    )?;
-    let scope = Scope::load(&workspace, &args.common.scope)?;
-    scope.annotate(section(
-        &workspace,
-        args.fail_on_violations,
-        &scope,
-        progress,
-    )?)
+/// The shared source readers passed into the boundary check.
+pub struct SourceReaders<'a> {
+    /// Reads source walk facts for test file discovery.
+    pub files: &'a source::Files<'a>,
+    /// Looks up pre-parsed production code for source rules.
+    pub code: &'a sources::CodeLookup<'a>,
 }
 
+/// The checked report of `boundaries`, with its walked file count when every
+/// workspace member was walked or the module graph was built.
+pub type SectionOutcome = (Checked<Report<Summary, Finding>>, Option<usize>);
+
 /// Checks the rules of the workspace. `enforced` is true when a violation
-/// fails the run. The report keeps only the findings in `scope`.
-pub fn section(
+/// fails the run. The report keeps only the findings in `scope`. `graph` gives
+/// the module graph. The check calls it only when a rule reads the graph.
+pub fn section<'g>(
     workspace: &Workspace,
     enforced: bool,
     scope: &Scope,
     progress: Progress,
-) -> Result<Section, CliError> {
+    graph: &(dyn Fn() -> &'g Graph + Sync),
+    readers: &SourceReaders<'_>,
+) -> Result<SectionOutcome, CliError> {
     let settings = settings(workspace)?;
     // The graph build runs on its own thread while the text rules read the
     // source files. The rules on the graph run after the text rules, so their
     // warnings come after the warnings of the text rules.
     let (module_graph, text) = thread::scope(|threads| {
-        let graph_thread = needs_graph(&settings)
-            .then(|| threads.spawn(|| graph::build(workspace, &graph::Production::default())));
-        let text = text_part(workspace, &settings, progress);
+        let graph_thread = needs_graph(&settings).then(|| threads.spawn(graph));
+        let text = text_part(workspace, &settings, progress, readers);
         let module_graph = graph_thread.map(|handle| {
             handle
                 .join()
@@ -225,11 +225,12 @@ pub fn section(
         (module_graph, text)
     });
     let text = text?;
+    let total_files = text.walked_files;
     let graph = module_graph.map_or_else(
         || Ok(GraphRules::default()),
-        |module_graph| graph_rules(workspace, &settings, &module_graph, progress),
+        |module_graph| graph_rules(workspace, &settings, module_graph, progress),
     );
-    finish(&settings, text, graph, enforced, scope)
+    finish(&settings, text, graph, enforced, scope).map(|checked| (checked, total_files))
 }
 
 /// The settings of the boundary rules.
@@ -245,12 +246,33 @@ pub fn needs_graph(settings: &config::Boundaries) -> bool {
     !(settings.items.is_empty() && settings.reexports.is_empty() && settings.cfg.is_empty())
 }
 
+/// True when module rules cover every member of `workspace`, so the module
+/// walk visits every workspace target.
+pub fn covers_all_members(workspace: &Workspace, settings: &config::Boundaries) -> bool {
+    !workspace.members.is_empty()
+        && workspace.members.iter().all(|member| {
+            settings
+                .modules
+                .iter()
+                .any(|rule| rule.package == member.name)
+        })
+}
+
 /// The result of the crate, source and module rules.
 #[derive(Debug)]
 pub struct TextPart {
     edges: usize,
     findings: Vec<Finding>,
     source_files: usize,
+    walked_files: Option<usize>,
+}
+
+impl TextPart {
+    /// The unique walked file count when module rules walked every workspace
+    /// member.
+    pub const fn walked_files(&self) -> Option<usize> {
+        self.walked_files
+    }
 }
 
 /// Runs the crate, source and module rules.
@@ -258,15 +280,18 @@ pub fn text_part(
     workspace: &Workspace,
     settings: &config::Boundaries,
     progress: Progress,
+    readers: &SourceReaders<'_>,
 ) -> Result<TextPart, CliError> {
     let resolver = Names::new(workspace, &settings.groups)?;
     let _phase = progress.phase("Checking the boundary rules");
     let edges = edges(workspace);
-    let (findings, source_files) = text_rules(workspace, settings, &edges, &resolver)?;
+    let (findings, source_files, walked_files) =
+        text_rules(workspace, settings, &edges, &resolver, readers)?;
     Ok(TextPart {
         edges: edges.len(),
         findings,
         source_files,
+        walked_files,
     })
 }
 
@@ -288,16 +313,29 @@ pub fn graph_rules(
 ) -> Result<GraphRules, CliError> {
     let resolver = Names::new(workspace, &settings.groups)?;
     let _phase = progress.phase("Checking the boundary rules on the module graph");
-    let resolved = items::check(
-        module_graph,
-        &settings.items,
-        &settings.reexports,
-        &resolver,
-    )?;
+    let mut graph_resolver = None;
+    let resolved = if settings.items.is_empty() && settings.reexports.is_empty() {
+        items::Outcome::default()
+    } else {
+        let graph_resolver = graph_resolver.get_or_insert_with(|| Resolver::new(module_graph));
+        items::check(
+            module_graph,
+            graph_resolver,
+            &settings.items,
+            &settings.reexports,
+            &resolver,
+        )?
+    };
     let mut findings = resolved.findings;
     cfg::check_rules(&settings.cfg)?;
     if !settings.cfg.is_empty() {
-        findings.extend(cfg::findings(workspace, module_graph, &settings.cfg));
+        let graph_resolver = graph_resolver.get_or_insert_with(|| Resolver::new(module_graph));
+        findings.extend(cfg::findings(
+            workspace,
+            module_graph,
+            graph_resolver,
+            &settings.cfg,
+        ));
     }
     Ok(GraphRules {
         findings,
@@ -314,11 +352,12 @@ pub fn finish(
     graph: Result<GraphRules, CliError>,
     enforced: bool,
     scope: &Scope,
-) -> Result<Section, CliError> {
+) -> Result<Checked<Report<Summary, Finding>>, CliError> {
     let TextPart {
         edges,
         mut findings,
         source_files,
+        ..
     } = text;
     let graph = graph?;
     findings.extend(graph.findings);
@@ -359,23 +398,15 @@ pub fn finish(
     report
         .gate_outcomes
         .insert(Gate::BoundaryViolations, count_gate(counted, enforced));
-    let mut sarif = sarif_log(&report, &findings);
-    // The structure log has one result for each finding, in the same order.
-    if let Some(results) = sarif["runs"][0]["results"].as_array_mut() {
-        for (finding, result) in report.findings.iter().zip(results) {
-            match rules.level(&level_names(finding)) {
-                Some(Level::Error) => result["level"] = "error".into(),
-                Some(Level::Warn) => result["level"] = "warning".into(),
-                _ => {}
-            }
-        }
-    }
-    Ok(Section {
-        human: human(&report),
-        json: to_value(&report)?,
-        sarif,
-        findings,
-        gates: report.gate_outcomes,
+    let facts = Facts::new(report.kind, report.total_issues);
+    let gates = report.gate_outcomes.clone();
+    Ok(Checked {
+        report,
+        section: Section {
+            findings,
+            facts,
+            gates,
+        },
     })
 }
 
@@ -386,22 +417,77 @@ fn text_rules(
     settings: &config::Boundaries,
     edges: &[Edge],
     resolver: &Names<'_>,
-) -> Result<(Vec<Finding>, usize), CliError> {
+    readers: &SourceReaders<'_>,
+) -> Result<(Vec<Finding>, usize, Option<usize>), CliError> {
     let mut findings = Vec::new();
     for rule in &settings.crates {
         findings.extend(crate_rule(workspace, edges, rule, resolver)?);
     }
-    let mut source_files = 0;
     let mut tests = None;
+    let mut prepared = Vec::with_capacity(settings.sources.len());
     for rule in &settings.sources {
-        let (found, read) = source_rule(workspace, rule, &mut tests)?;
+        prepared.push(prepare_source_rule(
+            workspace,
+            rule,
+            &mut tests,
+            readers.files,
+        )?);
+    }
+    let source_files = if prepared.is_empty() {
+        0
+    } else {
+        let (found, read) = sources::judge_files(workspace, &prepared, readers.code);
         findings.extend(found);
-        source_files += read;
-    }
+        read
+    };
+    let mut walks: BTreeMap<String, Vec<Walk<FileScan>>> = BTreeMap::new();
     for rule in &settings.modules {
-        findings.extend(module_rule(workspace, rule)?);
+        findings.extend(module_rule(workspace, rule, &mut walks)?);
     }
-    Ok((findings, source_files))
+    let walked_files = (!workspace.members.is_empty() && walks.len() == workspace.members.len())
+        .then(|| count_walked_files(workspace, &walks));
+    Ok((findings, source_files, walked_files))
+}
+
+/// Counts reachable source files across all workspace targets with the same
+/// single-walk rules as [`source::load_from`], reusing declarations already
+/// parsed during [`module_rule`].
+fn count_walked_files(
+    workspace: &Workspace,
+    walks: &BTreeMap<String, Vec<Walk<FileScan>>>,
+) -> usize {
+    let root = workspace.root.as_std_path();
+    let mut by_file: rustc_hash::FxHashMap<(&str, Edition), &FileScan> =
+        rustc_hash::FxHashMap::default();
+    for walked in walks.values().flatten() {
+        for file in &walked.files {
+            by_file
+                .entry((file.path.as_str(), file.edition))
+                .or_insert(file);
+        }
+    }
+    let roots: Vec<TargetRoot> = workspace
+        .members
+        .iter()
+        .flat_map(|member| &member.targets)
+        .map(|target| TargetRoot {
+            path: target.src_path.clone(),
+            edition: parse_edition(&target.edition),
+            test_only: target.kind.iter().any(|kind| kind == "test"),
+        })
+        .collect();
+    walk(root, &roots, |visit, skipped| {
+        let Some(file) = by_file.get(&(visit.path.as_str(), visit.edition)) else {
+            return Err("skipped".to_owned());
+        };
+        let mut modules = file.source_modules.clone();
+        for folder in &file.source_folders {
+            modules.extend(macro_modules::folder_files(root, visit, folder, skipped));
+        }
+        Ok(((), modules))
+    })
+    .files
+    .len()
 }
 
 /// The names of a finding in `[workspace.metadata.fallow.rules]`: the rule
@@ -481,13 +567,18 @@ impl<'a> Names<'a> {
                         "group `{group}` names `{name}`; a group lists package names only"
                     )));
                 }
+                if !members.contains(name.as_str()) {
+                    no_match(&format!(
+                        "group `{group}` names `{name}`, which is not a workspace package"
+                    ))?;
+                }
             }
         }
         Ok(Self { members, groups })
     }
 
-    /// The package names that `values` names. An unknown package name gives a
-    /// warning, because a rule can name a package that a later change adds.
+    /// The package names that `values` names. An unknown package name fails
+    /// the table through [`no_match`].
     fn expand(&self, rule: &str, values: &[String]) -> Result<BTreeSet<String>, CliError> {
         let mut names = BTreeSet::new();
         for value in values {
@@ -502,9 +593,9 @@ impl<'a> Names<'a> {
                 names.extend(list.iter().cloned());
             } else {
                 if !self.members.contains(value.as_str()) {
-                    warn(&format!(
+                    no_match(&format!(
                         "rule `{rule}` names `{value}`, which is not a workspace package"
-                    ));
+                    ))?;
                 }
                 names.insert(value.clone());
             }
@@ -521,6 +612,13 @@ pub(super) fn invalid(message: &str) -> CliError {
     .with_help("Correct the table in the root Cargo.toml.")
 }
 
+/// The answer to a name of a rule that matches nothing in the workspace. Such
+/// a rule cannot report, so the table is not valid. This function is the one
+/// place of that decision. To give a warning, use `warn(message); Ok(())`.
+fn no_match(message: &str) -> Result<(), CliError> {
+    Err(invalid(message))
+}
+
 /// One dependency of a workspace package on a workspace package.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Edge {
@@ -532,11 +630,6 @@ struct Edge {
 }
 
 fn edges(workspace: &Workspace) -> Vec<Edge> {
-    let members: BTreeSet<&str> = workspace
-        .members
-        .iter()
-        .map(|member| member.name.as_str())
-        .collect();
     let mut found: Vec<Edge> = workspace
         .members
         .iter()
@@ -544,7 +637,7 @@ fn edges(workspace: &Workspace) -> Vec<Edge> {
             member
                 .links
                 .iter()
-                .filter(|link| members.contains(link.package.as_str()))
+                .filter(|link| link.workspace)
                 .map(|link| Edge {
                     from: member.name.clone(),
                     to: link.package.clone(),
@@ -662,46 +755,60 @@ fn declares_dependency(line: &str, key: &str) -> bool {
     name == key && line.len() > name.len()
 }
 
-/// Runs one source rule. `tests` holds the test files of the workspace after
-/// the first rule with `scope = "production"`.
-fn source_rule(
+/// Validates one source rule and collects its target files and allow entries.
+/// `tests` holds the test files of the workspace after the first rule with
+/// `scope = "production"`.
+fn prepare_source_rule<'r>(
     workspace: &Workspace,
-    rule: &SourceRule,
+    rule: &'r SourceRule,
     tests: &mut Option<BTreeSet<String>>,
-) -> Result<(Vec<Finding>, usize), CliError> {
+    source_files: &source::Files<'_>,
+) -> Result<sources::Prepared<'r>, CliError> {
     let patterns: Vec<(String, Vec<String>)> = rule
         .deny
         .iter()
         .map(|pattern| (pattern.clone(), lex(pattern)))
         .collect();
-    if let Some((pattern, _)) = patterns.iter().find(|(_, tokens)| tokens.is_empty()) {
+    if let Some(pattern) = rule
+        .deny
+        .iter()
+        .find(|pattern| sources::is_empty_pattern(rule.matching, pattern))
+    {
         return Err(invalid(&format!(
             "rule `{}` has the empty pattern `{pattern}`",
             rule.rule
         )));
     }
     let root = workspace.root.as_std_path();
+    let pruned_targets = pruned_target_dirs(workspace);
     let mut files = BTreeSet::new();
     for path in &rule.paths {
         let trimmed = path.trim_end_matches('/');
         let absolute = root.join(trimmed);
-        if !absolute.exists() {
+        let Ok(metadata) = fs::metadata(&absolute) else {
             return Err(invalid(&format!(
                 "rule `{}` names `{path}`, which does not exist",
                 rule.rule
             )));
+        };
+        if metadata.is_file() {
+            add_rust_file(root, &absolute, &mut files);
+        } else if metadata.is_dir() {
+            rust_files_in_dir(root, &absolute, &pruned_targets, &mut files);
         }
-        rust_files(root, &absolute, &mut files);
     }
     files.retain(|path: &String| !matches_prefix(path, &rule.exclude));
     if rule.scope == SourceScope::Production {
-        let tests = tests.get_or_insert_with(|| sources::test_files(workspace));
+        let tests = tests.get_or_insert_with(|| sources::test_files(workspace, source_files));
         files.retain(|path| !tests.contains(path));
     }
     let allowed = sources::allowed(rule, &files)?;
-    Ok(sources::judge_files(
-        workspace, rule, &files, &patterns, &allowed,
-    ))
+    Ok(sources::Prepared {
+        rule,
+        files,
+        patterns,
+        allowed,
+    })
 }
 
 fn source_finding(
@@ -769,17 +876,64 @@ fn package_of(workspace: &Workspace, path: &str) -> String {
         .map_or_default(|(_, name)| name.clone())
 }
 
-/// Adds each `.rs` file at or below `path`, relative to `root`, with `/`.
-fn rust_files(root: &Path, path: &Path, found: &mut BTreeSet<String>) {
-    if path.is_file() {
-        if path.extension().is_some_and(|extension| extension == "rs")
-            && let Some(relative) = relative(root, path)
+/// Relative paths of build output `target` directories at the workspace root
+/// and each workspace package root.
+fn pruned_target_dirs(workspace: &Workspace) -> FxHashSet<String> {
+    pruned_target_dirs_for(
+        workspace
+            .members
+            .iter()
+            .map(|member| member.manifest_path.as_str()),
+    )
+}
+
+fn pruned_target_dirs_for<'a>(
+    manifest_paths: impl IntoIterator<Item = &'a str>,
+) -> FxHashSet<String> {
+    let mut dirs = FxHashSet::default();
+    dirs.insert("target".to_owned());
+    for manifest_path in manifest_paths {
+        if let Some(parent) = Path::new(manifest_path)
+            .parent()
+            .and_then(Path::to_str)
+            .filter(|dir| !dir.is_empty())
         {
-            found.insert(relative);
+            dirs.insert(format!("{parent}/target"));
         }
-        return;
     }
-    let Ok(entries) = fs::read_dir(path) else {
+    dirs
+}
+
+/// Inserts `path` into `found` when it has a `.rs` extension and lies under `root`.
+fn add_rust_file(root: &Path, path: &Path, found: &mut BTreeSet<String>) {
+    if path.extension().is_some_and(|extension| extension == "rs")
+        && let Some(relative) = relative(root, path)
+    {
+        found.insert(relative);
+    }
+}
+
+/// True when `entry_path` is `.git` or a pruned workspace or package `target` directory.
+fn should_skip_dir(
+    root: &Path,
+    entry_path: &Path,
+    name: &std::ffi::OsStr,
+    pruned_targets: &FxHashSet<String>,
+) -> bool {
+    name == ".git"
+        || (name == "target"
+            && relative(root, entry_path).is_some_and(|rel| pruned_targets.contains(&rel)))
+}
+
+/// Adds each `.rs` file below `dir`, relative to `root`, with `/`.
+/// Skips `.git` and workspace or package root `target` directories.
+fn rust_files_in_dir(
+    root: &Path,
+    dir: &Path,
+    pruned_targets: &FxHashSet<String>,
+    found: &mut BTreeSet<String>,
+) {
+    let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
@@ -787,8 +941,22 @@ fn rust_files(root: &Path, path: &Path, found: &mut BTreeSet<String>) {
             continue;
         };
         // A link can point back to a parent folder, so the walk skips links.
-        if !kind.is_symlink() {
-            rust_files(root, &entry.path(), found);
+        if kind.is_symlink() {
+            continue;
+        }
+        let entry_path = entry.path();
+        if kind.is_dir() {
+            if !should_skip_dir(root, &entry_path, &entry.file_name(), pruned_targets) {
+                rust_files_in_dir(root, &entry_path, pruned_targets, found);
+            }
+            continue;
+        }
+        #[allow(
+            clippy::filetype_is_file,
+            reason = "read only regular files; skip FIFOs, sockets, and devices"
+        )]
+        if kind.is_file() {
+            add_rust_file(root, &entry_path, found);
         }
     }
 }
@@ -813,41 +981,60 @@ fn lex(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// The tokens of a file with their offsets.
+/// The byte spans of the non-trivia tokens of a file.
 struct Lexed {
-    tokens: Vec<(String, usize)>,
+    spans: Vec<(usize, usize)>,
 }
 
 impl Lexed {
     fn new(text: &str) -> Self {
         let lexed = LexedStr::new(Edition::CURRENT, text);
-        let tokens = (0..lexed.len())
-            .filter(|&index| {
-                !is_space_or_comment(lexed.kind(index)) && lexed.kind(index) != SyntaxKind::EOF
-            })
-            .map(|index| (lexed.text(index).to_owned(), lexed.text_start(index)))
-            .collect();
-        Self { tokens }
+        let mut spans = Vec::with_capacity(lexed.len() / 2);
+        for index in 0..lexed.len() {
+            let kind = lexed.kind(index);
+            if !is_space_or_comment(kind) && kind != SyntaxKind::EOF {
+                let start = lexed.text_start(index);
+                let end = start + lexed.text(index).len();
+                spans.push((start, end));
+            }
+        }
+        Self { spans }
     }
 
     /// The offset of the first place of `wanted`.
     #[cfg(test)]
-    fn find(&self, wanted: &[String]) -> Option<usize> {
-        self.find_all(wanted).into_iter().next()
+    fn find(&self, text: &str, wanted: &[String]) -> Option<usize> {
+        self.matches(text, wanted).next()
     }
 
     /// The offset of each place of `wanted`, in order.
-    fn find_all(&self, wanted: &[String]) -> Vec<usize> {
-        self.tokens
-            .windows(wanted.len())
-            .filter(|window| {
-                window
-                    .iter()
-                    .zip(wanted)
-                    .all(|((text, _), want)| text == want)
+    fn matches<'a>(
+        &'a self,
+        text: &'a str,
+        wanted: &'a [String],
+    ) -> impl Iterator<Item = usize> + 'a {
+        let len = wanted.len();
+        let first = wanted.first().map(String::as_str);
+        let rest = wanted.get(1..).unwrap_or_default();
+        let windows = if len == 0 {
+            self.spans[..0].windows(1)
+        } else {
+            self.spans.windows(len)
+        };
+        windows
+            .filter(move |window| {
+                let Some(first) = first else {
+                    return false;
+                };
+                let (start, end) = window[0];
+                if end - start != first.len() || text.get(start..end) != Some(first) {
+                    return false;
+                }
+                window[1..].iter().zip(rest).all(|(&(s, e), want)| {
+                    e - s == want.len() && text.get(s..e) == Some(want.as_str())
+                })
             })
-            .map(|window| window[0].1)
-            .collect()
+            .map(|window| window[0].0)
     }
 }
 
@@ -873,16 +1060,45 @@ struct UsedPath {
     col: u32,
 }
 
-fn module_rule(workspace: &Workspace, rule: &ModuleRule) -> Result<Vec<Finding>, CliError> {
+/// What the module rules read from one file.
+struct FileScan {
+    path: String,
+    edition: Edition,
+    used: Vec<UsedPath>,
+    modules: Vec<ModuleFacts>,
+    /// Module-level `mod` declarations (excluding function-body modules),
+    /// matching [`source::load_from`].
+    source_modules: Vec<ModuleDecl>,
+    /// Module-level `automod::dir!` folders, matching [`source::load_from`].
+    source_folders: Vec<ModuleDecl>,
+}
+
+/// One module of a file with the names that its items declare.
+struct ModuleFacts {
+    /// The module, as `crate::a::b`.
+    path: Vec<String>,
+    /// The names of the items of the module, also of a `use` item.
+    names: BTreeSet<String>,
+    /// The names of child `mod` declarations in this module.
+    submodules: BTreeSet<String>,
+    /// True when the module can have a name that the scan does not see.
+    open: bool,
+}
+
+fn module_rule(
+    workspace: &Workspace,
+    rule: &ModuleRule,
+    walks_by_package: &mut BTreeMap<String, Vec<Walk<FileScan>>>,
+) -> Result<Vec<Finding>, CliError> {
     let Some(member) = workspace
         .members
         .iter()
         .find(|member| member.name == rule.package)
     else {
-        warn(&format!(
+        no_match(&format!(
             "rule `{}` names `{}`, which is not a workspace package",
             rule.rule, rule.package
-        ));
+        ))?;
         return Ok(Vec::new());
     };
     let paths = RulePaths {
@@ -891,27 +1107,117 @@ fn module_rule(workspace: &Workspace, rule: &ModuleRule) -> Result<Vec<Finding>,
         allow: module_paths(&rule.rule, &rule.allow)?,
     };
     let root = workspace.root.as_std_path();
+    let walks = walks_by_package
+        .entry(member.name.clone())
+        .or_insert_with(|| {
+            if member.targets.len() > 1 {
+                sources::parallel_map(&member.targets, |target| used_paths(root, target))
+            } else {
+                member
+                    .targets
+                    .iter()
+                    .map(|target| used_paths(root, target))
+                    .collect()
+            }
+        });
+    if walks.iter().all(|walked| walked.skipped.is_empty()) {
+        validate_module_rule(rule, &paths, walks)?;
+    }
     let mut found: BTreeMap<(String, u32, u32, String), Finding> = BTreeMap::new();
-    for target in &member.targets {
-        let walked = used_paths(root, target);
+    for walked in walks.iter() {
         for skipped in &walked.skipped {
             warn(&format!(
                 "the rule `{}` does not judge `{}`: {}",
                 rule.rule, skipped.path, skipped.reason
             ));
         }
-        for (path, used) in walked.files {
-            for item in used {
-                let Some(denied) = paths.denied(&item) else {
+        for file in &walked.files {
+            for item in &file.used {
+                let Some(denied) = paths.denied(item) else {
                     continue;
                 };
-                let finding = module_finding(rule, &path, &item, denied);
-                let key = (path.clone(), item.line, item.col, finding.to.clone());
+                let finding = module_finding(rule, &file.path, item, denied);
+                let key = (file.path.clone(), item.line, item.col, finding.to.clone());
                 found.entry(key).or_insert(finding);
             }
         }
     }
     Ok(found.into_values().collect())
+}
+
+/// Checks that each `from`, `deny` and `allow` path of `rule` matches a module
+/// or item of the package.
+fn validate_module_rule(
+    rule: &ModuleRule,
+    paths: &RulePaths,
+    walks: &[Walk<FileScan>],
+) -> Result<(), CliError> {
+    let modules: Vec<&ModuleFacts> = walks
+        .iter()
+        .flat_map(|walked| walked.files.iter())
+        .flat_map(|file| file.modules.iter())
+        .collect();
+    for (raw, path) in rule.from.iter().zip(&paths.from) {
+        if !matches_from_module(&modules, path) {
+            no_match(&format!(
+                "rule `{}` names `{raw}`, which the package `{}` does not have",
+                rule.rule, rule.package
+            ))?;
+        }
+    }
+    for (raw, path) in rule
+        .deny
+        .iter()
+        .zip(&paths.deny)
+        .chain(rule.allow.iter().zip(&paths.allow))
+    {
+        if !matches_module_or_item(&modules, path) {
+            no_match(&format!(
+                "rule `{}` names `{raw}`, which the package `{}` does not have",
+                rule.rule, rule.package
+            ))?;
+        }
+    }
+    Ok(())
+}
+
+/// True when `path` is a loaded module, a declared `mod` child of a loaded
+/// module, or inside an `open` module (for example from a macro call).
+fn matches_from_module(modules: &[&ModuleFacts], path: &[String]) -> bool {
+    if modules.iter().any(|facts| starts_with(&facts.path, path)) {
+        return true;
+    }
+    let Some(prefix_len) = (1..path.len())
+        .rev()
+        .find(|&len| modules.iter().any(|facts| facts.path == path[..len]))
+    else {
+        return false;
+    };
+    let prefix = &path[..prefix_len];
+    let next = &path[prefix_len];
+    modules.iter().any(|facts| {
+        facts.path == prefix
+            && (facts.open || (prefix_len + 1 == path.len() && facts.submodules.contains(next)))
+    })
+}
+
+/// True when `path` is a module in `modules`, or an item in its longest
+/// matching module prefix (or that module is `open`).
+fn matches_module_or_item(modules: &[&ModuleFacts], path: &[String]) -> bool {
+    let Some(prefix_len) = (1..=path.len())
+        .rev()
+        .find(|&len| modules.iter().any(|facts| facts.path == path[..len]))
+    else {
+        return false;
+    };
+    if prefix_len == path.len() {
+        return true;
+    }
+    let prefix = &path[..prefix_len];
+    let next = &path[prefix_len];
+    modules
+        .iter()
+        .any(|facts| facts.path == prefix && (facts.open || facts.names.contains(next)))
 }
 
 /// The module paths of one module rule.
@@ -946,13 +1252,13 @@ impl RulePaths {
 }
 
 /// The paths that the code of one target uses, for each file.
-fn used_paths(root: &Path, target: &workspace::Target) -> Walk<(String, Vec<UsedPath>)> {
+fn used_paths(root: &Path, target: &workspace::Target) -> Walk<FileScan> {
     let roots = [TargetRoot {
         path: target.src_path.clone(),
         edition: parse_edition(&target.edition),
         test_only: false,
     }];
-    walk(root, &roots, |visit| {
+    walk(root, &roots, |visit, skipped| {
         let text = fs::read_to_string(root.join(&visit.path))
             .map_err(|err| format!("cannot read the file: {err}"))?;
         let mut base = vec!["crate".to_owned()];
@@ -960,11 +1266,49 @@ fn used_paths(root: &Path, target: &workspace::Target) -> Walk<(String, Vec<Used
         with_parsed(&text, visit.edition, |file, normalized| {
             let mut scan = PathScan {
                 text: normalized,
+                lines: None,
                 used: Vec::new(),
                 decls: Vec::new(),
+                source_modules: Vec::new(),
+                calls: Vec::new(),
+                modules: vec![ModuleFacts {
+                    path: base.clone(),
+                    names: BTreeSet::new(),
+                    submodules: BTreeSet::new(),
+                    open: false,
+                }],
             };
-            scan.items(file.syntax(), &base, &mut Vec::new());
-            ((visit.path.clone(), scan.used), scan.decls)
+            scan.items(file.syntax(), &base, 0, &mut Vec::new(), true);
+            let mut source_folders = Vec::new();
+            for (call, inline, in_module_scope) in &scan.calls {
+                if *in_module_scope {
+                    let token_decls =
+                        macro_modules::token_declarations(call, inline, visit.edition);
+                    let dirs = macro_modules::folders(call, inline);
+                    scan.source_modules.extend(token_decls.iter().cloned());
+                    source_folders.extend(dirs.iter().cloned());
+                    scan.decls.extend(token_decls);
+                    for dir in &dirs {
+                        scan.decls
+                            .extend(macro_modules::folder_files(root, visit, dir, skipped));
+                    }
+                } else {
+                    scan.decls.extend(macro_modules::declarations(
+                        root, visit, call, inline, false, skipped,
+                    ));
+                }
+            }
+            (
+                FileScan {
+                    path: visit.path.clone(),
+                    edition: visit.edition,
+                    used: scan.used,
+                    modules: scan.modules,
+                    source_modules: scan.source_modules,
+                    source_folders,
+                },
+                scan.decls,
+            )
         })
         .map_err(crate::structure::source::parse_reason)
     })
@@ -998,13 +1342,17 @@ fn module_finding(rule: &ModuleRule, path: &str, item: &UsedPath, denied: &[Stri
     }
 }
 
+fn strip_raw(text: &str) -> String {
+    text.strip_prefix("r#").unwrap_or(text).to_owned()
+}
+
 fn module_paths(rule: &str, values: &[String]) -> Result<Vec<Vec<String>>, CliError> {
     values
         .iter()
         .map(|value| {
             let segments: Vec<String> = value
                 .split("::")
-                .map(|part| part.trim().to_owned())
+                .map(|part| strip_raw(part.trim()))
                 .collect();
             if segments.first().map(String::as_str) != Some("crate")
                 || segments.iter().any(String::is_empty)
@@ -1025,17 +1373,39 @@ fn starts_with(path: &[String], prefix: &[String]) -> bool {
 /// The walk of one file for the module rules.
 struct PathScan<'a> {
     text: &'a str,
+    lines: Option<LineIndex<'a>>,
     used: Vec<UsedPath>,
     decls: Vec<ModuleDecl>,
+    source_modules: Vec<ModuleDecl>,
+    /// The macro calls in the place of an item, with the inline modules around
+    /// each call and whether the call is at module scope.
+    calls: Vec<(ast::MacroCall, Vec<String>, bool)>,
+    modules: Vec<ModuleFacts>,
 }
 
 impl PathScan<'_> {
     /// Walks `node` in the module `module`. `inline` is the path of the inline
     /// modules since the file module.
-    fn items(&mut self, node: &SyntaxNode, module: &[String], inline: &mut Vec<String>) {
+    fn items(
+        &mut self,
+        node: &SyntaxNode,
+        module: &[String],
+        facts: usize,
+        inline: &mut Vec<String>,
+        in_module_scope: bool,
+    ) {
+        let is_item_container = matches!(
+            node.kind(),
+            SyntaxKind::SOURCE_FILE | SyntaxKind::ITEM_LIST | SyntaxKind::EXTERN_ITEM_LIST
+        );
+        let at_module_level = in_module_scope
+            && matches!(node.kind(), SyntaxKind::SOURCE_FILE | SyntaxKind::ITEM_LIST);
         for child in node.children() {
+            if is_item_container {
+                self.record_item(&child, facts);
+            }
             match child.kind() {
-                SyntaxKind::MODULE => self.module(&child, module, inline),
+                SyntaxKind::MODULE => self.module(&child, module, inline, at_module_level),
                 SyntaxKind::USE => {
                     if let Some(tree) =
                         ast::Use::cast(child.clone()).and_then(|item| item.use_tree())
@@ -1044,12 +1414,78 @@ impl PathScan<'_> {
                     }
                 }
                 SyntaxKind::PATH => self.path(&child, module),
-                _ => self.items(&child, module, inline),
+                SyntaxKind::MACRO_CALL => {
+                    if matches!(node.kind(), SyntaxKind::SOURCE_FILE | SyntaxKind::ITEM_LIST) {
+                        let call = ast::MacroCall::cast(child.clone());
+                        self.calls
+                            .extend(call.map(|call| (call, inline.clone(), at_module_level)));
+                    }
+                    self.items(&child, module, facts, inline, false);
+                }
+                // The path in `pub(in crate::a)` is a place, not a use.
+                SyntaxKind::VISIBILITY => {}
+                // The parser keeps the arguments of a macro call as tokens,
+                // so they hold no `PATH` node.
+                SyntaxKind::TOKEN_TREE if node.kind() == SyntaxKind::MACRO_CALL => {
+                    self.token_paths(&child, module);
+                }
+                _ => self.items(&child, module, facts, inline, false),
             }
         }
     }
 
-    fn module(&mut self, node: &SyntaxNode, module: &[String], inline: &mut Vec<String>) {
+    fn record_item(&mut self, child: &SyntaxNode, facts: usize) {
+        match child.kind() {
+            SyntaxKind::MACRO_CALL => {
+                if let Some(entry) = self.modules.get_mut(facts) {
+                    entry.open = true;
+                }
+            }
+            SyntaxKind::EXTERN_CRATE => {
+                if let Some(entry) = self.modules.get_mut(facts) {
+                    record_extern_crate(child, entry);
+                }
+            }
+            SyntaxKind::USE => {
+                if let Some(entry) = self.modules.get_mut(facts)
+                    && let Some(tree) =
+                        ast::Use::cast(child.clone()).and_then(|item| item.use_tree())
+                {
+                    record_use_tree(&tree, None, entry);
+                }
+            }
+            _ => self.record_named_item(child, facts),
+        }
+    }
+
+    fn record_named_item(&mut self, child: &SyntaxNode, facts: usize) {
+        let Some(name) = child.children().find_map(ast::Name::cast) else {
+            return;
+        };
+        let plain = crate::attrs::plain_name(&name);
+        if let Some(entry) = self.modules.get_mut(facts) {
+            entry.names.insert(plain.clone());
+            if child.kind() == SyntaxKind::MODULE {
+                entry.submodules.insert(plain.clone());
+            }
+        }
+        if child.kind() == SyntaxKind::MACRO_RULES && has_macro_export(child) {
+            self.modules.push(ModuleFacts {
+                path: vec!["crate".to_owned()],
+                names: BTreeSet::from([plain]),
+                submodules: BTreeSet::new(),
+                open: false,
+            });
+        }
+    }
+
+    fn module(
+        &mut self,
+        node: &SyntaxNode,
+        module: &[String],
+        inline: &mut Vec<String>,
+        in_module_scope: bool,
+    ) {
         let Some(item) = ast::Module::cast(node.clone()) else {
             return;
         };
@@ -1067,13 +1503,24 @@ impl PathScan<'_> {
                 cfg_off: false,
                 test_only: false,
             };
-            self.decls.extend(decl.for_module(&item));
+            let resolved = decl.for_module(&item);
+            if in_module_scope {
+                self.source_modules.extend(resolved.clone());
+            }
+            self.decls.extend(resolved);
             return;
         };
         let mut inner = module.to_vec();
         inner.push(name.clone());
+        let facts = self.modules.len();
+        self.modules.push(ModuleFacts {
+            path: inner.clone(),
+            names: BTreeSet::new(),
+            submodules: BTreeSet::new(),
+            open: false,
+        });
         inline.push(name);
-        self.items(list.syntax(), &inner, inline);
+        self.items(list.syntax(), &inner, facts, inline, in_module_scope);
         inline.pop();
     }
 
@@ -1092,14 +1539,14 @@ impl PathScan<'_> {
             path.pop();
         }
         let offset = tree.syntax().text_range().start();
-        self.push(module, &path, offset.into());
+        self.push(module, &path, offset);
     }
 
     fn path(&mut self, node: &SyntaxNode, module: &[String]) {
         let Some(path) = ast::Path::cast(node.clone()) else {
             return;
         };
-        self.push(module, &segments(&path), node.text_range().start().into());
+        self.push_path(module, &path, node.text_range().start());
         // A path can hold more paths, for example in generic arguments.
         for child in node.descendants().skip(1) {
             if child.kind() == SyntaxKind::PATH
@@ -1108,16 +1555,48 @@ impl PathScan<'_> {
                     .is_some_and(|parent| parent.kind() != SyntaxKind::PATH)
                 && let Some(inner) = ast::Path::cast(child.clone())
             {
-                self.push(module, &segments(&inner), child.text_range().start().into());
+                self.push_path(module, &inner, child.text_range().start());
             }
         }
     }
 
-    fn push(&mut self, module: &[String], path: &[String], offset: usize) {
+    fn push_path(&mut self, module: &[String], path: &ast::Path, offset: TextSize) {
+        if !starts_with_relative_root(path) {
+            return;
+        }
+        self.push(module, &segments(path), offset);
+    }
+
+    fn token_paths(&mut self, tree: &SyntaxNode, module: &[String]) {
+        let tokens: Vec<(SyntaxKind, String, TextSize)> = tree
+            .descendants_with_tokens()
+            .filter_map(NodeOrToken::into_token)
+            .filter(|token| !is_space_or_comment(token.kind()))
+            .map(|token| {
+                (
+                    token.kind(),
+                    token.text().to_owned(),
+                    token.text_range().start(),
+                )
+            })
+            .collect();
+        for (inline_mods, path, offset) in token_chains(&tokens) {
+            if inline_mods.is_empty() {
+                self.push(module, &path, offset);
+            } else {
+                let mut effective = module.to_vec();
+                effective.extend(inline_mods);
+                self.push(&effective, &path, offset);
+            }
+        }
+    }
+
+    fn push(&mut self, module: &[String], path: &[String], offset: TextSize) {
         let Some(absolute) = absolute(module, path) else {
             return;
         };
-        let (line, col) = line_col(self.text, offset);
+        let lines = self.lines.get_or_insert_with(|| LineIndex::new(self.text));
+        let (line, col) = lines.position(offset);
         self.used.push(UsedPath {
             module: module.to_vec(),
             path: absolute,
@@ -1127,13 +1606,235 @@ impl PathScan<'_> {
     }
 }
 
+/// Records the binding name of an `extern crate` item.
+fn record_extern_crate(node: &SyntaxNode, entry: &mut ModuleFacts) {
+    let Some(item) = ast::ExternCrate::cast(node.clone()) else {
+        return;
+    };
+    if let Some(rename) = item.rename() {
+        if let Some(name) = rename.name() {
+            entry.names.insert(crate::attrs::plain_name(&name));
+        }
+    } else if let Some(name_ref) = item.name_ref() {
+        entry.names.insert(strip_raw(name_ref.text()));
+    }
+}
+
+/// Records the names that `tree` binds in `entry`. `prefix_last` is the last
+/// segment of the enclosing `use` prefix, so `use a::b::{self}` binds `b`.
+fn record_use_tree(tree: &ast::UseTree, prefix_last: Option<&str>, entry: &mut ModuleFacts) {
+    let own = tree.path().map_or_default(|path| segments(&path));
+    if let Some(list) = tree.use_tree_list() {
+        let next_prefix = own.last().map(String::as_str).or(prefix_last);
+        for inner in list.use_trees() {
+            record_use_tree(&inner, next_prefix, entry);
+        }
+        return;
+    }
+    if tree.star_token().is_some() {
+        entry.open = true;
+        return;
+    }
+    if let Some(rename) = tree.rename() {
+        if let Some(name) = rename.name() {
+            entry.names.insert(crate::attrs::plain_name(&name));
+        }
+        return;
+    }
+    if let Some(name) = use_tree_binding(&own, prefix_last) {
+        entry.names.insert(name);
+    }
+}
+
+/// The name bound by a `use` leaf without a rename, resolving `self` to its
+/// enclosing segment.
+fn use_tree_binding(own: &[String], prefix_last: Option<&str>) -> Option<String> {
+    let last = own.last()?;
+    if last != "self" {
+        return Some(last.clone());
+    }
+    own.iter()
+        .rev()
+        .nth(1)
+        .cloned()
+        .or_else(|| prefix_last.map(str::to_owned))
+}
+
+/// True when `node` has a `macro_export` attribute, also inside `cfg_attr`.
+fn has_macro_export(node: &SyntaxNode) -> bool {
+    ast::AnyHasAttrs::cast(node.clone()).is_some_and(|owner| {
+        owner.attrs().any(|attr| {
+            crate::attrs::applied_bodies(&attr)
+                .iter()
+                .any(|body| body == "macro_export" || body.starts_with("macro_export("))
+        })
+    })
+}
+
+/// The `crate::`, `self::` and `super::` paths in a token stream of a macro
+/// call, with any enclosing inline `mod` names and the start offset of the
+/// first token.
+fn token_chains(
+    tokens: &[(SyntaxKind, String, TextSize)],
+) -> Vec<(Vec<String>, Vec<String>, TextSize)> {
+    let mut found = Vec::new();
+    let mut index = 0;
+    let mut brace_depth: usize = 0;
+    let mut mod_stack: Vec<(usize, String)> = Vec::new();
+    while index < tokens.len() {
+        if let Some(next) = skip_visibility_tokens(tokens, index) {
+            index = next;
+            continue;
+        }
+        if let Some((next, name)) = inline_mod_open(tokens, index) {
+            brace_depth += 1;
+            mod_stack.push((brace_depth, name));
+            index = next;
+            continue;
+        }
+        if step_brace(tokens[index].0, &mut brace_depth, &mut mod_stack) {
+            index += 1;
+            continue;
+        }
+        if !is_path_root(tokens, index) {
+            index += 1;
+            continue;
+        }
+        let (path, offset, next) = read_path_chain(tokens, index);
+        if path.len() >= 2 {
+            let inline_mods = mod_stack.iter().map(|(_, name)| name.clone()).collect();
+            found.push((inline_mods, path, offset));
+        }
+        index = next;
+    }
+    found
+}
+
+/// Updates `brace_depth` and `mod_stack` when `kind` is `{` or `}`.
+fn step_brace(
+    kind: SyntaxKind,
+    brace_depth: &mut usize,
+    mod_stack: &mut Vec<(usize, String)>,
+) -> bool {
+    match kind {
+        T!['{'] => {
+            *brace_depth += 1;
+            true
+        }
+        T!['}'] => {
+            while mod_stack.last().is_some_and(|(d, _)| *d >= *brace_depth) {
+                mod_stack.pop();
+            }
+            *brace_depth = brace_depth.saturating_sub(1);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Skips `pub(...)` visibility tokens so `pub(in crate::a)` is not read as a
+/// use.
+fn skip_visibility_tokens(tokens: &[(SyntaxKind, String, TextSize)], at: usize) -> Option<usize> {
+    if tokens.get(at)?.0 != T![pub] || tokens.get(at + 1)?.0 != T!['('] {
+        return None;
+    }
+    let mut depth: usize = 0;
+    let mut cursor = at + 1;
+    while let Some((kind, _, _)) = tokens.get(cursor) {
+        if *kind == T!['('] {
+            depth += 1;
+        } else if *kind == T![')'] {
+            depth -= 1;
+            if depth == 0 {
+                return Some(cursor + 1);
+            }
+        }
+        cursor += 1;
+    }
+    Some(cursor)
+}
+
+/// Matches `mod <ident> {` in a token stream, returning the index after `{`
+/// and the plain module name.
+fn inline_mod_open(
+    tokens: &[(SyntaxKind, String, TextSize)],
+    at: usize,
+) -> Option<(usize, String)> {
+    if tokens.get(at)?.0 != T![mod] {
+        return None;
+    }
+    let (name_kind, name_text, _) = tokens.get(at + 1)?;
+    if *name_kind != SyntaxKind::IDENT || tokens.get(at + 2)?.0 != T!['{'] {
+        return None;
+    }
+    Some((at + 3, strip_raw(name_text)))
+}
+
+/// True when `tokens[at]` is a `crate`, `self` or `super` root not preceded
+/// by a `::` separator.
+fn is_path_root(tokens: &[(SyntaxKind, String, TextSize)], at: usize) -> bool {
+    let is_root = matches!(tokens[at].0, T![crate] | T![self] | T![super]);
+    let after_sep = (at >= 1 && tokens[at - 1].0 == T![::])
+        || (at >= 2 && tokens[at - 2].0 == T![:] && tokens[at - 1].0 == T![:]);
+    is_root && !after_sep
+}
+
+/// Reads a `::`-separated path starting at `at`, returning the segments, the
+/// start offset, and the index after the path.
+fn read_path_chain(
+    tokens: &[(SyntaxKind, String, TextSize)],
+    at: usize,
+) -> (Vec<String>, TextSize, usize) {
+    let (_, ref text, offset) = tokens[at];
+    let mut path = vec![text.clone()];
+    let mut cursor = at + 1;
+    while let Some(sep) = separator_len(tokens, cursor) {
+        let Some((next_kind, next_text, _)) = tokens.get(cursor + sep) else {
+            break;
+        };
+        if !matches!(*next_kind, SyntaxKind::IDENT | T![super]) {
+            break;
+        }
+        path.push(strip_raw(next_text));
+        cursor += sep + 1;
+    }
+    (path, offset, cursor)
+}
+
+/// The number of tokens that form a `::` separator at `at`, or `None`.
+fn separator_len(tokens: &[(SyntaxKind, String, TextSize)], at: usize) -> Option<usize> {
+    if tokens.get(at).is_some_and(|(kind, _, _)| *kind == T![::]) {
+        Some(1)
+    } else if tokens.get(at).is_some_and(|(kind, _, _)| *kind == T![:])
+        && tokens
+            .get(at + 1)
+            .is_some_and(|(kind, _, _)| *kind == T![:])
+    {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+/// True when `path` starts with `crate`, `self` or `super` without a leading `::`.
+fn starts_with_relative_root(path: &ast::Path) -> bool {
+    let Some(first) = path.segments().next() else {
+        return false;
+    };
+    first.coloncolon_token().is_none()
+        && (first.crate_token().is_some()
+            || first.self_token().is_some()
+            || first.super_token().is_some())
+}
+
 fn segments(path: &ast::Path) -> Vec<String> {
     path.segments()
         .map(|segment| {
-            segment.name_ref().map_or_else(
+            let text = segment.name_ref().map_or_else(
                 || segment.syntax().text().to_string(),
                 |name| name.text().to_string(),
-            )
+            );
+            strip_raw(&text)
         })
         .collect()
 }
@@ -1167,7 +1868,8 @@ fn absolute(module: &[String], path: &[String]) -> Option<Vec<String>> {
     }
 }
 
-fn human(report: &Report<Summary, Finding>) -> String {
+/// The human body of the `boundaries` report without its gate block.
+pub fn human_body(report: &Report<Summary, Finding>) -> String {
     let summary = &report.summary;
     let rules = summary.crate_rules
         + summary.source_rules
@@ -1192,7 +1894,10 @@ fn human(report: &Report<Summary, Finding>) -> String {
         let _ = writeln!(
             text,
             "  {}: {} ({}:{})",
-            finding.rule, finding.message, finding.path, finding.line
+            printable(&finding.rule),
+            printable(&finding.message),
+            printable(&finding.path),
+            finding.line
         );
     }
     if summary.unresolved > 0 {
@@ -1203,11 +1908,11 @@ fn human(report: &Report<Summary, Finding>) -> String {
             plural(summary.unresolved, "use", "uses")
         );
     }
-    text.push_str(&gates_text(&report.gate_outcomes));
     text
 }
 
-fn sarif_log(report: &Report<Summary, Finding>, findings: &[shared::Finding]) -> serde_json::Value {
+/// The SARIF rule descriptions of the `boundaries` report.
+pub fn sarif_rules(report: &Report<Summary, Finding>) -> BTreeMap<String, String> {
     // A source rule can give `source-pattern` and `allow-entry` findings. The
     // rule text comes from a `source-pattern` finding when the rule has one,
     // so it does not depend on the order of the findings.
@@ -1235,7 +1940,7 @@ fn sarif_log(report: &Report<Summary, Finding>, findings: &[shared::Finding]) ->
             rules.insert(finding.rule.clone(), text.to_owned());
         }
     }
-    sarif::log(&rules, findings, &report.gate_outcomes)
+    rules
 }
 
 #[cfg(test)]

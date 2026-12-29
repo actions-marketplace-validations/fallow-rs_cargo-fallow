@@ -16,15 +16,16 @@ use std::path::{Path, PathBuf};
 use clap::{Args, ValueEnum};
 use fallow_report_protocol::exit_code::EXIT_OK;
 use serde::Serialize;
-use serde_json::Value;
 use toml_edit::{DocumentMut, Item, Table, value};
 
-use crate::cli::Format;
+use crate::console::{self, Progress, printable, printable_lines};
 use crate::error::{CliError, ErrorCode};
-use crate::render::{self, Progress};
+use crate::format::Format;
 use crate::report::TOOL_VERSION;
-use crate::section::pretty;
-use crate::workspace;
+use crate::runner::spec::RunSpec;
+use crate::runner::{self, CheckName};
+use crate::scope::ScopeArgs;
+use crate::section::report_text;
 
 /// The name of the baseline file in the workspace root.
 pub const BASELINE_FILE: &str = "fallow-baseline.json";
@@ -47,7 +48,7 @@ pub struct InitArgs {
     #[arg(long, value_name = "PATH")]
     manifest_path: Option<PathBuf>,
     /// The output format: `human` or `json`.
-    #[arg(long, default_value = "human", value_parser = crate::cli::human_or_json())]
+    #[arg(long, default_value = "human", value_parser = crate::format::human_or_json())]
     format: Format,
     /// Hide the progress lines on stderr. Warnings stay, and the report on stdout does not change.
     #[arg(long)]
@@ -64,7 +65,7 @@ pub struct InitArgs {
     #[arg(long, conflicts_with_all = ["write", "ci"])]
     agents: bool,
     #[command(flatten)]
-    cargo: crate::cli::CargoArgs,
+    cargo: crate::workspace::CargoArgs,
 }
 
 impl InitArgs {
@@ -112,41 +113,48 @@ pub fn run(args: &InitArgs) -> Result<u8, CliError> {
         ));
     }
     if args.ci == Some(Ci::Github) {
-        render::write_stdout(github_workflow().trim_end()).map_err(|err| CliError::output(&err))?;
+        console::write_stdout(github_workflow().trim_end())
+            .map_err(|err| CliError::output(&err))?;
         return Ok(EXIT_OK);
     }
-    let workspace = workspace::load(args.manifest_path.as_deref(), &args.cargo.flags())?;
-    let root = workspace.root.as_std_path();
     let progress = Progress::new(args.quiet);
     progress.step("Running each static check");
-    let probe = temp_file()?;
-    let first = run_check(args, probe.path())?;
-    let json = serde_json::to_value(&first)
-        .map_err(|err| CliError::output(&std::io::Error::other(err)))?;
-    let limits = limits(&json);
+    let scratch = temp_dir()?;
+    let probe = scratch.path().join("probe.json");
+    let first = run_check(args, &probe, runner::spec::Limits::default())?;
+    let root = first.workspace.root.as_std_path();
+    let limits = limits(&first);
     let merged = merge(root, &limits)?;
     let tables = fallow_tables(&merged.doc);
     let mut findings = None;
     let mut written = false;
-    let baseline = configured_baseline(&merged.doc)?;
+    let baseline = configured_baseline(&merged.doc);
+    let path = crate::scope::resolve_baseline_key(root, &baseline)?;
     if args.write {
-        written = merged.write(root)?;
-        let path = root.join(&baseline);
         if fs::symlink_metadata(&path).is_ok() {
-            render::warn(&format!(
+            console::warn(&format!(
                 "kept the baseline `{baseline}` that exists. Run `cargo fallow check \
                  --save-baseline {baseline}` to save the current findings."
             ));
         } else {
-            // The baseline comes from a run with the new limits, so it holds
-            // no entry that the new limits make stale.
+            // Apply the new limits in memory. A failed baseline must not
+            // leave a manifest that requires a missing file.
             progress.step("Saving the findings with the new limits");
-            let saved = temp_file()?;
-            run_check(args, saved.path())?;
-            findings = Some(baseline_entries(saved.path())?);
-            write_baseline(&path, saved.path())?;
-            written = true;
+            let saved = scratch.path().join("saved.json");
+            run_check(args, &saved, merged.new_limits)?;
+            let text = crate::fsio::read_bounded(&saved, crate::baseline::MAX_BASELINE_BYTES)
+                .map_err(|err| {
+                    CliError::new(
+                        ErrorCode::OutputFailed,
+                        format!("cannot read the saved baseline: {err}"),
+                    )
+                })?;
+            findings = Some(baseline_entries(&text)?);
+            // The folder can change while the checks run.
+            let path = crate::scope::resolve_baseline_key(root, &baseline)?;
+            write_baseline(&path, text.as_bytes())?;
         }
+        written = merged.write(root)? || findings.is_some();
     }
     let report = InitReport {
         kind: "init",
@@ -157,32 +165,41 @@ pub fn run(args: &InitArgs) -> Result<u8, CliError> {
         written,
     };
     let text = match args.format {
-        Format::Json => pretty(&report)?,
+        Format::Json => report_text(&report)?,
         _ => human(&report, args.write),
     };
-    render::write_stdout(text.trim_end()).map_err(|err| CliError::output(&err))?;
+    console::write_stdout(text.trim_end()).map_err(|err| CliError::output(&err))?;
     Ok(EXIT_OK)
 }
 
-/// The limits at the current maximum of the `check` report, never under the
-/// defaults.
-fn limits(report: &Value) -> Limits {
-    let sections = &report["sections"];
-    let max_of = |key: &str| {
-        sections["complexity"]["findings"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|finding| finding[key].as_u64())
-            .max()
-            .and_then(|max| u32::try_from(max).ok())
+/// The limits at the current maximum of the run, never under the defaults.
+fn limits(report: &runner::Report) -> Limits {
+    let (cyclomatic, cognitive) = match report
+        .facts(CheckName::Complexity)
+        .map(|facts| &facts.detail)
+    {
+        Some(crate::section::Detail::Complexity {
+            worst_cyclomatic,
+            worst_cognitive,
+            ..
+        }) => (*worst_cyclomatic, *worst_cognitive),
+        _ => (None, None),
     };
-    let percentage = sections["dupes"]["summary"]["stats"]["duplication_percentage"]
-        .as_f64()
-        .unwrap_or(0.0);
+    let percentage = match report.facts(CheckName::Dupes).map(|facts| &facts.detail) {
+        Some(crate::section::Detail::Dupes {
+            duplication_percentage,
+        }) => *duplication_percentage,
+        _ => 0.0,
+    };
+    limits_of(cyclomatic, cognitive, percentage)
+}
+
+/// The limits for the worst complexity counts and the duplication percentage,
+/// never under the defaults.
+fn limits_of(cyclomatic: Option<u32>, cognitive: Option<u32>, percentage: f64) -> Limits {
     Limits {
-        max_cyclomatic: max_of("cyclomatic").unwrap_or(0).max(DEFAULT_CYCLOMATIC),
-        max_cognitive: max_of("cognitive").unwrap_or(0).max(DEFAULT_COGNITIVE),
+        max_cyclomatic: cyclomatic.unwrap_or(0).max(DEFAULT_CYCLOMATIC),
+        max_cognitive: cognitive.unwrap_or(0).max(DEFAULT_COGNITIVE),
         // One decimal up, so the current percentage passes.
         threshold: (percentage * 10.0).ceil() / 10.0,
     }
@@ -210,40 +227,38 @@ fn fallow_tables(doc: &DocumentMut) -> String {
     text
 }
 
-/// A new temporary file.
-fn temp_file() -> Result<tempfile::NamedTempFile, CliError> {
-    tempfile::NamedTempFile::new().map_err(|err| {
+/// A temporary directory for scratch baseline files.
+///
+/// `check --save-baseline` replaces the target path with a rename, which fails
+/// with `Access is denied` on Windows when an open `NamedTempFile` handle holds
+/// the target path.
+fn temp_dir() -> Result<tempfile::TempDir, CliError> {
+    tempfile::tempdir().map_err(|err| {
         CliError::new(
             ErrorCode::OutputFailed,
-            format!("cannot make a file: {err}"),
+            format!("cannot make a temporary directory: {err}"),
         )
     })
 }
 
-/// Runs `check` with no gate and saves its findings to `save_to`. The
-/// `--save-baseline` flag also keeps the run from reading a configured
-/// baseline.
+/// Runs each check with no gate and saves the findings to `save_to`, as a
+/// baseline of `check`. The `--save-baseline` flag also keeps the run from
+/// reading a configured baseline.
 fn run_check(
     args: &InitArgs,
     save_to: &Path,
-) -> Result<crate::check::report::CheckReport, CliError> {
-    crate::check::execute(&crate::check::Options {
+    limits: runner::spec::Limits,
+) -> Result<runner::Report, CliError> {
+    runner::run(&RunSpec {
+        limits,
         manifest_path: args.manifest_path.clone(),
-        format: Format::Json,
-        quiet: true,
-        only: Vec::new(),
-        skip: Vec::new(),
-        fail_on_issues: false,
-        fail_on_parse_error: false,
-        base: None,
-        staged: false,
-        health: crate::hotspots::HealthArgs::default(),
-        coverage: crate::structure::crap::CoverageArgs::default(),
         cargo_flags: args.cargo.flags(),
-        scope: crate::scope::ScopeArgs {
+        quiet: true,
+        scope: ScopeArgs {
             save_baseline: Some(save_to.to_path_buf()),
-            ..crate::scope::ScopeArgs::default()
+            ..ScopeArgs::default()
         },
+        ..RunSpec::new("check", CheckName::ALL.to_vec())
     })
 }
 
@@ -253,6 +268,9 @@ struct Merged {
     before: String,
     /// The manifest after the edit.
     doc: DocumentMut,
+    /// Only new complexity limits change the findings. The duplication
+    /// threshold affects only the gate.
+    new_limits: runner::spec::Limits,
 }
 
 impl Merged {
@@ -264,7 +282,8 @@ impl Merged {
             return Ok(false);
         }
         let manifest = root.join("Cargo.toml");
-        fs::write(&manifest, new).map_err(|err| failed(&manifest, &err))?;
+        crate::fsio::write_atomic(&manifest, new.as_bytes())
+            .map_err(|err| failed(&manifest, &err))?;
         Ok(true)
     }
 }
@@ -283,54 +302,50 @@ fn merge(root: &Path, limits: &Limits) -> Result<Merged, CliError> {
     let fallow = table(&mut doc, &["workspace", "metadata", "fallow"])?;
     keep_or_set(fallow, "baseline", value(BASELINE_FILE));
     let complexity = table(&mut doc, &["workspace", "metadata", "fallow", "complexity"])?;
-    keep_or_set(
-        complexity,
-        "max-cyclomatic",
-        value(i64::from(limits.max_cyclomatic)),
-    );
-    keep_or_set(
-        complexity,
-        "max-cognitive",
-        value(i64::from(limits.max_cognitive)),
-    );
+    let mut add_limit = |key: &str, limit: u32| {
+        keep_or_set(complexity, key, value(i64::from(limit))).then_some(limit)
+    };
+    let new_limits = runner::spec::Limits {
+        max_cyclomatic: add_limit("max-cyclomatic", limits.max_cyclomatic),
+        max_cognitive: add_limit("max-cognitive", limits.max_cognitive),
+    };
     let dupes = table(&mut doc, &["workspace", "metadata", "fallow", "dupes"])?;
     keep_or_set(dupes, "threshold", value(limits.threshold));
-    Ok(Merged { before, doc })
+    Ok(Merged {
+        before,
+        doc,
+        new_limits,
+    })
 }
 
-/// The number of entries in the baseline file at `path`. A clone group has
+/// The number of entries in the baseline. A clone group has
 /// one entry, so the number can be lower than the number of findings.
-fn baseline_entries(path: &Path) -> Result<usize, CliError> {
-    let text = fs::read_to_string(path).map_err(|err| failed(path, &err))?;
+fn baseline_entries(text: &str) -> Result<usize, CliError> {
     let file: crate::baseline::File =
-        serde_json::from_str(&text).map_err(|err| CliError::output(&std::io::Error::other(err)))?;
+        serde_json::from_str(text).map_err(|err| CliError::output(&std::io::Error::other(err)))?;
     Ok(file.findings.len())
 }
 
 /// The `baseline` key of the root manifest after the edit.
-fn configured_baseline(doc: &DocumentMut) -> Result<String, CliError> {
-    let path = doc
-        .get("workspace")
+fn configured_baseline(doc: &DocumentMut) -> String {
+    doc.get("workspace")
         .and_then(|item| item.get("metadata"))
         .and_then(|item| item.get("fallow"))
         .and_then(|item| item.get("baseline"))
         .and_then(Item::as_str)
         .unwrap_or(BASELINE_FILE)
-        .to_owned();
-    crate::scope::check_baseline_key(&path)?;
-    Ok(path)
+        .to_owned()
 }
 
 /// Writes the saved findings to a new baseline file. `create_new` does not
 /// follow a link at the path.
-fn write_baseline(path: &Path, saved: &Path) -> Result<(), CliError> {
-    let bytes = fs::read(saved).map_err(|err| failed(saved, &err))?;
+fn write_baseline(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(path)
         .map_err(|err| failed(path, &err))?;
-    std::io::Write::write_all(&mut file, &bytes).map_err(|err| failed(path, &err))
+    std::io::Write::write_all(&mut file, bytes).map_err(|err| failed(path, &err))
 }
 
 /// The table at `path`, made when it is missing. The parent tables stay
@@ -357,11 +372,13 @@ fn table<'a>(doc: &'a mut DocumentMut, path: &[&str]) -> Result<&'a mut Table, C
     Ok(current)
 }
 
-/// Sets a key that the table does not have.
-fn keep_or_set(table: &mut Table, key: &str, item: Item) {
-    if !table.contains_key(key) {
-        table.insert(key, item);
+/// Returns true if the table needed a new key.
+fn keep_or_set(table: &mut Table, key: &str, item: Item) -> bool {
+    if table.contains_key(key) {
+        return false;
     }
+    table.insert(key, item);
+    true
 }
 
 fn failed(path: &Path, err: &std::io::Error) -> CliError {
@@ -386,22 +403,29 @@ fn human(report: &InitReport, write: bool) -> String {
             "# The tables after `cargo fallow init --write`. A key that Cargo.toml has keeps its value."
         );
     }
-    text.push_str(&report.tables);
-    let baseline = &report.baseline;
+    text.push_str(&printable_lines(&report.tables));
+    let baseline = printable(&report.baseline);
     let _ = match (write, report.baseline_findings) {
         (_, Some(findings)) => writeln!(
             text,
             "\n# The baseline `{baseline}` holds {findings} entries for the current findings, so the\n\
-             # first `cargo fallow check --fail-on-issues` passes. A new finding fails it."
+             # first `cargo fallow check --fail-on-issues` passes. A new finding fails it.\n\
+             # For pull requests or local branches, run one changed-scope pass:\n\
+             #   cargo fallow check --changed-since origin/main --fail-on-issues"
         ),
         (true, None) => writeln!(
             text,
-            "\n# The baseline `{baseline}` exists, so the command kept it as it was."
+            "\n# The baseline `{baseline}` exists, so the command kept it as it was.\n\
+             # Run one single-pass gate on the workspace or only on changed files:\n\
+             #   cargo fallow check --fail-on-issues\n\
+             #   cargo fallow check --changed-since origin/main --fail-on-issues"
         ),
         (false, None) => writeln!(
             text,
             "\n# `cargo fallow init --write` also saves the current findings to `{baseline}`,\n\
-             # so the first `cargo fallow check --fail-on-issues` passes. A new finding fails it."
+             # so the first `cargo fallow check --fail-on-issues` passes. A new finding fails it.\n\
+             # For pull requests or local branches, run one changed-scope pass:\n\
+             #   cargo fallow check --changed-since origin/main --fail-on-issues"
         ),
     };
     text
@@ -430,6 +454,7 @@ jobs:
       - uses: fallow-rs/cargo-fallow@v0
         with:
           command: check
+          auto-changed-since: 'true'
 "
     .to_owned()
 }
@@ -467,16 +492,10 @@ mod tests {
 
     #[test]
     fn limits_take_the_maximum_and_keep_the_defaults() {
-        let report = serde_json::json!({
-            "sections": {
-                "complexity": { "findings": [{ "cyclomatic": 31, "cognitive": 9 }] },
-                "size": { "summary": { "large_files": [{ "lines": 2400 }] } },
-                "dupes": { "summary": { "stats": { "duplication_percentage": 3.42 } } },
-            }
-        });
-        assert_eq!(limits(&report), LIMITS);
-        let empty = limits(&serde_json::json!({}));
+        assert_eq!(limits_of(Some(31), Some(9), 3.42), LIMITS);
+        let empty = limits_of(None, None, 0.0);
         assert_eq!(empty.max_cyclomatic, DEFAULT_CYCLOMATIC);
+        assert_eq!(empty.max_cognitive, DEFAULT_COGNITIVE);
         assert!(empty.threshold.abs() < f64::EPSILON);
     }
 
@@ -485,6 +504,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("a temporary directory");
         let manifest = "[workspace]\nmembers = []\n\n[workspace.metadata.fallow.complexity]\nmax-cyclomatic = 50 # kept\n";
         fs::write(dir.path().join("Cargo.toml"), manifest).expect("write the manifest");
+        let limits = merge(dir.path(), &LIMITS).expect("merge").new_limits;
+        assert_eq!(limits.max_cyclomatic, None);
+        assert_eq!(limits.max_cognitive, Some(LIMITS.max_cognitive));
         let write = || {
             merge(dir.path(), &LIMITS)
                 .and_then(|merged| merged.write(dir.path()))
@@ -499,7 +521,7 @@ mod tests {
         let second = fs::read_to_string(dir.path().join("Cargo.toml")).expect("read the manifest");
         assert_eq!(first, second);
         assert_eq!(
-            configured_baseline(&merge(dir.path(), &LIMITS).expect("a merge").doc).expect("a key"),
+            configured_baseline(&merge(dir.path(), &LIMITS).expect("a merge").doc),
             BASELINE_FILE
         );
     }
@@ -508,12 +530,10 @@ mod tests {
     #[test]
     fn a_link_at_the_baseline_path_is_not_followed() {
         let dir = tempfile::tempdir().expect("a temporary directory");
-        let saved = dir.path().join("saved.json");
-        fs::write(&saved, "{}").expect("write a baseline");
         let target = dir.path().join("elsewhere.txt");
         let link = dir.path().join(BASELINE_FILE);
         std::os::unix::fs::symlink(&target, &link).expect("make a link");
-        assert!(write_baseline(&link, &saved).is_err());
+        assert!(write_baseline(&link, b"{}").is_err());
         assert!(!target.exists(), "the write followed the link");
     }
 }

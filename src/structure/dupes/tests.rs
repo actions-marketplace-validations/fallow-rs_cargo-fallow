@@ -178,17 +178,39 @@ fn skip_local_drops_a_group_in_one_folder() {
 
 #[test]
 fn merged_ranges_join_overlaps_and_touching_lines_only_on_request() {
-    let mut ranges = Vec::new();
-    insert_merged(&mut ranges, 1, 3, false);
-    insert_merged(&mut ranges, 4, 6, false);
-    assert_eq!(ranges, vec![(1, 3), (4, 6)]);
-    insert_merged(&mut ranges, 2, 5, false);
-    assert_eq!(ranges, vec![(1, 6)]);
-    let mut lines = vec![(1, 3)];
-    insert_merged(&mut lines, 4, 6, true);
-    assert_eq!(lines, vec![(1, 6)]);
-    assert!(contains(&lines, 2, 6));
-    assert!(!contains(&lines, 2, 7));
+    let mut ranges = RangeSet::default();
+    ranges.insert(1, 3, false);
+    ranges.insert(4, 6, false);
+    assert_eq!(
+        ranges
+            .ranges
+            .iter()
+            .map(|(&a, &b)| (a, b))
+            .collect::<Vec<_>>(),
+        vec![(1, 3), (4, 6)]
+    );
+    ranges.insert(2, 5, false);
+    assert_eq!(
+        ranges
+            .ranges
+            .iter()
+            .map(|(&a, &b)| (a, b))
+            .collect::<Vec<_>>(),
+        vec![(1, 6)]
+    );
+    let mut lines = RangeSet::default();
+    lines.insert(1, 3, true);
+    lines.insert(4, 6, true);
+    assert_eq!(
+        lines
+            .ranges
+            .iter()
+            .map(|(&a, &b)| (a, b))
+            .collect::<Vec<_>>(),
+        vec![(1, 6)]
+    );
+    assert!(lines.contains(2, 6));
+    assert!(!lines.contains(2, 7));
 }
 
 /// A data table: one long run of the same two tokens, `1` and `,`.
@@ -298,4 +320,315 @@ fn columns_on_a_long_line_cost_no_rescan_of_the_line() {
     let wide = "é, 1";
     let index = LineIndex::new(wide);
     assert_eq!(index.position(ra_ap_syntax::TextSize::from(4)), (1, 4));
+}
+
+#[test]
+fn adjacent_identical_functions_before_another_pub_fn_form_one_group() {
+    let pub_body = |name: &str| format!("pub {}", body(name, 2));
+    let two_source = format!(
+        "{}\n{}\npub fn tail(x: u32) -> u32 {{\n    x + 1\n}}\n",
+        pub_body("first"),
+        pub_body("second")
+    );
+    let three_source = format!(
+        "{}\n{}\n{}\npub fn tail(x: u32) -> u32 {{\n    x + 1\n}}\n",
+        pub_body("first"),
+        pub_body("second"),
+        pub_body("third")
+    );
+    for mode in [Mode::Strict, Mode::Mild, Mode::Weak, Mode::Semantic] {
+        let settings = Duplication {
+            mode,
+            ..Duplication::default()
+        };
+        for (source, copies) in [(&two_source, 2), (&three_source, 3)] {
+            let found = run(&[file("x.rs", source, mode)], &settings);
+            assert_eq!(found.groups.len(), 1, "mode {mode:?}: {:?}", found.groups);
+            assert_eq!(
+                found.groups[0].instances.len(),
+                copies,
+                "mode {mode:?}: {:?}",
+                found.groups
+            );
+        }
+    }
+}
+
+#[test]
+fn adjacent_else_if_branches_form_one_group() {
+    let branch = "\
+        let mut total = 0;
+        for item in items {
+            if *item > limit {
+                total += item * 2;
+            } else {
+                total -= 1;
+            }
+        }
+        total += limit * 3 - items.len() as u32;";
+    let source = format!(
+        "pub fn chain(items: &[u32], limit: u32, kind: u8) -> u32 {{\n    if kind == 1 {{\n{branch}\n    }} else if kind == 2 {{\n{branch}\n    }} else if kind == 3 {{\n        limit\n    }} else {{\n        0\n    }}\n}}\n"
+    );
+    let settings = Duplication {
+        min_tokens: 30,
+        ..Duplication::default()
+    };
+    let found = run(&[file("x.rs", &source, settings.mode)], &settings);
+    assert_eq!(found.groups.len(), 1, "{:?}", found.groups);
+    assert_eq!(found.groups[0].instances.len(), 2, "{:?}", found.groups);
+}
+
+#[test]
+fn two_instances_starting_on_one_line_keep_distinct_finding_ids() {
+    let group = CloneGroup {
+        fingerprint: "dup:01234567".to_owned(),
+        instances: vec![
+            Instance {
+                file: "src/lib.rs".to_owned(),
+                start_line: 10,
+                end_line: 10,
+                start_col: 1,
+                end_col: 20,
+            },
+            Instance {
+                file: "src/lib.rs".to_owned(),
+                start_line: 10,
+                end_line: 15,
+                start_col: 22,
+                end_col: 2,
+            },
+        ],
+        token_count: 30,
+        line_count: 6,
+        actions: Vec::new(),
+    };
+    let summary = Summary {
+        mode: "mild",
+        min_tokens: 30,
+        min_lines: 5,
+        production: false,
+        stats: Stats::default(),
+        generated_files: 0,
+        clone_families: Vec::new(),
+        skipped_files: Vec::new(),
+    };
+    let report = Report::new("dupes", summary, vec![group]);
+    let findings = shared_findings(&report);
+    assert_eq!(findings.len(), 2);
+    assert_ne!(findings[0].id, findings[1].id);
+}
+
+#[test]
+fn a_third_loop_does_not_hide_two_equal_loops() {
+    let copy = "\
+    for item in a.iter().zip(b) {
+        if *item.0 > limit {
+            total += item.0 * 3 + item.1;
+        } else if *item.1 > limit {
+            total += item.1 * 5 + item.0;
+        } else {
+            total += 1;
+        }
+    }
+";
+    let source = format!(
+        "pub fn sums(a: &[u32], b: &[u32], limit: u32) -> u32 {{\n    let mut total = 0;\n{copy}{copy}    for other in b {{\n        total += other;\n    }}\n    total\n}}\n"
+    );
+    let settings = Duplication::default();
+    let found = run(&[file("x.rs", &source, settings.mode)], &settings);
+    assert_eq!(found.groups.len(), 1, "{:?}", found.groups);
+    let lines: Vec<(u32, u32)> = found.groups[0]
+        .instances
+        .iter()
+        .map(|instance| (instance.start_line, instance.end_line))
+        .collect();
+    assert_eq!(lines, vec![(3, 11), (12, 20)]);
+}
+
+/// The raw groups of one file: the length and the first token of each place.
+/// `text` ends with a unique value, as each file in the sequence does.
+fn raw(text: &[u32], max_places: usize) -> Vec<(usize, Vec<usize>)> {
+    raw_in_files(text, &[0], max_places)
+        .into_iter()
+        .map(|(length, places)| {
+            let starts = places.into_iter().map(|(_, start)| start).collect();
+            (length, starts)
+        })
+        .collect()
+}
+
+/// The raw groups of one or more files: the length and `(file, start)` of each
+/// place.
+fn raw_in_files(
+    text: &[u32],
+    starts: &[usize],
+    max_places: usize,
+) -> Vec<(usize, Vec<(usize, usize)>)> {
+    let limits = Limits {
+        max_places,
+        ..Limits::default()
+    };
+    let clock = Clock {
+        started: std::time::Instant::now(),
+        deadline: limits.deadline,
+    };
+    raw_groups(
+        Joined {
+            text,
+            alphabet: 100,
+            starts,
+        },
+        5,
+        &limits,
+        &clock,
+        &|_| true,
+    )
+    .unwrap_or_default()
+    .iter()
+    .map(|group| {
+        let places = group
+            .places
+            .iter()
+            .map(|place| (place.file, place.start))
+            .collect();
+        (group.length, places)
+    })
+    .collect()
+}
+
+const COPY: [u32; 7] = [20, 21, 22, 23, 24, 25, 26];
+
+#[test]
+fn a_repeat_over_the_end_of_a_copy_gives_the_group_of_the_copy() {
+    // `shared` tokens of the copy follow the last copy.
+    let text = |copies: usize, shared: usize| {
+        let mut text = vec![1];
+        text.extend(COPY.repeat(copies));
+        text.extend(&COPY[..shared]);
+        text.extend([2, 99]);
+        text
+    };
+    assert_eq!(raw(&text(2, 3), 128), vec![(7, vec![1, 8])]);
+    assert_eq!(raw(&text(3, 3), 128), vec![(7, vec![1, 8, 15])]);
+    // The minimum is 5 tokens, so the 6 shared tokens are a clone too.
+    assert_eq!(
+        raw(&text(2, 6), 128),
+        vec![(7, vec![1, 8]), (6, vec![1, 8, 15])]
+    );
+}
+
+#[test]
+fn a_copy_that_holds_a_shorter_copy_gives_both_groups() {
+    // `a b a` follows itself in the first run, and `a b` in the second run.
+    let (a, b) = ([10, 11], [20, 21, 22]);
+    let whole = [&a[..], &b, &a].concat();
+    let mut text = vec![1];
+    text.extend(whole.repeat(2));
+    text.extend([10, 2]);
+    text.extend(&whole);
+    text.extend(b);
+    text.extend(a);
+    text.extend([3, 99]);
+    assert_eq!(
+        raw(&text, 128),
+        vec![(7, vec![1, 8, 17]), (5, vec![1, 8, 17, 22])]
+    );
+}
+
+#[test]
+fn a_run_with_more_copies_than_the_place_limit_gives_the_copy_one_time() {
+    // The token after the run sets the order of the suffixes, and that order
+    // sets the places that a repeat keeps. Each order has a case.
+    for after in [1, 40] {
+        let mut text = vec![30];
+        text.extend(COPY.repeat(12));
+        text.extend([20, 21, 22, after]);
+        for separate in [2, 3] {
+            text.extend(COPY);
+            text.push(separate);
+        }
+        text.push(99);
+        assert_eq!(raw(&text, 3), vec![(7, vec![1, 8, 15])], "{after}");
+    }
+}
+
+#[test]
+fn short_copy_under_min_lines_does_not_hide_longer_cross_file_clone() {
+    let s1 = "    out.sort();\n    out.push(limit * 2 + 1);\n";
+    let s2 = "    out.push(items.iter().map(|x| x * 3 + limit).filter(|x| *x > 7).sum());\n    out.push(items.iter().map(|x| x - 7).max().unwrap_or(limit));\n";
+    let a = format!(
+        "pub fn alpha(items: &[u32], out: &mut Vec<u32>, limit: u32) {{\n    if limit > 1 {{ out.clear(); }}\n{s1}{s2}{s1}{s2}{s1}    let _ = limit;\n}}\n"
+    );
+    let b = format!(
+        "pub fn beta(items: &[u32], out: &mut Vec<u32>, limit: u32) {{\n{s1}{s2}{s1}    drop(items);\n}}\n"
+    );
+    let settings = Duplication::default();
+    let found = run(
+        &[
+            file("a.rs", &a, settings.mode),
+            file("b.rs", &b, settings.mode),
+        ],
+        &settings,
+    );
+    assert_eq!(found.groups.len(), 1, "{:?}", found.groups);
+    assert_eq!(found.groups[0].instances.len(), 2, "{:?}", found.groups);
+
+    let shorter = Duplication {
+        min_lines: 4,
+        ..Duplication::default()
+    };
+    let found_short = run(
+        &[
+            file("a.rs", &a, shorter.mode),
+            file("b.rs", &b, shorter.mode),
+        ],
+        &shorter,
+    );
+    assert_eq!(found_short.groups.len(), 1, "{:?}", found_short.groups);
+    assert_eq!(
+        found_short.groups[0].instances.len(),
+        3,
+        "{:?}",
+        found_short.groups
+    );
+}
+
+#[test]
+fn overlapping_repeat_with_long_remainder_keeps_longer_group() {
+    // Two copies plus 5 shared tokens (the minimum), and a separate occurrence
+    // of the full 12-token repeat so both the 12-token and 7-token groups stay.
+    let mut text = vec![1];
+    text.extend(COPY.repeat(2));
+    text.extend(&COPY[..5]);
+    text.push(2);
+    text.extend(COPY);
+    text.extend(&COPY[..5]);
+    text.extend([3, 99]);
+    let found = raw(&text, 128);
+    assert_eq!(
+        found,
+        vec![
+            (12, vec![1, 21]),
+            (7, vec![1, 8, 21]),
+            (5, vec![1, 8, 15, 21, 28])
+        ]
+    );
+}
+
+#[test]
+fn overlap_distance_ignores_places_in_different_files() {
+    // Same repeat in two files at starts 1 and 7 (difference 6 < length 10).
+    // Because the places are in different files, no copy group is split off.
+    let repeat: [u32; 10] = [20, 21, 22, 23, 24, 25, 26, 27, 28, 29];
+    let mut text = vec![1];
+    text.extend(repeat);
+    text.push(98);
+    let second_file = text.len();
+    text.extend([2, 3, 4, 5, 6, 7, 8]);
+    text.extend(repeat);
+    text.push(99);
+    assert_eq!(
+        raw_in_files(&text, &[0, second_file], 128),
+        vec![(10, vec![(0, 1), (1, 7)])]
+    );
 }

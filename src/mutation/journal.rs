@@ -1,24 +1,25 @@
 //! The journal of one run: one JSON line for each mutant with a result.
 //!
 //! A stopped run leaves the journal, and the next run with the same source and
-//! the same options reads it and runs only the other mutants. Each line reaches
-//! the disk before the worker takes the next mutant. A crash can tear only the
-//! last line.
+//! the same options reads it and runs only the other mutants. Each line is
+//! written to the file immediately. Data syncs run in batches, at batch
+//! boundaries, and before exit.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::console;
 use crate::mutation::cache::parts_hash;
 use crate::mutation::engine::CachedTree;
-use crate::mutation::report::MutantRow;
+use crate::mutation::report::{MutantRow, StopReason};
 use crate::mutation::run::Options;
 use crate::mutation::status::{Status, Tier};
-use crate::render;
 
 /// One line of the journal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,28 +68,81 @@ impl Entry {
     }
 }
 
+/// The number of records written before an automatic data sync.
+const SYNC_EVERY_RECORDS: usize = 16;
+/// The longest time between automatic data syncs.
+const SYNC_EVERY: Duration = Duration::from_secs(2);
+
+struct JournalWriter {
+    file: File,
+    unsynced: usize,
+    last_sync: Instant,
+}
+
+impl JournalWriter {
+    fn sync(&mut self) -> io::Result<()> {
+        if self.unsynced == 0 {
+            return Ok(());
+        }
+        self.file.sync_data()?;
+        self.unsynced = 0;
+        self.last_sync = Instant::now();
+        Ok(())
+    }
+}
+
 /// An open journal.
 pub struct Journal {
     path: PathBuf,
-    file: Mutex<File>,
+    writer: Mutex<JournalWriter>,
     done: BTreeMap<String, Entry>,
 }
 
-/// The hash key of the journal for this source tree and these options.
+/// The hash key of the journal for this source tree and these options. The pattern
+/// names each option, so a new option does not compile until it has its place here: in
+/// the key when it can change a status, and else with `_`.
 pub fn key(tree_key: u64, options: &Options) -> u64 {
+    let Options {
+        test_workspace,
+        tier,
+        no_schema,
+        doctests,
+        retry,
+        selection,
+        timeout,
+        memory_limit_mib,
+        low_memory_percent,
+        kill_matrix,
+        // These options select what runs, where it runs or what the report shows.
+        manifest_path: _,
+        cargo_flags: _,
+        package: _,
+        work_dir: _,
+        target_cache: _,
+        jobs: _,
+        build_jobs: _,
+        memory_guard: _,
+        time_budget: _,
+        max_mutants: _,
+        keep: _,
+        weight: _,
+        from_report: _,
+        cache: _,
+        no_run: _,
+        keep_work_dir: _,
+        files: _,
+        exclude: _,
+        in_diff: _,
+        fail_on_survivors: _,
+        inspect: _,
+        no_build: _,
+        list: _,
+        format: _,
+        quiet: _,
+    } = options;
     let setup = format!(
-        "{}|{}|{:?}|{}|{}|{}|{}|{:?}|{}|{}|{}",
-        tree_key,
-        options.test_workspace,
-        options.tier,
-        options.no_schema,
-        options.doctests,
-        options.retry,
-        options.selection,
-        options.timeout,
-        options.memory_limit_mib,
-        options.low_memory_percent,
-        options.kill_matrix,
+        "{tree_key}|{test_workspace}|{tier:?}|{no_schema}|{doctests}|{retry}|{selection}|\
+         {timeout:?}|{memory_limit_mib}|{low_memory_percent}|{kill_matrix}"
     );
     parts_hash(&[&setup])
 }
@@ -102,7 +156,7 @@ impl Journal {
         match Self::open(&path) {
             Ok(journal) => Some(journal),
             Err(err) => {
-                render::warn(&format!("cannot open the journal: {err}"));
+                console::warn(&format!("cannot open the journal: {err}"));
                 None
             }
         }
@@ -122,13 +176,20 @@ impl Journal {
             .map(|entry| (entry.id.clone(), entry))
             .collect();
         let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-        if !text.is_empty() && !text.ends_with('\n') {
+        let unsynced = if !text.is_empty() && !text.ends_with('\n') {
             // The torn line of a crash must not swallow the next line.
             file.write_all(b"\n")?;
-        }
+            1
+        } else {
+            0
+        };
         Ok(Self {
             path: path.to_path_buf(),
-            file: Mutex::new(file),
+            writer: Mutex::new(JournalWriter {
+                file,
+                unsynced,
+                last_sync: Instant::now(),
+            }),
             done,
         })
     }
@@ -156,22 +217,54 @@ impl Journal {
     /// stop, so it gives a warning and the run continues.
     pub fn record(&self, row: &MutantRow) {
         if let Err(err) = self.try_record(row) {
-            render::warn(&format!("cannot write the journal: {err}"));
+            console::warn(&format!("cannot write the journal: {err}"));
         }
     }
 
     fn try_record(&self, row: &MutantRow) -> io::Result<()> {
         let mut line = serde_json::to_vec(&Entry::of(row))?;
         line.push(b'\n');
-        let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
-        file.write_all(&line)?;
-        file.sync_data()
+        let mut writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        writer.file.write_all(&line)?;
+        writer.unsynced += 1;
+        let result =
+            if writer.unsynced >= SYNC_EVERY_RECORDS || writer.last_sync.elapsed() >= SYNC_EVERY {
+                writer.sync()
+            } else {
+                Ok(())
+            };
+        drop(writer);
+        result
     }
 
-    /// Removes the journal after a run where each mutant has a result. A failed
-    /// removal only makes the next run read old results of this same source.
-    pub fn finish(&self) {
-        let _ = fs::remove_file(&self.path);
+    /// Syncs any buffered journal writes to disk.
+    pub fn flush(&self) {
+        let mut writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Err(err) = writer.sync() {
+            console::warn(&format!("cannot sync the journal: {err}"));
+        }
+    }
+
+    /// Removes the journal after a complete run: no stop, and a result for each
+    /// mutant. A stop in the workspace stage leaves no mutant `pending`, but the
+    /// next run still needs the results of the package tests. A failed removal
+    /// only makes the next run read old results of this same source.
+    pub fn finish(&self, stopped_by: Option<StopReason>, rows: &[MutantRow]) {
+        if stopped_by.is_none() && rows.iter().all(|row| row.status != Status::Pending) {
+            let mut writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+            writer.unsynced = 0;
+            drop(writer);
+            let _ = fs::remove_file(&self.path);
+        } else {
+            self.flush();
+        }
+    }
+}
+
+impl Drop for Journal {
+    fn drop(&mut self) {
+        let mut writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = writer.sync();
     }
 }
 
@@ -291,10 +384,20 @@ mod tests {
     }
 
     #[test]
-    fn finish_removes_the_file() {
+    fn only_a_complete_run_removes_the_file() {
         let (_dir, path) = path();
         let journal = open(&path);
-        journal.finish();
+        let mut survived = row("a", Tier::Schema);
+        survived.status = Status::Survived;
+        let pending = row("b", Tier::Schema);
+        journal.finish(None, &[survived.clone(), pending]);
+        assert!(path.exists(), "a mutant has no result");
+        // A stop in the workspace stage leaves no mutant pending.
+        for reason in [StopReason::TimeBudget, StopReason::LowMemory] {
+            journal.finish(Some(reason), std::slice::from_ref(&survived));
+            assert!(path.exists(), "{reason:?}");
+        }
+        journal.finish(None, &[survived]);
         assert!(!path.exists());
     }
 
@@ -305,8 +408,10 @@ mod tests {
             cargo_flags: Vec::new(),
             package: None,
             work_dir: None,
+            target_cache: None,
             tier: crate::mutation::run::TierChoice::All,
             jobs: 1,
+            build_jobs: 1,
             memory_limit_mib: 4096,
             low_memory_percent: 25,
             memory_guard: true,
@@ -332,7 +437,7 @@ mod tests {
             inspect: None,
             no_build: false,
             list: false,
-            format: crate::cli::Format::Human,
+            format: crate::format::Format::Human,
             quiet: false,
         };
         let matrix = Options {
@@ -341,5 +446,19 @@ mod tests {
         };
         assert_ne!(key(42, &base), key(42, &matrix));
         assert_eq!(key(42, &base), key(42, &base));
+    }
+
+    #[test]
+    fn flush_persists_buffered_records() {
+        let (_dir, path) = path();
+        let journal = open(&path);
+        let mut done = row("a", Tier::Schema);
+        done.status = Status::Killed;
+        journal.record(&done);
+        journal.flush();
+        let reopened = open(&path);
+        let mut restored = row("a", Tier::Schema);
+        assert!(reopened.restore(&mut restored));
+        assert_eq!(restored.status, Status::Killed);
     }
 }

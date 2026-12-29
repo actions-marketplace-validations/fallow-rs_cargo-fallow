@@ -4,14 +4,16 @@
 //! it and no run writes into the source tree. A failed write only costs time in
 //! the next run, so it gives a warning and the run continues.
 
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use xxhash_rust::xxh3::{Xxh3, xxh3_64};
 
+use crate::console;
+use crate::fsio::{self, Mode};
 use crate::mutation::coverage::{CoverageMap, MAP_FORMAT};
-use crate::render;
 
 /// The prefix of a map file. The folder keeps one map for each package.
 const MAP_PREFIX: &str = "coverage-";
@@ -59,6 +61,48 @@ pub fn parts_hash(parts: &[&str]) -> u64 {
     xxh3_64(&bytes)
 }
 
+/// The variables with a fixed name that change a build or the tests of a run.
+const SETTING_NAMES: [&str; 5] = [
+    "CARGO_ENCODED_RUSTDOCFLAGS",
+    "CARGO_ENCODED_RUSTFLAGS",
+    "NEXTEST_PROFILE",
+    "RUSTDOCFLAGS",
+    "RUSTFLAGS",
+];
+/// cargo also reads each key of the `[build]`, `[profile]` and `[target]` tables of its
+/// config from a variable with one of these prefixes.
+const SETTING_PREFIXES: [&str; 3] = ["CARGO_BUILD_", "CARGO_PROFILE_", "CARGO_TARGET_"];
+/// The run gives cargo its own value of these settings.
+const REPLACED_SETTINGS: [&str; 3] = [
+    "CARGO_BUILD_JOBS",
+    "CARGO_BUILD_TARGET_DIR",
+    "CARGO_TARGET_DIR",
+];
+
+/// The hash of the environment variables that change a build or its tests. The order
+/// of the variables has no effect.
+pub fn settings_hash(variables: impl Iterator<Item = (OsString, OsString)>) -> u64 {
+    let mut settings: Vec<[String; 2]> = variables
+        .map(|(name, value)| {
+            [
+                name.to_string_lossy().into_owned(),
+                value.to_string_lossy().into_owned(),
+            ]
+        })
+        .filter(|[name, _]| is_setting(name))
+        .collect();
+    settings.sort_unstable();
+    let parts: Vec<&str> = settings.iter().flatten().map(String::as_str).collect();
+    parts_hash(&parts)
+}
+
+fn is_setting(name: &str) -> bool {
+    let has_prefix = SETTING_PREFIXES
+        .iter()
+        .any(|prefix| name.starts_with(prefix));
+    SETTING_NAMES.contains(&name) || (has_prefix && !REPLACED_SETTINGS.contains(&name))
+}
+
 /// The cache folder of one package.
 #[derive(Debug, Clone)]
 pub struct Cache {
@@ -94,17 +138,14 @@ impl Cache {
     /// Writes the map of `key`, and removes the maps of older sources.
     pub fn write_map(&self, key: u64, map: &CoverageMap) {
         if let Err(err) = self.try_write_map(key, map) {
-            render::warn(&format!("cannot write the coverage map: {err}"));
+            console::warn(&format!("cannot write the coverage map: {err}"));
         }
     }
 
     fn try_write_map(&self, key: u64, map: &CoverageMap) -> io::Result<()> {
         fs::create_dir_all(&self.dir)?;
         let path = self.map_path(key);
-        // A rename means that a crash never leaves half a map.
-        let partial = path.with_extension("partial");
-        fs::write(&partial, serde_json::to_vec(map)?)?;
-        fs::rename(&partial, &path)?;
+        fsio::write_owned(&path, &serde_json::to_vec(map)?, Mode::Keep)?;
         for entry in fs::read_dir(&self.dir)? {
             let old = entry?.path();
             let is_map = old
@@ -160,6 +201,58 @@ mod tests {
     #[test]
     fn parts_keep_their_borders() {
         assert_ne!(parts_hash(&["ab", "c"]), parts_hash(&["a", "bc"]));
+    }
+
+    #[test]
+    fn a_setting_of_the_user_changes_the_hash_and_a_replaced_setting_does_not() {
+        let hash_of = |pairs: &[(&str, &str)]| {
+            settings_hash(
+                pairs
+                    .iter()
+                    .map(|(name, value)| (OsString::from(name), OsString::from(value))),
+            )
+        };
+        let empty = hash_of(&[]);
+
+        for name in [
+            "RUSTFLAGS",
+            "NEXTEST_PROFILE",
+            "CARGO_BUILD_RUSTFLAGS",
+            "CARGO_PROFILE_TEST_OPT_LEVEL",
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
+        ] {
+            let first = hash_of(&[(name, "a")]);
+            let second = hash_of(&[(name, "b")]);
+            assert_ne!(first, empty, "{name}");
+            assert_ne!(second, first, "{name}");
+        }
+
+        for name in ["CARGO_BUILD_JOBS", "CARGO_TARGET_DIR", "PATH"] {
+            assert_eq!(hash_of(&[(name, "value")]), empty, "{name}");
+        }
+
+        let left = hash_of(&[("RUSTFLAGS", "-C debuginfo=0"), ("NEXTEST_PROFILE", "ci")]);
+        let right = hash_of(&[("NEXTEST_PROFILE", "ci"), ("RUSTFLAGS", "-C debuginfo=0")]);
+        assert_eq!(left, right);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_link_at_the_partial_name_does_not_redirect_the_coverage_map() -> io::Result<()> {
+        let dir = folder();
+        let cache = Cache::new(dir.path(), "p");
+        fs::create_dir_all(&cache.dir)?;
+        let victim = dir.path().join("victim");
+        write(&victim, "keep");
+        std::os::unix::fs::symlink(&victim, cache.map_path(1).with_extension("partial"))?;
+        let map = CoverageMap {
+            format: MAP_FORMAT,
+            ..CoverageMap::default()
+        };
+        cache.try_write_map(1, &map)?;
+        assert_eq!(fs::read(&victim)?, b"keep");
+        assert_eq!(cache.read_map(1), Some(map));
+        Ok(())
     }
 
     #[test]

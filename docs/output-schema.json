@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/fallow-rs/cargo-fallow/blob/main/docs/output-schema.json",
   "title": "cargo-fallow JSON output",
-  "description": "Each JSON document that cargo-fallow writes: the report of each command (also `fix`), the inspect report of `mutants --inspect`, the trace of `visibility --trace`, `deps --trace` and `dupes --trace`, the baseline file of `--save-baseline`, the snapshot of `check --save-snapshot`, the rule of `explain`, the report of `init`, the reports of `hooks install`, `hooks uninstall`, `hooks status`, `agent install`, `agent uninstall` and `agent status`, and the error document of exit code 2. The `document-<name>` definitions name each document.",
+  "description": "Each JSON document that cargo-fallow writes: the report of each command (also `fix`), the inspect report of `mutants --inspect`, the trace of `visibility --trace`, `deps --trace` and `dupes --trace`, the baseline file of `--save-baseline`, the snapshot of `check --save-snapshot`, the rule of `explain`, the report of `init` and `doctor`, the reports of `hooks install`, `hooks uninstall`, `hooks status`, `agent install`, `agent uninstall` and `agent status`, and the error document of exit code 2. The `document-<name>` definitions name each document.",
   "anyOf": [
     {
       "$ref": "#/$defs/document-check"
@@ -62,6 +62,9 @@
       "$ref": "#/$defs/document-init"
     },
     {
+      "$ref": "#/$defs/document-doctor"
+    },
+    {
       "$ref": "#/$defs/document-hooks"
     },
     {
@@ -74,6 +77,12 @@
       "$ref": "#/$defs/document-agent-status"
     },
     {
+      "$ref": "#/$defs/document-tests-map"
+    },
+    {
+      "$ref": "#/$defs/document-tests-select"
+    },
+    {
       "$ref": "#/$defs/document-error"
     }
   ],
@@ -83,15 +92,36 @@
       "properties": {
         "type": {
           "type": "string",
-          "description": "The kind of the step."
+          "description": "Kebab-case action identifier, serialized as `\"type\"`."
         },
         "auto_fixable": {
           "type": "boolean",
-          "description": "True when a tool can apply the step without a person."
+          "description": "True when the tool can apply this action automatically."
         },
         "description": {
           "type": "string",
-          "description": "What the step does."
+          "description": "Human-readable description of the action."
+        },
+        "note": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Optional context note explaining caveats or manual steps."
+        },
+        "comment": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Optional inline suppression comment to insert."
+        },
+        "edits": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TextEdit"
+          },
+          "description": "Concrete source edits that apply this action, when available."
         }
       },
       "required": [
@@ -99,7 +129,7 @@
         "auto_fixable",
         "description"
       ],
-      "description": "A next step for a finding."
+      "description": "A remediation or suppression action attached to a finding."
     },
     "AgentReport": {
       "type": "object",
@@ -310,6 +340,24 @@
       ],
       "description": "One API change."
     },
+    "ApiSkippedPackage": {
+      "type": "object",
+      "properties": {
+        "package": {
+          "type": "string",
+          "description": "The package name."
+        },
+        "reason": {
+          "type": "string",
+          "description": "The file that cannot be read or parsed, and why."
+        }
+      },
+      "required": [
+        "package",
+        "reason"
+      ],
+      "description": "A library whose items the run did not compare."
+    },
     "ApiSummary": {
       "type": "object",
       "properties": {
@@ -344,6 +392,13 @@
           "format": "uint",
           "minimum": 0,
           "description": "The `changed` findings."
+        },
+        "skipped_packages": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ApiSkippedPackage"
+          },
+          "description": "The libraries whose items the run did not compare. The `crate-added`,\n`crate-removed` and `feature-removed` findings of these libraries stay."
         }
       },
       "required": [
@@ -352,7 +407,8 @@
         "crates",
         "added",
         "removed",
-        "changed"
+        "changed",
+        "skipped_packages"
       ],
       "description": "The summary of an `api` run."
     },
@@ -508,6 +564,15 @@
             "type": "string"
           },
           "description": "The sorted names of the functions that share a line with the copy."
+        },
+        "tokens": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0,
+          "description": "The number of tokens from the start to the end of the copy. A file from\nversion 0.7.0 or older leaves the field out."
         }
       },
       "required": [
@@ -824,6 +889,11 @@
           "type": "string",
           "const": "dupes",
           "description": "Duplicated code, the same as `cargo fallow dupes`."
+        },
+        {
+          "type": "string",
+          "const": "test-integrity",
+          "description": "Preview test-integrity checks on the workspace syntax trees and module graph."
         }
       ],
       "description": "One check of the run."
@@ -831,6 +901,12 @@
     "CheckReport": {
       "type": "object",
       "properties": {
+        "protocol_version": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "The version of the shared report protocol."
+        },
         "schema_version": {
           "type": "integer",
           "format": "uint32",
@@ -944,6 +1020,7 @@
               "parse-error",
               "stale-baseline",
               "surviving-mutants",
+              "test-integrity-findings",
               "unused-files",
               "visibility-findings"
             ]
@@ -990,6 +1067,7 @@
         }
       },
       "required": [
+        "protocol_version",
         "schema_version",
         "version",
         "kind",
@@ -1083,6 +1161,17 @@
             }
           ],
           "description": "The report of `cargo fallow dupes`."
+        },
+        "test-integrity": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Report_of_TestIntegritySummary"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The report of the preview `test-integrity` check."
         }
       },
       "description": "The schema of the `sections` member: the report of each check that ran.\nThe report writes the map, so the type only describes it."
@@ -1520,7 +1609,7 @@
           "description": "The rule."
         },
         "severity": {
-          "$ref": "#/$defs/DepsSeverity",
+          "$ref": "#/$defs/Severity",
           "description": "The severity of the rule."
         },
         "package": {
@@ -1618,6 +1707,12 @@
     "DepsReport": {
       "type": "object",
       "properties": {
+        "protocol_version": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "The version of the shared report protocol."
+        },
         "schema_version": {
           "type": "integer",
           "format": "uint32",
@@ -1680,6 +1775,7 @@
               "parse-error",
               "stale-baseline",
               "surviving-mutants",
+              "test-integrity-findings",
               "unused-files",
               "visibility-findings"
             ]
@@ -1687,6 +1783,7 @@
         }
       },
       "required": [
+        "protocol_version",
         "schema_version",
         "version",
         "kind",
@@ -1697,21 +1794,6 @@
         "gate_outcomes"
       ],
       "description": "The report of a `deps` run. The field order is the wire order."
-    },
-    "DepsSeverity": {
-      "oneOf": [
-        {
-          "type": "string",
-          "const": "error",
-          "description": "Counts for the `error-severity-findings` gate."
-        },
-        {
-          "type": "string",
-          "const": "warn",
-          "description": "Does not count for a gate. The JSON value is `warn`."
-        }
-      ],
-      "description": "The severity of a finding."
     },
     "DepsSkippedPackage": {
       "type": "object",
@@ -1734,6 +1816,12 @@
     "DepsTrace": {
       "type": "object",
       "properties": {
+        "protocol_version": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "The version of the shared report protocol."
+        },
         "schema_version": {
           "type": "integer",
           "format": "uint32",
@@ -1790,6 +1878,7 @@
         }
       },
       "required": [
+        "protocol_version",
         "schema_version",
         "version",
         "kind",
@@ -1902,6 +1991,146 @@
       ],
       "description": "The diff of an `--in-diff` run."
     },
+    "DoctorCheck": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "The check name: `manifest`, `hooks`, `agent` or `sequential-invocations`."
+        },
+        "status": {
+          "$ref": "#/$defs/DoctorCheckStatus",
+          "description": "`ok`, `warn` or `info`."
+        },
+        "message": {
+          "type": "string",
+          "description": "A short summary of the check result."
+        }
+      },
+      "required": [
+        "name",
+        "status",
+        "message"
+      ],
+      "description": "One summary check in the doctor report."
+    },
+    "DoctorCheckStatus": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "ok",
+          "description": "The check passed."
+        },
+        {
+          "type": "string",
+          "const": "warn",
+          "description": "The check reported a warning."
+        },
+        {
+          "type": "string",
+          "const": "info",
+          "description": "Informational note (for example, an optional feature is not configured)."
+        }
+      ],
+      "description": "The status of one doctor check."
+    },
+    "DoctorReport": {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "The version of the document shape."
+        },
+        "kind": {
+          "type": "string",
+          "description": "Always `doctor`."
+        },
+        "version": {
+          "type": "string",
+          "description": "The version of cargo-fallow."
+        },
+        "healthy": {
+          "type": "boolean",
+          "description": "True when no warning was reported."
+        },
+        "checks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DoctorCheck"
+          },
+          "description": "Summary of each check."
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DoctorWarning"
+          },
+          "description": "Detailed warnings."
+        }
+      },
+      "required": [
+        "schema_version",
+        "kind",
+        "version",
+        "healthy",
+        "checks",
+        "warnings"
+      ],
+      "description": "The report of `doctor`."
+    },
+    "DoctorWarning": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "description": "Machine-readable warning code."
+        },
+        "path": {
+          "type": "string",
+          "description": "File path relative to the repository or workspace root, with `/` separators."
+        },
+        "line": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0,
+          "description": "1-based line number of the issue, when known."
+        },
+        "scope": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Enclosing scope such as `job: lint`, `target: check` or `hook: pre-commit`."
+        },
+        "commands": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Sequential `cargo fallow` commands found in the scope, when applicable."
+        },
+        "message": {
+          "type": "string",
+          "description": "What `doctor` found."
+        },
+        "suggestion": {
+          "type": "string",
+          "description": "Recommended fix."
+        }
+      },
+      "required": [
+        "code",
+        "path",
+        "message",
+        "suggestion"
+      ],
+      "description": "One actionable warning in the doctor report."
+    },
     "DupesSummary": {
       "type": "object",
       "properties": {
@@ -1971,6 +2200,12 @@
     "DupesTrace": {
       "type": "object",
       "properties": {
+        "protocol_version": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "The version of the shared report protocol."
+        },
         "schema_version": {
           "type": "integer",
           "format": "uint32",
@@ -2002,6 +2237,7 @@
         }
       },
       "required": [
+        "protocol_version",
         "schema_version",
         "version",
         "kind",
@@ -2014,6 +2250,19 @@
     "ErrorOutput": {
       "type": "object",
       "properties": {
+        "protocol_version": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "schema_version": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "type_aware": {
+          "$ref": "#/$defs/TypeAwareStatus"
+        },
         "error": {
           "type": "boolean"
         },
@@ -2040,6 +2289,9 @@
         }
       },
       "required": [
+        "protocol_version",
+        "schema_version",
+        "type_aware",
         "error",
         "message",
         "exit_code"
@@ -2608,6 +2860,12 @@
     "FixReport": {
       "type": "object",
       "properties": {
+        "protocol_version": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "The version of the shared report protocol."
+        },
         "schema_version": {
           "type": "integer",
           "format": "uint32",
@@ -2658,6 +2916,7 @@
         }
       },
       "required": [
+        "protocol_version",
         "schema_version",
         "version",
         "kind",
@@ -2750,6 +3009,54 @@
       ],
       "description": "One planned edit. The field order is the wire order."
     },
+    "GapRow": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "description": "`unread-file`: a file that cannot be read or parsed. `opaque-include`:\nan `include!` call whose file is not known or cannot be read.\n`macro-include`: a call of a macro that adds the code of a file.",
+          "enum": [
+            "unread-file",
+            "opaque-include",
+            "macro-include"
+          ]
+        },
+        "package": {
+          "type": "string",
+          "description": "The package."
+        },
+        "crate": {
+          "type": "string",
+          "description": "The crate name."
+        },
+        "path": {
+          "type": "string",
+          "description": "The unread file or the file of the call."
+        },
+        "line": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0,
+          "description": "The line of the call. `None` for an unread file."
+        },
+        "reason": {
+          "type": "string",
+          "description": "The reason."
+        }
+      },
+      "required": [
+        "kind",
+        "package",
+        "crate",
+        "path",
+        "line",
+        "reason"
+      ],
+      "description": "Code of one crate that the graph does not have."
+    },
     "Gaps": {
       "type": "object",
       "properties": {
@@ -2826,6 +3133,33 @@
       ],
       "description": "What the run does not cover. A score says nothing about this code."
     },
+    "GateAdjustment": {
+      "type": "object",
+      "properties": {
+        "reason": {
+          "$ref": "#/$defs/GateAdjustmentReason"
+        },
+        "count": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "reason",
+        "count"
+      ],
+      "description": "Items that a gate counts in another way than the report."
+    },
+    "GateAdjustmentReason": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "unproven-kill"
+        }
+      ],
+      "description": "The reason that a gate counts an item in another way."
+    },
     "GateFile": {
       "type": "object",
       "properties": {
@@ -2889,6 +3223,16 @@
             "null"
           ],
           "format": "double"
+        },
+        "observed_adjustment": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GateAdjustment"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "threshold_label": {
           "type": [
@@ -2964,6 +3308,13 @@
           },
           "description": "The files that a declaration reached but that did not parse. Their\nitems and uses are not in the graph."
         },
+        "gaps": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/GapRow"
+          },
+          "description": "The code that the graph does not have."
+        },
         "unreached_files": {
           "type": "integer",
           "format": "uint32",
@@ -2977,6 +3328,7 @@
         "items",
         "files",
         "skipped_files",
+        "gaps",
         "unreached_files"
       ],
       "description": "The size of the graph."
@@ -3531,6 +3883,12 @@
     "InspectReport": {
       "type": "object",
       "properties": {
+        "protocol_version": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "The version of the shared report protocol."
+        },
         "schema_version": {
           "type": "integer",
           "format": "uint32",
@@ -3563,6 +3921,7 @@
         }
       },
       "required": [
+        "protocol_version",
         "schema_version",
         "version",
         "kind",
@@ -3866,6 +4225,83 @@
         "command"
       ],
       "description": "A hook manager that owns the git hooks."
+    },
+    "MapReport": {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "The version of the document shape."
+        },
+        "kind": {
+          "type": "string",
+          "description": "Always `tests-map`."
+        },
+        "version": {
+          "type": "string",
+          "description": "The version of cargo-fallow."
+        },
+        "commit": {
+          "type": "string",
+          "description": "The commit that the map describes."
+        },
+        "map": {
+          "type": "string",
+          "description": "The path of the cached map."
+        },
+        "tests": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "description": "The tests with data."
+        },
+        "unmapped": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "description": "The tests with no usable data. Each selection runs them."
+        },
+        "files": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "description": "The source files with a function in the map."
+        },
+        "functions": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "description": "The functions in the map."
+        },
+        "lost_profiles": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "description": "The coverage profiles that child processes wrote under the default name\nand the build deleted. A test that starts a child with an empty\nenvironment loses the lines of the child, so the map can miss tests for\nthose lines."
+        },
+        "elapsed_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "The time of the build in milliseconds."
+        }
+      },
+      "required": [
+        "schema_version",
+        "kind",
+        "version",
+        "commit",
+        "map",
+        "tests",
+        "unmapped",
+        "files",
+        "functions",
+        "lost_profiles",
+        "elapsed_ms"
+      ],
+      "description": "The report of `tests map`."
     },
     "MapSource": {
       "oneOf": [
@@ -4232,6 +4668,12 @@
     "MutantsReport": {
       "type": "object",
       "properties": {
+        "protocol_version": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "The version of the shared report protocol."
+        },
         "schema_version": {
           "type": "integer",
           "format": "uint32",
@@ -4286,6 +4728,7 @@
               "parse-error",
               "stale-baseline",
               "surviving-mutants",
+              "test-integrity-findings",
               "unused-files",
               "visibility-findings"
             ]
@@ -4374,6 +4817,7 @@
         }
       },
       "required": [
+        "protocol_version",
         "schema_version",
         "version",
         "kind",
@@ -4869,9 +5313,39 @@
       ],
       "description": "One mutant that the removal loop removed."
     },
+    "ReportHeader": {
+      "description": "The header of each report, the same as in fallow.",
+      "type": "object",
+      "properties": {
+        "protocol_version": {
+          "description": "The version of the shared report protocol.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "schema_version": {
+          "description": "The version of the document shape.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "type_aware": {
+          "$ref": "#/$defs/TypeAwareStatus"
+        }
+      },
+      "required": [
+        "protocol_version",
+        "schema_version",
+        "type_aware"
+      ]
+    },
     "Report_of_ApiSummary": {
       "type": "object",
       "properties": {
+        "protocol_version": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "The version of the shared report protocol."
+        },
         "schema_version": {
           "type": "integer",
           "format": "uint32",
@@ -4925,6 +5399,7 @@
               "parse-error",
               "stale-baseline",
               "surviving-mutants",
+              "test-integrity-findings",
               "unused-files",
               "visibility-findings"
             ]
@@ -4932,6 +5407,7 @@
         }
       },
       "required": [
+        "protocol_version",
         "schema_version",
         "version",
         "kind",
@@ -4946,6 +5422,12 @@
     "Report_of_BoundariesSummary": {
       "type": "object",
       "properties": {
+        "protocol_version": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "The version of the shared report protocol."
+        },
         "schema_version": {
           "type": "integer",
           "format": "uint32",
@@ -4999,6 +5481,7 @@
               "parse-error",
               "stale-baseline",
               "surviving-mutants",
+              "test-integrity-findings",
               "unused-files",
               "visibility-findings"
             ]
@@ -5006,6 +5489,7 @@
         }
       },
       "required": [
+        "protocol_version",
         "schema_version",
         "version",
         "kind",
@@ -5020,6 +5504,12 @@
     "Report_of_ComplexitySummary": {
       "type": "object",
       "properties": {
+        "protocol_version": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "The version of the shared report protocol."
+        },
         "schema_version": {
           "type": "integer",
           "format": "uint32",
@@ -5073,6 +5563,7 @@
               "parse-error",
               "stale-baseline",
               "surviving-mutants",
+              "test-integrity-findings",
               "unused-files",
               "visibility-findings"
             ]
@@ -5080,6 +5571,7 @@
         }
       },
       "required": [
+        "protocol_version",
         "schema_version",
         "version",
         "kind",
@@ -5094,6 +5586,12 @@
     "Report_of_DupesSummary": {
       "type": "object",
       "properties": {
+        "protocol_version": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "The version of the shared report protocol."
+        },
         "schema_version": {
           "type": "integer",
           "format": "uint32",
@@ -5147,6 +5645,7 @@
               "parse-error",
               "stale-baseline",
               "surviving-mutants",
+              "test-integrity-findings",
               "unused-files",
               "visibility-findings"
             ]
@@ -5154,6 +5653,7 @@
         }
       },
       "required": [
+        "protocol_version",
         "schema_version",
         "version",
         "kind",
@@ -5168,6 +5668,12 @@
     "Report_of_FilesSummary": {
       "type": "object",
       "properties": {
+        "protocol_version": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "The version of the shared report protocol."
+        },
         "schema_version": {
           "type": "integer",
           "format": "uint32",
@@ -5221,6 +5727,7 @@
               "parse-error",
               "stale-baseline",
               "surviving-mutants",
+              "test-integrity-findings",
               "unused-files",
               "visibility-findings"
             ]
@@ -5228,6 +5735,7 @@
         }
       },
       "required": [
+        "protocol_version",
         "schema_version",
         "version",
         "kind",
@@ -5242,6 +5750,12 @@
     "Report_of_SizeSummary": {
       "type": "object",
       "properties": {
+        "protocol_version": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "The version of the shared report protocol."
+        },
         "schema_version": {
           "type": "integer",
           "format": "uint32",
@@ -5295,6 +5809,7 @@
               "parse-error",
               "stale-baseline",
               "surviving-mutants",
+              "test-integrity-findings",
               "unused-files",
               "visibility-findings"
             ]
@@ -5302,6 +5817,89 @@
         }
       },
       "required": [
+        "protocol_version",
+        "schema_version",
+        "version",
+        "kind",
+        "language",
+        "summary",
+        "total_issues",
+        "findings",
+        "gate_outcomes"
+      ],
+      "description": "The report of one structure check. The field order is the wire order."
+    },
+    "Report_of_TestIntegritySummary": {
+      "type": "object",
+      "properties": {
+        "protocol_version": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "The version of the shared report protocol."
+        },
+        "schema_version": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "The version of the report shape."
+        },
+        "version": {
+          "type": "string",
+          "description": "The version of cargo-fallow."
+        },
+        "kind": {
+          "type": "string",
+          "description": "The name of the subcommand."
+        },
+        "language": {
+          "type": "string",
+          "description": "Always `rust`."
+        },
+        "summary": {
+          "$ref": "#/$defs/TestIntegritySummary",
+          "description": "The counts and the settings of the run."
+        },
+        "total_issues": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "description": "The number of findings."
+        },
+        "findings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TestIntegrityFinding"
+          },
+          "description": "The findings, in a fixed order."
+        },
+        "gate_outcomes": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/GateOutcome"
+          },
+          "description": "The gate outcomes, keyed by gate name.",
+          "propertyNames": {
+            "enum": [
+              "api-removals",
+              "boundary-violations",
+              "duplication-findings",
+              "duplication-threshold",
+              "error-severity-findings",
+              "file-growth",
+              "health-findings",
+              "parse-error",
+              "stale-baseline",
+              "surviving-mutants",
+              "test-integrity-findings",
+              "unused-files",
+              "visibility-findings"
+            ]
+          }
+        }
+      },
+      "required": [
+        "protocol_version",
         "schema_version",
         "version",
         "kind",
@@ -5418,7 +6016,7 @@
           "type": "integer",
           "format": "uint",
           "minimum": 0,
-          "description": "The mutants that ran as a rebuild, because the schema build changes the result\nof a test that can see them."
+          "description": "The mutants that ran as a rebuild, because the schema build changes the result\nof a test that can see them, or because the schema never compiled in the build\nof the workspace."
         },
         "rounds": {
           "type": "integer",
@@ -5435,7 +6033,7 @@
           "type": "integer",
           "format": "uint",
           "minimum": 0,
-          "description": "The size of the schema files."
+          "description": "The size of the schema files in the build of the package."
         },
         "candidates": {
           "type": "integer",
@@ -5459,7 +6057,7 @@
           "type": "integer",
           "format": "uint",
           "minimum": 0,
-          "description": "The kept mutants that a build reads, from the probe builds."
+          "description": "The kept mutants that a build reads, from the probe builds. With\n`--test-workspace`, the build of the workspace also counts."
         },
         "probe_verified": {
           "type": "boolean",
@@ -5477,7 +6075,7 @@
           "items": {
             "$ref": "#/$defs/RoundRecord"
           },
-          "description": "One record for each compile round."
+          "description": "One record for each compile round. With `--test-workspace`, the rounds of the\nworkspace build come after the rounds of the package build."
         },
         "last_errors": {
           "type": "array",
@@ -5559,6 +6157,85 @@
       ],
       "description": "The health part of a run with a scope."
     },
+    "SelectReport": {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "The version of the document shape."
+        },
+        "kind": {
+          "type": "string",
+          "description": "Always `tests-select`."
+        },
+        "version": {
+          "type": "string",
+          "description": "The version of cargo-fallow."
+        },
+        "commit": {
+          "type": "string",
+          "description": "The commit of the map. The diff starts from this commit."
+        },
+        "feature_flags": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The feature flags of the map build, as cargo arguments. Give the same\nflags to `cargo nextest run`. The list is empty for the default features\nand for a map of an older version."
+        },
+        "all": {
+          "type": "boolean",
+          "description": "True when the change selects every test."
+        },
+        "packages": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The packages whose tests all run."
+        },
+        "tests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TestId"
+          },
+          "description": "The single tests to run, outside those packages."
+        },
+        "unmapped": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "description": "The tests in `tests` that run because the map has no data for them."
+        },
+        "filter": {
+          "type": "string",
+          "description": "The nextest filter expression of the selection."
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TestsSelectFile"
+          },
+          "description": "What each changed file selects."
+        }
+      },
+      "required": [
+        "schema_version",
+        "kind",
+        "version",
+        "commit",
+        "feature_flags",
+        "all",
+        "packages",
+        "tests",
+        "unmapped",
+        "filter",
+        "files"
+      ],
+      "description": "The report of `tests select`."
+    },
     "SelectionInfo": {
       "type": "object",
       "properties": {
@@ -5606,7 +6283,7 @@
           "type": "integer",
           "format": "uint",
           "minimum": 0,
-          "description": "The mutants that the journal gave. These mutants did not run again."
+          "description": "The mutants that the journal gave. The package tests did not run again for\nthese mutants."
         },
         "tests_run": {
           "type": "integer",
@@ -5640,15 +6317,20 @@
         {
           "type": "string",
           "const": "error",
-          "description": "A finding that the rule counts as an error."
+          "description": "A finding that fails an error-level gate."
         },
         {
           "type": "string",
           "const": "warn",
-          "description": "A finding that the rule counts as a warning. The JSON value is\n`warn`, the same as in the fallow JSON output. SARIF keeps `warning`."
+          "description": "A finding that warns without failing an error-only gate."
+        },
+        {
+          "type": "string",
+          "const": "info",
+          "description": "An informational finding."
         }
       ],
-      "description": "The severity of a rule."
+      "description": "Severity level of a finding."
     },
     "SizeFinding": {
       "type": "object",
@@ -5941,7 +6623,7 @@
         {
           "type": "string",
           "const": "survived",
-          "description": "Each test passed with the mutant, also in the retry."
+          "description": "The tests did not detect the mutant."
         },
         {
           "type": "string",
@@ -6089,7 +6771,7 @@
         {
           "type": "string",
           "const": "did_not_run",
-          "description": "The runner or the build failed before the tests ended."
+          "description": "The command skipped the suite, or the runner or build failed before the tests ended."
         }
       ],
       "description": "How a test suite ended."
@@ -6157,6 +6839,124 @@
       ],
       "description": "One target of a member."
     },
+    "TestId": {
+      "type": "object",
+      "properties": {
+        "binary_id": {
+          "type": "string",
+          "description": "The nextest binary id, for example `my-crate` or `my-crate::integration`."
+        },
+        "name": {
+          "type": "string",
+          "description": "The test name inside the binary, for example `parse::tests::empty`."
+        }
+      },
+      "required": [
+        "binary_id",
+        "name"
+      ],
+      "description": "One test, as nextest names it."
+    },
+    "TestIntegrityFinding": {
+      "type": "object",
+      "properties": {
+        "rule": {
+          "type": "string",
+          "description": "The rule name (`test-empty-body`, `test-no-assertions`,\n`test-discarded-result`, or `test-no-production-reach`)."
+        },
+        "path": {
+          "type": "string",
+          "description": "The file, relative to the workspace root."
+        },
+        "line": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "The one-based line number."
+        },
+        "column": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "The one-based column number."
+        },
+        "test": {
+          "type": "string",
+          "description": "The qualified test function name in its file."
+        },
+        "message": {
+          "type": "string",
+          "description": "The message."
+        },
+        "actions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/StructureAction"
+          },
+          "description": "The next steps."
+        }
+      },
+      "required": [
+        "rule",
+        "path",
+        "line",
+        "column",
+        "test",
+        "message",
+        "actions"
+      ],
+      "description": "One test-integrity finding in the section JSON report."
+    },
+    "TestIntegritySummary": {
+      "type": "object",
+      "properties": {
+        "tests": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "description": "Number of test functions analyzed."
+        },
+        "empty_body": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "description": "Number of `test-empty-body` findings."
+        },
+        "no_assertions": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "description": "Number of `test-no-assertions` findings."
+        },
+        "discarded_result": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "description": "Number of `test-discarded-result` findings."
+        },
+        "no_production_reach": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "description": "Number of `test-no-production-reach` findings."
+        },
+        "held": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "description": "Number of `test-no-assertions` and `test-no-production-reach` findings\nthat the report leaves out, because code that the graph does not have\ncan make them wrong."
+        }
+      },
+      "required": [
+        "tests",
+        "empty_body",
+        "no_assertions",
+        "discarded_result",
+        "no_production_reach",
+        "held"
+      ],
+      "description": "The summary of a `test-integrity` section."
+    },
     "TestRun": {
       "type": "object",
       "properties": {
@@ -6174,6 +6974,104 @@
         "doc"
       ],
       "description": "The two suites of one tree."
+    },
+    "TestsSelectFile": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "The path from the workspace root."
+        },
+        "outcome": {
+          "$ref": "#/$defs/TestsSelectOutcome",
+          "description": "What the file selects."
+        },
+        "tests": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "description": "The number of single tests that the file adds."
+        },
+        "packages": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The packages whose tests the file adds, before the packages that depend\non them."
+        }
+      },
+      "required": [
+        "path",
+        "outcome",
+        "tests"
+      ],
+      "description": "The selection of one file, for the report."
+    },
+    "TestsSelectOutcome": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "tests",
+          "description": "The changed lines are in known functions. The file adds the tests that\nrun them, which can be no test."
+        },
+        {
+          "type": "string",
+          "const": "package",
+          "description": "The map cannot tell. The file adds the tests of each package in\n`packages` and of each package that depends on one."
+        },
+        {
+          "type": "string",
+          "const": "all",
+          "description": "The file selects every test."
+        }
+      ],
+      "description": "The selection of one file."
+    },
+    "TextEdit": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "File path relative to the project root, with `/` separators."
+        },
+        "start_line": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "One-based start line of the range to replace."
+        },
+        "start_col": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Zero-based inclusive UTF-8 byte column offset on `start_line`."
+        },
+        "end_line": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "One-based end line of the range to replace."
+        },
+        "end_col": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Zero-based exclusive UTF-8 byte column offset on `end_line`."
+        },
+        "replacement": {
+          "type": "string",
+          "description": "Replacement text to write over the range."
+        }
+      },
+      "required": [
+        "path",
+        "start_line",
+        "start_col",
+        "end_line",
+        "end_col",
+        "replacement"
+      ],
+      "description": "A line-and-column text replacement in a single file.\n\nLine numbers are 1-based and column numbers are 0-based UTF-8 byte offsets.\nThe range `(start_line, start_col)..(end_line, end_col)` is half-open: the\nstart position is inclusive and the end position is exclusive. Equal start\nand end coordinates represent an insertion."
     },
     "Tier": {
       "oneOf": [
@@ -6283,7 +7181,7 @@
           "items": {
             "type": "string"
           },
-          "description": "The finding kinds that only an untyped credit stops. `--precise` mode\ndecides them."
+          "description": "The finding kinds that only an untyped credit or a gap of the graph\nstops. `--precise` mode does not decide a kind when `holds` has\n`graph-gap`."
         },
         "holds": {
           "type": "array",
@@ -6558,6 +7456,25 @@
       ],
       "description": "The snapshot of a comparison."
     },
+    "TypeAwareStatus": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "enabled",
+        "version"
+      ],
+      "description": "The type analysis status of the run. `enabled` is true when rust-analyzer decided a candidate of `visibility --precise`. `version` is then the version of the `ra_ap_*` crates, and `null` in each other report."
+    },
     "Via": {
       "oneOf": [
         {
@@ -6587,7 +7504,7 @@
         },
         "auto_fixable": {
           "type": "boolean",
-          "description": "True for a `change-visibility` step of a finding with a keyword range:\n`cargo fallow fix` applies it, and checks the build after the edit. A\nchange can still need a change in other code, so `fix` leaves out an\nedit that breaks the build. An undecided candidate, a `remove-item`\nstep, a `dead-public` finding and a `test_only` finding stay false: a\nsmaller keyword on them makes the compiler report dead code."
+          "description": "True for a `change-visibility` step of a finding with a keyword range:\n`cargo fallow fix` applies it, and checks the build after the edit. A\nchange can still need a change in other code, so `fix` leaves out an\nedit that breaks the build. An undecided candidate, a `remove-item`\nstep, a `dead-public` finding and a `test_only` finding stay false: a\nsmaller keyword on them makes the compiler report dead code. A name in\na `pub use` with a `{...}` group stays false too: the keyword applies\nto each name of the group."
         },
         "description": {
           "type": "string",
@@ -6626,6 +7543,12 @@
     "VisibilityReport": {
       "type": "object",
       "properties": {
+        "protocol_version": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "The version of the shared report protocol."
+        },
         "schema_version": {
           "type": "integer",
           "format": "uint32",
@@ -6643,6 +7566,10 @@
         "language": {
           "type": "string",
           "description": "Always `rust`."
+        },
+        "type_aware": {
+          "$ref": "#/$defs/TypeAwareStatus",
+          "description": "The type analysis status of the run."
         },
         "mode": {
           "type": "string",
@@ -6680,6 +7607,7 @@
               "parse-error",
               "stale-baseline",
               "surviving-mutants",
+              "test-integrity-findings",
               "unused-files",
               "visibility-findings"
             ]
@@ -6719,14 +7647,16 @@
           "items": {
             "$ref": "#/$defs/FindingRow"
           },
-          "description": "The candidates that only an untyped credit keeps: a method call, a field\naccess, or a name in macro tokens or in an attribute. They are not\nfindings. `--precise` mode decides them."
+          "description": "The candidates that only an untyped credit keeps: a method call, a field\naccess, or a name in macro tokens or in an attribute. They are not\nfindings. `--precise` mode decides them. It also has the candidates that\ncode in a gap of the graph can use, see `graph.gaps`."
         }
       },
       "required": [
+        "protocol_version",
         "schema_version",
         "version",
         "kind",
         "language",
+        "type_aware",
         "mode",
         "total_issues",
         "summary",
@@ -6765,19 +7695,32 @@
           "format": "uint",
           "minimum": 0,
           "description": "The undecided candidates."
+        },
+        "held": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "description": "The undecided candidates that code in a gap can use. `--precise` mode\ndoes not decide them."
         }
       },
       "required": [
         "dead_public",
         "unnecessary_public",
         "unnecessary_restricted_visibility",
-        "undecided"
+        "undecided",
+        "held"
       ],
       "description": "The count of each finding kind."
     },
     "VisibilityTrace": {
       "type": "object",
       "properties": {
+        "protocol_version": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "The version of the shared report protocol."
+        },
         "schema_version": {
           "type": "integer",
           "format": "uint32",
@@ -6809,6 +7752,7 @@
         }
       },
       "required": [
+        "protocol_version",
         "schema_version",
         "version",
         "kind",
@@ -6887,10 +7831,24 @@
       "description": "The run of the survivors against the tests of each workspace member."
     },
     "document-agent": {
-      "$ref": "#/$defs/AgentReport"
+      "allOf": [
+        {
+          "$ref": "#/$defs/AgentReport"
+        },
+        {
+          "$ref": "#/$defs/ReportHeader"
+        }
+      ]
     },
     "document-agent-status": {
-      "$ref": "#/$defs/AgentStatus"
+      "allOf": [
+        {
+          "$ref": "#/$defs/AgentStatus"
+        },
+        {
+          "$ref": "#/$defs/ReportHeader"
+        }
+      ]
     },
     "document-api": {
       "allOf": [
@@ -6918,6 +7876,9 @@
               }
             }
           }
+        },
+        {
+          "$ref": "#/$defs/ReportHeader"
         }
       ]
     },
@@ -6982,6 +7943,9 @@
               }
             }
           }
+        },
+        {
+          "$ref": "#/$defs/ReportHeader"
         }
       ]
     },
@@ -7011,6 +7975,9 @@
               }
             }
           }
+        },
+        {
+          "$ref": "#/$defs/ReportHeader"
         }
       ]
     },
@@ -7072,6 +8039,9 @@
               }
             }
           }
+        },
+        {
+          "$ref": "#/$defs/ReportHeader"
         }
       ]
     },
@@ -7133,6 +8103,9 @@
               }
             }
           }
+        },
+        {
+          "$ref": "#/$defs/ReportHeader"
         }
       ]
     },
@@ -7162,6 +8135,19 @@
               }
             }
           }
+        },
+        {
+          "$ref": "#/$defs/ReportHeader"
+        }
+      ]
+    },
+    "document-doctor": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/DoctorReport"
+        },
+        {
+          "$ref": "#/$defs/ReportHeader"
         }
       ]
     },
@@ -7223,6 +8209,9 @@
               }
             }
           }
+        },
+        {
+          "$ref": "#/$defs/ReportHeader"
         }
       ]
     },
@@ -7252,14 +8241,31 @@
               }
             }
           }
+        },
+        {
+          "$ref": "#/$defs/ReportHeader"
         }
       ]
     },
     "document-error": {
-      "$ref": "#/$defs/ErrorOutput"
+      "allOf": [
+        {
+          "$ref": "#/$defs/ErrorOutput"
+        },
+        {
+          "$ref": "#/$defs/ReportHeader"
+        }
+      ]
     },
     "document-explain": {
-      "$ref": "#/$defs/ExplainRule"
+      "allOf": [
+        {
+          "$ref": "#/$defs/ExplainRule"
+        },
+        {
+          "$ref": "#/$defs/ReportHeader"
+        }
+      ]
     },
     "document-files": {
       "allOf": [
@@ -7319,6 +8325,9 @@
               }
             }
           }
+        },
+        {
+          "$ref": "#/$defs/ReportHeader"
         }
       ]
     },
@@ -7348,46 +8357,44 @@
               }
             }
           }
+        },
+        {
+          "$ref": "#/$defs/ReportHeader"
         }
       ]
     },
     "document-health-snapshot": {
+      "$ref": "#/$defs/HealthSnapshot"
+    },
+    "document-hooks": {
       "allOf": [
         {
-          "$ref": "#/$defs/HealthSnapshot"
+          "$ref": "#/$defs/HooksReport"
         },
         {
-          "properties": {
-            "kind": {
-              "const": "health-snapshot"
-            },
-            "language": {
-              "const": "rust"
-            },
-            "_meta": {
-              "description": "With `--explain`: the meaning, an example and the fix of each rule with a finding, keyed by rule, and the documentation address.",
-              "type": "object",
-              "properties": {
-                "rules": {
-                  "type": "object"
-                },
-                "docs": {
-                  "type": "string"
-                }
-              }
-            }
-          }
+          "$ref": "#/$defs/ReportHeader"
         }
       ]
     },
-    "document-hooks": {
-      "$ref": "#/$defs/HooksReport"
-    },
     "document-hooks-status": {
-      "$ref": "#/$defs/HooksStatus"
+      "allOf": [
+        {
+          "$ref": "#/$defs/HooksStatus"
+        },
+        {
+          "$ref": "#/$defs/ReportHeader"
+        }
+      ]
     },
     "document-init": {
-      "$ref": "#/$defs/InitReport"
+      "allOf": [
+        {
+          "$ref": "#/$defs/InitReport"
+        },
+        {
+          "$ref": "#/$defs/ReportHeader"
+        }
+      ]
     },
     "document-mutants": {
       "allOf": [
@@ -7415,6 +8422,9 @@
               }
             }
           }
+        },
+        {
+          "$ref": "#/$defs/ReportHeader"
         }
       ]
     },
@@ -7444,6 +8454,9 @@
               }
             }
           }
+        },
+        {
+          "$ref": "#/$defs/ReportHeader"
         }
       ]
     },
@@ -7505,6 +8518,29 @@
               }
             }
           }
+        },
+        {
+          "$ref": "#/$defs/ReportHeader"
+        }
+      ]
+    },
+    "document-tests-map": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/MapReport"
+        },
+        {
+          "$ref": "#/$defs/ReportHeader"
+        }
+      ]
+    },
+    "document-tests-select": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/SelectReport"
+        },
+        {
+          "$ref": "#/$defs/ReportHeader"
         }
       ]
     },
@@ -7566,6 +8602,9 @@
               }
             }
           }
+        },
+        {
+          "$ref": "#/$defs/ReportHeader"
         }
       ]
     },
@@ -7595,6 +8634,9 @@
               }
             }
           }
+        },
+        {
+          "$ref": "#/$defs/ReportHeader"
         }
       ]
     }

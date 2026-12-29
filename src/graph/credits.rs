@@ -11,7 +11,7 @@ use rustc_hash::FxHashMap;
 
 use crate::graph::extract::ItemKind;
 use crate::graph::resolve::Credit;
-use crate::graph::{CrateId, ItemId};
+use crate::graph::{CrateId, ItemId, ModuleId};
 
 /// The item kinds that a name credit can name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -28,10 +28,34 @@ pub enum NameFilter {
     Method,
     /// A field: a field access, or a field of an unknown struct.
     Field,
+    /// The tuple fields of a struct or a variant with the name: a constructor.
+    TupleField,
+    /// Each field that a struct update with `..base` needs.
+    SpreadField {
+        /// The resolved type alias, or `None` for a lookup by name.
+        alias: Option<ItemId>,
+    },
     /// A field or a method: a member name in tokens.
     Member,
     /// A `macro_rules!` macro: a macro call.
     Macro,
+    /// A constant, a unit struct or a unit variant: a bare pattern in an
+    /// `include!` file.
+    Pattern,
+    /// A trait that declares a member with the name.
+    Trait {
+        /// The module with the trait in scope, or `None` for a trait of each
+        /// module.
+        module: Option<ModuleId>,
+    },
+    /// A trait that declares a member with the name, for code in `module` that
+    /// finds the trait through a glob import in `through`.
+    TraitThrough {
+        /// The module of the code.
+        module: ModuleId,
+        /// The module of the glob import.
+        through: ModuleId,
+    },
 }
 
 impl NameFilter {
@@ -43,9 +67,13 @@ impl NameFilter {
                 kind != ItemKind::Field && !(single && kind == ItemKind::Method)
             }
             Self::Method => kind == ItemKind::Method,
-            Self::Field => kind == ItemKind::Field,
+            Self::Field | Self::TupleField | Self::SpreadField { .. } => kind == ItemKind::Field,
             Self::Member => matches!(kind, ItemKind::Field | ItemKind::Method),
             Self::Macro => kind == ItemKind::Macro,
+            Self::Pattern => {
+                matches!(kind, ItemKind::Const | ItemKind::Struct | ItemKind::Variant)
+            }
+            Self::Trait { .. } | Self::TraitThrough { .. } => kind == ItemKind::Trait,
         }
     }
 }
@@ -71,13 +99,16 @@ pub enum Scope {
     /// crate, each crate that can call the macro, and the crates that they
     /// can use.
     Expansion,
+    /// For the body of an exported macro: each crate that can call the macro, and
+    /// the crates that it can use.
+    Callers,
 }
 
 /// The key of a group: the filter, the crate of the code and the scope. The
 /// name is the inner key.
 type GroupKey = (NameFilter, CrateId, Scope);
 
-/// The credits of every import and every reference of the graph.
+/// The credits of imports and references in the module graph.
 #[derive(Debug, Default)]
 pub struct Credits {
     /// The credits of one item each.
@@ -87,6 +118,7 @@ pub struct Credits {
     /// The sites of the name credits.
     pub sites: Vec<Site>,
     index: FxHashMap<GroupKey, FxHashMap<String, usize>>,
+    trait_through: FxHashMap<usize, Vec<(ModuleId, usize)>>,
 }
 
 impl Credits {
@@ -111,6 +143,38 @@ impl Credits {
             .or_default()
             .insert(name.to_owned(), group);
         group
+    }
+
+    /// Pushes the intermediate-module sites for a trait group and caches the
+    /// `(through_module, through_group)` pairs per trait group.
+    pub fn push_trait_through_sites(
+        &mut self,
+        group: usize,
+        base: Credit,
+        build: impl FnOnce(&[ItemId]) -> Vec<(ModuleId, Vec<ItemId>)>,
+        key: impl Fn(ModuleId) -> GroupKey,
+        name: &str,
+    ) {
+        if !self.trait_through.contains_key(&group) {
+            let entries = build(&self.groups[group]);
+            let mut pairs = Vec::with_capacity(entries.len());
+            for (through, items) in entries {
+                let through_group = self.group(key(through), name, || items);
+                pairs.push((through, through_group));
+            }
+            self.trait_through.insert(group, pairs);
+        }
+        if let Some(pairs) = self.trait_through.get(&group) {
+            for &(through, through_group) in pairs {
+                self.sites.push(Site {
+                    group: through_group,
+                    credit: Credit {
+                        module: through,
+                        ..base
+                    },
+                });
+            }
+        }
     }
 
     /// The items of the group of a site.

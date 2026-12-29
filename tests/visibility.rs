@@ -733,11 +733,17 @@ fn the_members_of_an_item_with_an_attribute_macro_get_credit() {
     let dir = workspace(&[(
         "mid/src/lib.rs",
         "#[napi(object)]\n#[derive(Default, Clone)]\npub struct Options {\n    pub root: Option<String>,\n}\n\
+         #[napi(object)]\n#[derive(serde::Deserialize)]\npub struct ParsedOptions {\n    pub path: String,\n}\n\
          #[bindgen]\nimpl Options {\n    pub fn method(&self) {}\n}\n\
          #[serde(rename_all = \"camelCase\")]\n#[derive(serde::Deserialize)]\npub struct Helped {\n    pub field: u8,\n}\n",
     )]);
     let (found, _) = findings(&dir, &[]);
     assert!(!found.contains("dead-public Options::root"), "{found:?}");
+    assert!(!found.contains("dead-public ParsedOptions"), "{found:?}");
+    assert!(
+        !found.contains("unnecessary-public ParsedOptions::path"),
+        "{found:?}"
+    );
     assert!(!found.contains("dead-public Options::method"), "{found:?}");
     assert!(
         found.contains("unnecessary-public Helped::field"),
@@ -906,7 +912,9 @@ fn precise_mode_resolves_a_method_call_to_its_type() {
     let (fast, undecided) = findings(&dir, &[]);
     assert!(fast.contains("unnecessary-public A::helper"), "{fast:?}");
     assert!(undecided.contains("dead-public A::helper"), "{undecided:?}");
-    let (precise, left) = findings(&dir, &["--precise"]);
+    let (_, text) = run(&dir, &["--format", "json", "--precise"]);
+    let report: Value = serde_json::from_str(&text).expect("the output is JSON");
+    let (precise, left) = findings_from_report(&report);
     assert!(precise.contains("dead-public A::helper"), "{precise:?}");
     assert!(
         !precise.contains("unnecessary-public A::helper"),
@@ -917,6 +925,8 @@ fn precise_mode_resolves_a_method_call_to_its_type() {
         "{precise:?}"
     );
     assert!(left.is_empty(), "{left:?}");
+    assert_eq!(report["type_aware"]["enabled"], true, "{report:#}");
+    assert!(report["type_aware"]["version"].is_string(), "{report:#}");
 }
 
 /// Struct update syntax, `S { a: 1, ..Default::default() }`, needs each field
@@ -1279,6 +1289,168 @@ fn an_include_without_a_literal_path_opens_each_dependency() {
     assert_eq!(undecided, set(&["dead-public a", "dead-public b"]));
 }
 
+/// The graph does not have the uses of a file that does not parse. Such a file
+/// can name each item of its crate and each `pub` item of a dependency. It can
+/// also call a method of an indirect dependency. It cannot name a function of
+/// an indirect dependency.
+#[test]
+fn a_file_that_does_not_parse_holds_what_it_can_name() {
+    let deep = format!(
+        "fn user() {{\n    crate::api::helper();\n    mid::make().only_here();\n    {}\n}}\n",
+        "(".repeat(20_000)
+    );
+    let dir = workspace(&[
+        ("app/src/main.rs", "mod api;\nmod deep;\nfn main() {}\n"),
+        ("app/src/api.rs", "pub(crate) fn helper() {}\n"),
+        ("app/src/deep.rs", &deep),
+        (
+            "mid/src/lib.rs",
+            "pub fn make() -> base::Thing { base::Thing }\n",
+        ),
+        (
+            "base/src/lib.rs",
+            "pub struct Thing;\nimpl Thing {\n    pub fn only_here(&self) {}\n}\npub fn unrelated() {}\n",
+        ),
+    ]);
+    let (found, undecided) = findings(&dir, &[]);
+    assert_eq!(found, set(&["dead-public unrelated"]));
+    assert_eq!(
+        undecided,
+        set(&[
+            "dead-public Thing::only_here",
+            "dead-public make",
+            "unnecessary-restricted-visibility api::helper",
+        ])
+    );
+    let (_, json) = run(&dir, &["--format", "json"]);
+    let report: Value = serde_json::from_str(&json).expect("the output is JSON");
+    assert_eq!(report["summary"]["held"], 3, "{report}");
+    assert_eq!(
+        report["graph"]["gaps"],
+        serde_json::json!([{
+            "kind": "unread-file",
+            "package": "app",
+            "crate": "app",
+            "path": "app/src/deep.rs",
+            "line": null,
+            "reason": "the parse failed: TooDeep",
+        }])
+    );
+    let (_, text) = run(&dir, &["--format", "human"]);
+    assert!(
+        text.contains("3 candidates stay undecided, because"),
+        "{text}"
+    );
+    assert!(!text.contains("--precise"), "{text}");
+}
+
+/// The code behind a macro is alone in its module. It can name an item of its own
+/// crate only through a path that the build script writes. The code of `part` can
+/// also name the module of the other call.
+#[test]
+fn a_macro_that_includes_generated_code_holds_what_the_code_names() {
+    let own = GENERATING_BUILD_SCRIPT.replace("mid::from_generated", "crate::inner::helper");
+    let (public, restricted, module) = (
+        "dead-public from_generated",
+        "unnecessary-restricted-visibility inner::helper",
+        "unnecessary-restricted-visibility google::rpc",
+    );
+    for (script, free, held) in [
+        (GENERATING_BUILD_SCRIPT, restricted, public),
+        (own.as_str(), public, restricted),
+    ] {
+        let mut files = generated_code_files();
+        files.push(("app/build.rs", script));
+        files.push((
+            "app/src/main.rs",
+            "mod part {\n    tonic::include_proto!(\"g\");\n}\nmod google {\n    \
+             tonic::include_proto!(\"google\");\n    \
+             pub(crate) mod rpc {\n        tonic::include_proto!(\"google.rpc\");\n    }\n}\n\
+             mod inner {\n    pub(super) fn helper() {}\n    \
+             pub(super) fn call() { helper(); }\n}\n\
+             fn main() { part::generated(); inner::call(); }\n",
+        ));
+        let (found, undecided) = findings(&workspace(&files), &[]);
+        assert_eq!(found, set(&["dead-public unrelated", free]), "{script}");
+        assert_eq!(undecided, set(&[held, module]), "{script}");
+    }
+}
+
+/// When one target of a shared file has a gap, no target reports a finding on
+/// that file.
+#[test]
+fn a_shared_file_stays_undecided_when_one_target_has_a_gap() {
+    let deep = "(".repeat(20_000);
+    let dir = workspace(&[
+        ("app/src/lib.rs", "mod api;\n"),
+        ("app/src/main.rs", "mod api;\nmod deep;\nfn main() {}\n"),
+        ("app/src/api.rs", "pub(crate) fn helper() {}\n"),
+        ("app/src/deep.rs", &deep),
+    ]);
+    let (found, undecided) = findings(&dir, &[]);
+    assert_eq!(found, set(&[]));
+    assert_eq!(
+        undecided,
+        set(&["unnecessary-restricted-visibility api::helper"])
+    );
+}
+
+/// A gap holds the signature types of a held member, and does not open a
+/// dev-dependency of a dependency.
+#[test]
+fn a_gap_holds_signature_types_and_skips_transitive_dev_dependencies() {
+    let deep = "(".repeat(20_000);
+    let dir = workspace(&[
+        ("app/src/main.rs", "mod deep;\nfn main() {}\n"),
+        ("app/src/deep.rs", &deep),
+        (
+            "mid/src/lib.rs",
+            "pub fn make() -> base::Thing { base::Thing }\n",
+        ),
+        (
+            "base/src/lib.rs",
+            "pub struct Extra;\npub struct Thing;\nimpl Thing {\n    \
+             pub fn only_here(&self) -> Extra { Extra }\n}\n",
+        ),
+        (
+            "testing/src/lib.rs",
+            "pub struct Mock;\nimpl Mock {\n    pub fn unused_method(&self) {}\n}\n",
+        ),
+    ]);
+    let (found, undecided) = findings(&dir, &[]);
+    assert_eq!(
+        found,
+        set(&["dead-public Mock", "dead-public Mock::unused_method"])
+    );
+    assert_eq!(
+        undecided,
+        set(&[
+            "dead-public Extra",
+            "dead-public Thing::only_here",
+            "dead-public make",
+        ])
+    );
+}
+
+/// When a build script has an unread file, generated code can name any
+/// dependency of the package.
+#[test]
+fn an_unread_build_script_file_opens_each_dependency() {
+    let deep = "(".repeat(20_000);
+    let dir = workspace(&[
+        ("app/build.rs", "mod gen_code;\nfn main() {}\n"),
+        ("app/gen_code.rs", &deep),
+        (
+            "app/src/main.rs",
+            "include!(concat!(env!(\"OUT_DIR\"), \"/g.rs\"));\nfn main() {}\n",
+        ),
+        ("mid/src/lib.rs", "pub fn from_generated() {}\n"),
+    ]);
+    let (found, undecided) = findings(&dir, &[]);
+    assert_eq!(found, set(&[]));
+    assert_eq!(undecided, set(&["dead-public from_generated"]));
+}
+
 /// rust-analyzer does not search the files in the target folder, so `--precise`
 /// mode must not decide an item that generated code can name.
 #[cfg(feature = "precise")]
@@ -1313,42 +1485,11 @@ fn precise_mode_leaves_an_item_that_generated_code_can_name_undecided() {
     );
 }
 
-/// The workspace of the method call case: one candidate for `--precise`.
 #[cfg(feature = "precise")]
-fn method_call_files() -> Vec<(&'static str, &'static str)> {
-    vec![
-        ("app/src/main.rs", "fn main() { mid::run(); }\n"),
-        (
-            "mid/src/lib.rs",
-            "pub struct A;\nimpl A {\n    pub fn helper(&self) {}\n}\npub struct B;\nimpl B {\n    \
-             pub fn helper(&self) {}\n}\npub fn run() { B.helper(); }\n",
-        ),
-    ]
-}
-
-/// The output of a `--precise` run with extra environment variables.
+#[path = "visibility/precise.rs"]
+mod precise;
 #[cfg(feature = "precise")]
-fn precise_run(dir: &TempDir, extra: &[&str], env: &[(&str, &str)]) -> (Option<i32>, String) {
-    let mut command = Command::cargo_bin("cargo-fallow").expect("find the binary");
-    command
-        .args(["visibility", "--quiet", "--precise", "--manifest-path"])
-        .arg(dir.path().join("Cargo.toml"))
-        .args(extra)
-        .env_remove("CARGO_TARGET_DIR");
-    for (key, value) in env {
-        command.env(key, value);
-    }
-    let output = command.output().expect("run the binary");
-    (
-        output.status.code(),
-        String::from_utf8_lossy(&output.stdout).into_owned(),
-    )
-}
-
-/// The environment variable that makes the worker simulate a fault. Only the
-/// tests set it.
-#[cfg(feature = "precise")]
-const FAULT: &str = "CARGO_FALLOW_PRECISE_TEST_FAULT";
+use precise::{FAULT, method_call_files, precise_run};
 
 /// Without the source of the standard library, rust-analyzer does not know
 /// the standard types, and it misses uses. The run stops with exit code 2.
@@ -1459,31 +1600,47 @@ fn a_failed_worker_is_visible_in_the_exit_code_and_in_sarif() {
     );
 }
 
-/// A worker that hangs stops at the time limit. The run reports the limit, and
-/// no worker process stays.
 #[cfg(all(feature = "precise", unix))]
 #[test]
 fn a_hung_worker_stops_at_the_time_limit_and_leaves_no_process() {
-    let dir = workspace(&method_call_files());
-    let pid_file = dir.path().join("worker.pid");
-    let pid_text = pid_file.to_string_lossy().into_owned();
-    let (code, text) = precise_run(
-        &dir,
-        &["--format", "json", "--precise-timeout", "1"],
-        &[
-            (FAULT, "hang"),
-            ("CARGO_FALLOW_PRECISE_TEST_PID_FILE", &pid_text),
-        ],
-    );
-    assert_eq!(code, Some(0), "{text}");
-    let report: Value = serde_json::from_str(&text).expect("the output is JSON");
+    let (code, report) =
+        precise::stopped_worker("hang", &["--format", "json", "--precise-timeout", "1"], 15);
+    assert_eq!(code, Some(0), "{report}");
     assert_eq!(report["precise"]["status"], "time_limit", "{report}");
-    let pid = fs::read_to_string(&pid_file).expect("the worker wrote its process id");
-    let alive = std::process::Command::new("ps")
-        .args(["-o", "pid=", "-p", pid.trim()])
-        .output()
-        .is_ok_and(|output| !output.stdout.is_empty());
-    assert!(!alive, "the worker {pid} still runs");
+}
+
+#[cfg(all(feature = "precise", unix))]
+#[test]
+fn a_worker_over_the_memory_limit_is_stopped_and_leaves_no_process() {
+    let mut args = vec![
+        "--format",
+        "json",
+        "--precise-memory-limit",
+        "64",
+        "--precise-timeout",
+        "60",
+    ];
+    let (code, report) = precise::stopped_worker("grow", &args, 30);
+    assert_eq!(code, Some(0), "{report}");
+    let summary = &report["precise"];
+    assert_eq!(summary["status"], "memory_limit", "{summary}");
+    assert!(
+        summary["candidates"].as_u64().is_some_and(|n| n > 0),
+        "{summary}"
+    );
+    assert_eq!(summary["left"], summary["candidates"], "{summary}");
+    assert_eq!(summary["reported"], 0, "{summary}");
+    assert!(
+        summary["message"]
+            .as_str()
+            .is_some_and(|s| s.contains("MemoryLimit")),
+        "{summary}"
+    );
+
+    args.push("--fail-on-issues");
+    let (code, error) = precise::stopped_worker("grow", &args, 30);
+    assert_eq!(code, Some(2), "{error}");
+    assert_eq!(error["code"], "CARGO_FALLOW_PRECISE_FAILED", "{error}");
 }
 
 /// The JSON report is the same in each run, except the run times.

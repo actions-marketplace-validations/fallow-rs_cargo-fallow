@@ -1,101 +1,70 @@
 //! The command-line interface.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use clap::error::ErrorKind;
+use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use fallow_report_protocol::exit_code::{EXIT_INVALID_INPUT, EXIT_OK};
 
 use crate::error::{CliError, ErrorCode};
+use crate::format::Format;
 use crate::mutation::guard::{DEFAULT_LIMIT_MIB, DEFAULT_LOW_PERCENT};
 use crate::mutation::kill_matrix::proposal::Weight;
-use crate::mutation::run::{TierChoice, safe_jobs};
+use crate::mutation::run::{TierChoice, safe_build_jobs, safe_jobs};
+use crate::visibility::config::{VisibilityOptions, parse_production};
+use crate::workspace::CargoArgs;
+
+/// The structure subcommands.
+#[derive(Debug, Subcommand)]
+pub enum StructureCommand {
+    /// Check the crate, module, source, item, re-export and cfg rules in
+    /// `[workspace.metadata.fallow.boundaries]`.
+    Boundaries(crate::structure::BoundariesArgs),
+    /// Report large files and functions. With `--base` or `--staged`, also report
+    /// a file over the line limit that grew.
+    Size(crate::structure::SizeArgs),
+    /// Report functions over the cyclomatic or the cognitive complexity limit.
+    Complexity(crate::structure::ComplexityArgs),
+    /// Find duplicated code in the normalized token streams of the workspace.
+    Dupes(crate::structure::DupesArgs),
+    /// Report the public API changes of the published libraries between the
+    /// merge base of a ref and HEAD: added, removed and changed items, and
+    /// crate and feature changes.
+    Api(crate::api::ApiArgs),
+}
+
+impl StructureCommand {
+    /// The output format of the subcommand.
+    pub const fn format(&self) -> Format {
+        self.common().format
+    }
+
+    const fn common(&self) -> &crate::structure::CommonArgs {
+        match self {
+            Self::Boundaries(args) => &args.common,
+            Self::Size(args) => &args.common,
+            Self::Complexity(args) => &args.common,
+            Self::Dupes(args) => &args.common,
+            Self::Api(args) => &args.common,
+        }
+    }
+}
 
 /// The name that Cargo passes as the first argument to a subcommand binary.
 const CARGO_SUBCOMMAND: &str = "fallow";
-
-/// The output format.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum Format {
-    /// A short summary for a person.
-    Human,
-    /// The report as JSON.
-    Json,
-    /// A SARIF 2.1.0 log.
-    Sarif,
-    /// A CodeClimate report: a JSON array of issues, for GitLab code quality.
-    Codeclimate,
-    /// One line for each finding: `path:line:col: rule: message`.
-    Compact,
-    /// Markdown with a gate table and one table for each check, for a pull
-    /// request body.
-    Markdown,
-    /// GitHub workflow commands: one annotation for each finding, at most 50,
-    /// the errors first.
-    GithubAnnotations,
-    /// A GitHub job summary in markdown: the gate table and the findings.
-    GithubSummary,
-    /// A flat SVG badge with the health grade. Only `check` gives it, and it
-    /// exits 0 also when a gate fails.
-    Badge,
-}
-
-/// The value parser of `--format` for a command with only human and JSON
-/// output, so the help lists only these two values.
-pub fn human_or_json() -> impl clap::builder::TypedValueParser<Value = Format> {
-    use clap::builder::TypedValueParser as _;
-    clap::builder::PossibleValuesParser::new(["human", "json"]).map(|value| {
-        if value == "json" {
-            Format::Json
-        } else {
-            Format::Human
-        }
-    })
-}
-
-/// The options of the `visibility` command.
-#[derive(Debug, Clone)]
-pub struct VisibilityOptions {
-    /// The `Cargo.toml` of the workspace, when the user gave one.
-    pub manifest_path: Option<PathBuf>,
-    /// The output format.
-    pub format: Format,
-    /// True when progress lines stay hidden.
-    pub quiet: bool,
-    /// The production binaries, as `(package, bin)`. Empty means every binary.
-    pub production: Vec<(String, String)>,
-    /// The library crates whose public items are an external API.
-    pub exclude: Vec<String>,
-    /// The libraries whose exported items are an external API, as crate or
-    /// package names with `*` globs. `None` means each library that a
-    /// registry can publish.
-    pub public: Option<Vec<String>>,
-    /// True when the fields of one struct change visibility as a group.
-    pub uniform_fields: bool,
-    /// The manifests of the consumer workspaces, relative to the workspace
-    /// root. `None` means `fuzz/Cargo.toml` when it exists.
-    pub consumers: Option<Vec<String>>,
-    /// The finding kinds to report. Empty means each kind.
-    pub kinds: Vec<crate::visibility::FindingKind>,
-    /// True when a finding fails the run.
-    pub fail_on_issues: bool,
-    /// The scope flags: `--changed-since` and the baseline flags.
-    pub scope: crate::scope::ScopeArgs,
-    /// The limits of `--precise` mode, or `None` for the fast mode.
-    pub precise: Option<crate::visibility::precise::Limits>,
-    /// The flags for each `cargo metadata` call, for example `--offline`.
-    pub cargo_flags: Vec<String>,
-    /// The item path of `--trace`, as `crate::path`.
-    pub trace: Option<String>,
-}
 
 /// The result of argument parsing.
 #[derive(Debug)]
 pub enum Parsed {
     /// Run `check` with these options.
-    Run(crate::check::Options),
+    Run {
+        /// The check options.
+        options: crate::check::Options,
+        /// True when `--preview` is active.
+        preview: bool,
+    },
     /// Run the `mutants` command with these options.
     Mutants(Box<crate::mutation::run::Options>),
     /// Run the visibility check.
@@ -106,6 +75,8 @@ pub enum Parsed {
     Deps(crate::deps::Options),
     /// Write a starting configuration.
     Init(crate::init::InitArgs),
+    /// Check workspace setup, hooks, agent files and CI/script invocations.
+    Doctor(crate::doctor::DoctorArgs),
     /// Explain one rule.
     Explain(crate::explain::ExplainArgs),
     /// Apply the fixable actions.
@@ -113,13 +84,15 @@ pub enum Parsed {
     /// Run the unused file check.
     Files(crate::files::FilesArgs),
     /// Run one structure check: boundaries, size, complexity or dupes.
-    Structure(Box<crate::structure::Command>),
+    Structure(Box<StructureCommand>),
     /// Run the hidden watchdog of the memory guard.
     Watchdog {
         /// The file that lists the root of each process tree.
         roots: PathBuf,
         /// The folder of the run.
         sweep: Option<PathBuf>,
+        /// Another folder whose processes are swept, but never removed.
+        extra_sweep: Option<PathBuf>,
         /// True when the folder of the run goes when the parent is gone.
         remove: bool,
     },
@@ -129,6 +102,8 @@ pub enum Parsed {
     Hooks(crate::hooks::Command),
     /// Run one `agent` subcommand.
     Agent(crate::agent::Command),
+    /// Run one `tests` subcommand.
+    Tests(crate::affected::Command),
     /// Stop with this exit code. The parser already wrote its output.
     Exit(u8),
 }
@@ -178,6 +153,10 @@ enum Command {
     /// Cargo.toml and writes `fallow-baseline.json`. `--ci github` prints a
     /// workflow file.
     Init(crate::init::InitArgs),
+    /// Check workspace setup, hook and agent installation health, and CI
+    /// workflows or scripts that run multiple `cargo fallow` analysis commands
+    /// in sequence instead of one `cargo fallow check` pass.
+    Doctor(crate::doctor::DoctorArgs),
     /// Explain a rule: its meaning, an example and the fix.
     ///
     /// `--format json` gives `rule`, `check`, `severity`, `meaning`, `example`,
@@ -208,7 +187,7 @@ enum Command {
     #[command(hide = true, name = "visibility-precise-worker")]
     PreciseWorker(crate::visibility::precise::WorkerArgs),
     #[command(flatten)]
-    Structure(crate::structure::Command),
+    Structure(StructureCommand),
     /// Print the JSON Schema of each JSON document that the tool writes: the
     /// report of each command, the baseline file and the error document.
     Schema,
@@ -228,6 +207,14 @@ enum Command {
     /// unless you give `--force`.
     #[command(subcommand)]
     Agent(crate::agent::Command),
+    /// Run only the tests that a change can affect.
+    ///
+    /// `map` runs each test once with coverage and writes a map from each
+    /// function to the tests that run it. `select` compares the working tree
+    /// with the commit of the newest map and prints the tests to run, also as
+    /// a nextest filter expression.
+    #[command(subcommand)]
+    Tests(crate::affected::Command),
     /// Kill the test processes when the parent process dies. The memory guard
     /// starts this command.
     #[command(hide = true, name = "mutation-watchdog")]
@@ -237,6 +224,9 @@ enum Command {
         /// The folder of the run. A test binary in this folder dies with the parent.
         #[arg(long, value_name = "DIR")]
         sweep: Option<PathBuf>,
+        /// Another folder whose processes die with the parent. The watchdog does not remove this folder.
+        #[arg(long, value_name = "DIR")]
+        sweep_only: Option<PathBuf>,
         /// Remove the folder of the run when the parent is gone.
         #[arg(long)]
         remove: bool,
@@ -263,10 +253,18 @@ struct MutantsArgs {
     #[arg(long, short = 'p')]
     package: Option<String>,
     /// A new folder for the copies and the build output. An existing folder or a
-    /// symlink is an error. The folder stays after the run. Without this flag the
-    /// run uses a temporary folder.
+    /// symlink is an error, and so is a folder inside the workspace that is not under
+    /// its target folder. The folder stays after the run. Without this flag the run
+    /// uses a temporary folder.
     #[arg(long, value_name = "PATH")]
     work_dir: Option<PathBuf>,
+    /// A dedicated Cargo target folder to reuse dependency builds across runs.
+    /// The command creates the folder when it does not exist, locks it
+    /// exclusively during the run, and cleans mutated package artifacts between
+    /// builds. A symlink, a shared folder writable by other users, or a folder
+    /// in use by another run is an error.
+    #[arg(long, value_name = "PATH")]
+    target_cache: Option<PathBuf>,
     /// The output format.
     #[arg(long, value_enum, default_value_t = Format::Human)]
     format: Format,
@@ -294,7 +292,7 @@ struct MutantsArgs {
     inspect: Option<String>,
     /// With `--inspect`: read the coverage map only from the cache. The command then
     /// compiles nothing and runs no test. Exit 2 when the cache has no map.
-    #[arg(long, requires = "inspect")]
+    #[arg(long, requires = "inspect", conflicts_with = "target_cache")]
     no_build: bool,
     /// List the mutants of the package, and run nothing. The command compiles
     /// nothing and runs no test. Each mutant has the status `pending`, or `excluded`
@@ -302,6 +300,7 @@ struct MutantsArgs {
     #[arg(long, conflicts_with_all = [
         "fail_on_survivors", "timeout", "time_budget", "max_mutants", "no_retry",
         "no_doctests", "no_run", "keep_work_dir", "test_workspace", "kill_matrix",
+        "target_cache",
     ])]
     list: bool,
     /// The mutants to run.
@@ -362,14 +361,14 @@ struct MutantsArgs {
     /// `--format json`.
     /// Reads no workspace, compiles nothing and runs no test.
     #[arg(long, value_name = "PATH", conflicts_with_all = [
-        "manifest_path", "package", "work_dir", "in_diff", "fail_on_survivors", "inspect",
-        "no_build", "list", "tier", "jobs", "memory_limit_mib", "low_memory_percent",
+        "manifest_path", "package", "work_dir", "target_cache", "in_diff", "fail_on_survivors",
+        "inspect", "no_build", "list", "tier", "jobs", "memory_limit_mib", "low_memory_percent",
         "no_memory_guard", "timeout", "time_budget", "max_mutants", "no_retry", "kill_matrix",
         "no_doctests", "no_schema", "no_selection", "no_cache", "no_run", "keep_work_dir",
         "test_workspace", "files", "exclude", "locked", "offline", "frozen",
     ])]
     from_report: Option<PathBuf>,
-    /// Do not run the doctests for a survivor.
+    /// Skip doctests in the baselines and for each mutant.
     #[arg(long)]
     no_doctests: bool,
     /// Run the schema operators through rebuilds, with no schema build. This is
@@ -415,6 +414,7 @@ impl From<MutantsArgs> for crate::mutation::run::Options {
             cargo_flags: args.cargo.flags(),
             package: args.package,
             work_dir: args.work_dir,
+            target_cache: args.target_cache,
             tier: match args.tier {
                 TierArg::Schema => TierChoice::Schema,
                 TierArg::Rebuild => TierChoice::Rebuild,
@@ -423,6 +423,9 @@ impl From<MutantsArgs> for crate::mutation::run::Options {
             jobs: args
                 .jobs
                 .map_or_else(|| safe_jobs(cores), |jobs| jobs as usize),
+            build_jobs: args
+                .jobs
+                .map_or_else(|| safe_build_jobs(cores), |jobs| jobs as usize),
             memory_limit_mib: args.memory_limit_mib,
             low_memory_percent: args.low_memory_percent,
             memory_guard: !args.no_memory_guard,
@@ -550,15 +553,6 @@ pub fn mutant_id_arg(value: &str) -> Result<String, String> {
     }
 }
 
-pub fn parse_production(value: &str) -> Result<(String, String), String> {
-    match value.split_once(':') {
-        Some((package, bin)) if !package.is_empty() && !bin.is_empty() => {
-            Ok((package.to_owned(), bin.to_owned()))
-        }
-        _ => Err(format!("`{value}` is not in the form PACKAGE:BIN")),
-    }
-}
-
 impl From<VisibilityArgs> for VisibilityOptions {
     fn from(args: VisibilityArgs) -> Self {
         Self {
@@ -656,10 +650,10 @@ struct CheckArgs {
         value_delimiter = ',',
         conflicts_with = "skip"
     )]
-    only: Vec<crate::check::CheckName>,
+    only: Vec<crate::runner::CheckName>,
     /// Do not run these checks. The flag takes a list with commas and can repeat.
     #[arg(long, value_enum, value_name = "CHECK", value_delimiter = ',')]
-    skip: Vec<crate::check::CheckName>,
+    skip: Vec<crate::runner::CheckName>,
     /// Exit 1 when the gate of a check that ran fails: parse-error,
     /// error-severity-findings (deps), unused-files, visibility-findings,
     /// boundary-violations, health-findings (complexity) and
@@ -678,6 +672,10 @@ struct CheckArgs {
     /// compared with HEAD.
     #[arg(long)]
     staged: bool,
+    /// Enable opt-in preview rules (such as test-integrity) at `warn` severity
+    /// unless overridden in `[workspace.metadata.fallow.rules]`.
+    #[arg(long)]
+    preview: bool,
     #[command(flatten)]
     scope: crate::scope::ScopeArgs,
     #[command(flatten)]
@@ -686,36 +684,6 @@ struct CheckArgs {
     health: crate::hotspots::HealthArgs,
     #[command(flatten)]
     coverage: crate::structure::crap::CoverageArgs,
-}
-
-/// The flags that the command gives to each of its cargo calls.
-#[derive(Debug, Clone, Copy, Default, Args)]
-pub struct CargoArgs {
-    /// Give `--locked` to each cargo call: fail when `Cargo.lock` must change.
-    #[arg(long)]
-    pub locked: bool,
-    /// Give `--offline` to each cargo call: do not use the network.
-    #[arg(long)]
-    pub offline: bool,
-    /// Give `--frozen` to each cargo call: the same as `--locked` and
-    /// `--offline`.
-    #[arg(long)]
-    pub frozen: bool,
-}
-
-impl CargoArgs {
-    /// The cargo flags that are on.
-    pub fn flags(self) -> Vec<String> {
-        [
-            (self.locked, "--locked"),
-            (self.offline, "--offline"),
-            (self.frozen, "--frozen"),
-        ]
-        .into_iter()
-        .filter(|(on, _)| *on)
-        .map(|(_, flag)| flag.to_owned())
-        .collect()
-    }
 }
 
 impl From<CheckArgs> for crate::check::Options {
@@ -756,6 +724,7 @@ pub fn parse(args: &[OsString]) -> Parsed {
             Some(Command::PreciseWorker(args)) => Parsed::PreciseWorker(args),
             Some(Command::Deps(args)) => Parsed::Deps(args.into()),
             Some(Command::Init(args)) => Parsed::Init(args),
+            Some(Command::Doctor(args)) => Parsed::Doctor(args),
             Some(Command::Explain(args)) => Parsed::Explain(args),
             Some(Command::Fix(args)) => Parsed::Fix(args),
             Some(Command::Files(args)) => Parsed::Files(args),
@@ -763,17 +732,26 @@ pub fn parse(args: &[OsString]) -> Parsed {
             Some(Command::Schema) => Parsed::Schema,
             Some(Command::Hooks(command)) => Parsed::Hooks(command),
             Some(Command::Agent(command)) => Parsed::Agent(command),
+            Some(Command::Tests(command)) => Parsed::Tests(command),
             Some(Command::MutationWatchdog {
                 roots,
                 sweep,
+                sweep_only,
                 remove,
             }) => Parsed::Watchdog {
                 roots,
                 sweep,
+                extra_sweep: sweep_only,
                 remove,
             },
-            Some(Command::Check(check)) => Parsed::Run(check.into()),
-            None => Parsed::Run(cli.check.into()),
+            Some(Command::Check(check)) => Parsed::Run {
+                preview: check.preview,
+                options: check.into(),
+            },
+            None => Parsed::Run {
+                preview: cli.check.preview,
+                options: cli.check.into(),
+            },
         },
         Err(err) => Parsed::Exit(report_usage_error(&err, args)),
     }
@@ -788,10 +766,14 @@ fn report_usage_error(err: &clap::Error, args: &[OsString]) -> u8 {
         let _ = err.print();
         return EXIT_OK;
     }
-    if wants_json(args) {
-        CliError::new(ErrorCode::InvalidArgument, first_line(err))
-            .with_help("Run `cargo fallow --help` for the list of flags.")
-            .emit(Format::Json);
+    // These formats have the error on stdout. For each other format, clap
+    // writes its message and the usage line to stderr.
+    if let Some(format) = requested_format(args, rejected_format(err)) {
+        crate::render::error::emit(
+            &CliError::new(ErrorCode::InvalidArgument, first_line(err))
+                .with_help("Run `cargo fallow --help` for the list of flags."),
+            format,
+        );
     } else {
         // The exit code is 2 also when the write to stderr fails.
         let _ = err.print();
@@ -806,13 +788,55 @@ fn first_line(err: &clap::Error) -> String {
     line.strip_prefix("error: ").unwrap_or(line).to_owned()
 }
 
-/// True when the raw arguments ask for JSON output.
-fn wants_json(args: &[OsString]) -> bool {
-    let json = OsStr::new("json");
-    args.iter().enumerate().any(|(index, arg)| {
-        arg == "--format=json"
-            || (arg == "--format" && args.get(index + 1).map(OsString::as_os_str) == Some(json))
-    })
+/// The `--format` value that clap rejected, when the subcommand does not accept
+/// it. The command cannot write the error in that format.
+fn rejected_format(err: &clap::Error) -> Option<&str> {
+    if err.kind() != ErrorKind::InvalidValue {
+        return None;
+    }
+    if !err
+        .get(ContextKind::InvalidArg)?
+        .to_string()
+        .starts_with("--format")
+    {
+        return None;
+    }
+    match err.get(ContextKind::InvalidValue)? {
+        ContextValue::String(value) => Some(value.as_str()),
+        _ => None,
+    }
+}
+
+/// The stdout error format that the raw arguments ask for. The arguments did
+/// not parse, so this reads `--format <value>` and `--format=<value>`. `json`
+/// wins over another format so a wrapper that appends `--format json` still
+/// gets a JSON error document.
+fn requested_format(args: &[OsString], rejected: Option<&str>) -> Option<Format> {
+    let mut github = None;
+    for (index, arg) in args.iter().enumerate() {
+        let Some(rest) = arg.to_str().and_then(|text| text.strip_prefix("--format")) else {
+            continue;
+        };
+        let value = if rest.is_empty() {
+            args.get(index + 1).and_then(|next| next.to_str())
+        } else {
+            rest.strip_prefix('=')
+        };
+        let Some(value) = value else {
+            continue;
+        };
+        if rejected == Some(value) {
+            continue;
+        }
+        match Format::from_str(value, false).ok() {
+            Some(Format::Json) => return Some(Format::Json),
+            Some(format @ (Format::GithubAnnotations | Format::GithubSummary)) => {
+                github.get_or_insert(format);
+            }
+            _ => {}
+        }
+    }
+    github
 }
 
 #[cfg(test)]
@@ -832,16 +856,48 @@ mod tests {
     }
 
     #[test]
-    fn json_request_is_found_in_both_spellings() {
-        assert!(wants_json(&os(&["x", "--format", "json", "--bogus"])));
-        assert!(wants_json(&os(&["x", "--bogus", "--format=json"])));
-        assert!(!wants_json(&os(&["x", "--format", "sarif", "json"])));
-        assert!(!wants_json(&os(&["x", "--format"])));
+    fn the_requested_format_is_found_in_both_spellings() {
+        let requested = |args: &[&str]| requested_format(&os(args), None);
+        assert_eq!(
+            requested(&["x", "--format", "json", "--bogus"]),
+            Some(Format::Json)
+        );
+        assert_eq!(
+            requested(&["x", "--bogus", "--format=github-summary"]),
+            Some(Format::GithubSummary)
+        );
+        assert_eq!(requested(&["x", "--format", "sarif", "json"]), None);
+        // `json` wins when `--format` appears more than once.
+        assert_eq!(
+            requested(&["x", "--format", "human", "--format", "json"]),
+            Some(Format::Json)
+        );
+        assert_eq!(
+            requested(&["x", "--format", "human", "--format=github-annotations"]),
+            Some(Format::GithubAnnotations)
+        );
+        // A value that is no format does not count. The next one decides.
+        assert_eq!(
+            requested(&["x", "--format", "xml", "--format=json"]),
+            Some(Format::Json)
+        );
+        // A value that clap rejected for the subcommand does not count.
+        assert_eq!(
+            requested_format(
+                &os(&["x", "--format", "github-annotations"]),
+                Some("github-annotations"),
+            ),
+            None
+        );
+        assert_eq!(requested(&["x", "--format"]), None);
     }
 
     #[test]
     fn check_is_the_default_command() {
-        let Parsed::Run(options) = parse(&os(&["cargo-fallow", "--format", "sarif", "--quiet"]))
+        let Parsed::Run {
+            options,
+            preview: _,
+        } = parse(&os(&["cargo-fallow", "--format", "sarif", "--quiet"]))
         else {
             panic!("the arguments are valid");
         };
@@ -1017,6 +1073,41 @@ mod tests {
                 matches!(parse(&os(invalid)), Parsed::Exit(EXIT_INVALID_INPUT)),
                 "{invalid:?}"
             );
+        }
+    }
+
+    #[test]
+    fn only_flag_accepts_comma_and_repeated_values() {
+        use crate::fix::FixCheck;
+        for valid in [
+            &[
+                "cargo-fallow",
+                "fix",
+                "--dry-run",
+                "--only",
+                "deps,visibility",
+            ][..],
+            &[
+                "cargo-fallow",
+                "fix",
+                "--dry-run",
+                "--only",
+                "deps",
+                "--only",
+                "visibility",
+            ],
+        ] {
+            let args: Vec<OsString> = valid.iter().map(Into::into).collect();
+            let Parsed::Fix(options) = parse(&args) else {
+                panic!("expected valid fix args: {valid:?}");
+            };
+            assert_eq!(
+                options.only,
+                [FixCheck::Deps, FixCheck::Visibility],
+                "{valid:?}"
+            );
+            assert!(options.selects(FixCheck::Deps), "{valid:?}");
+            assert!(options.selects(FixCheck::Visibility), "{valid:?}");
         }
     }
 }

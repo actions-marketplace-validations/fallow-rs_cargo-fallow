@@ -8,7 +8,6 @@
 //! status `compile_error`.
 
 use std::collections::BTreeMap;
-use std::fmt::Write;
 use std::ops::Range;
 
 use ra_ap_syntax::ast::{self, HasName};
@@ -27,6 +26,9 @@ use crate::parse::{Edition, ParseOutcome, with_parsed};
 pub enum ProbeSpot {
     /// Around an expression, as `({ name; expr })`.
     Wrap(Range<usize>),
+    /// Around the body of a match arm, as `{ name; expr }`. The arm of a block needs
+    /// no comma, and parentheses around the block would then be a syntax error.
+    ArmBody(Range<usize>),
     /// Around a shorthand struct field `x`, as `x: ({ name; x })`.
     ShorthandField(Range<usize>),
     /// At the start of a block, after this offset.
@@ -144,14 +146,28 @@ impl Walk<'_> {
             return;
         };
         for &replacement in swaps {
+            let operator = token_range(&token);
+            // `a as u32 << b` does not parse, so the mutant puts the left
+            // operand in parentheses. The splice then starts at that operand.
+            let cast = binary
+                .lhs()
+                .filter(|lhs| replacement == "<<" && ends_with_cast(lhs));
+            let (range, text) = match &cast {
+                Some(lhs) => {
+                    let left = range_of(lhs.syntax());
+                    let inner = self.text.get(left.clone()).unwrap_or_default();
+                    (left.start..operator.end, format!("({inner}) {replacement}"))
+                }
+                None => (operator, replacement.to_owned()),
+            };
             self.push(Part {
                 site: binary.syntax(),
                 operator: "arithmetic-operator",
-                range: token_range(&token),
-                replacement: replacement.to_owned(),
+                range: range.clone(),
+                replacement: text,
                 under_cfg,
                 probe: ProbeSpot::Wrap(range_of(binary.syntax())),
-                schema: Some((range_of(binary.syntax()), splice(&token_range(&token)))),
+                schema: Some((range_of(binary.syntax()), splice(&range))),
             });
         }
     }
@@ -196,6 +212,15 @@ impl Walk<'_> {
             self.found.unknown_return_types += 1;
             return;
         };
+        let own_default = is_own_default(function);
+        let values: Vec<String> = values
+            .into_iter()
+            .filter(|value| !(own_default && value.contains("Default::default()")))
+            .collect();
+        if own_default && values.is_empty() {
+            self.found.unknown_return_types += 1;
+            return;
+        }
         let range = range_of(body.syntax());
         // An opaque type is one concrete type, and the arms of a switch have two
         // types, so such a mutant is only a rebuild.
@@ -252,7 +277,7 @@ impl Walk<'_> {
                 range: range_of(arm.syntax()),
                 replacement: String::new(),
                 under_cfg,
-                probe: ProbeSpot::Wrap(range_of(expr.syntax())),
+                probe: ProbeSpot::ArmBody(range_of(expr.syntax())),
                 schema: arm_guard_form(arm),
             });
         }
@@ -277,7 +302,7 @@ impl Walk<'_> {
                 range: range_of(condition.syntax()),
                 replacement: replacement.to_owned(),
                 under_cfg,
-                probe: ProbeSpot::Wrap(range_of(expr.syntax())),
+                probe: ProbeSpot::ArmBody(range_of(expr.syntax())),
                 schema: Some((
                     range_of(condition.syntax()),
                     splice(&range_of(condition.syntax())),
@@ -358,6 +383,7 @@ impl Walk<'_> {
         };
         let probe = match part.probe {
             ProbeSpot::Wrap(range) => ProbeSpot::Wrap(map(range)),
+            ProbeSpot::ArmBody(range) => ProbeSpot::ArmBody(map(range)),
             ProbeSpot::ShorthandField(range) => ProbeSpot::ShorthandField(map(range)),
             ProbeSpot::AfterBrace(offset) => ProbeSpot::AfterBrace(self.offsets.original(offset)),
         };
@@ -447,6 +473,16 @@ fn arm_guard_form(arm: &ast::MatchArm) -> Option<(Range<usize>, Shape)> {
 fn token_range(token: &SyntaxToken) -> Range<usize> {
     let range = token.text_range();
     usize::from(range.start())..usize::from(range.end())
+}
+
+/// True when the text of `expr` ends with the type of a cast, as in `a as u32`
+/// and `a * b as u32`. After such a text, `<<` starts generic arguments.
+fn ends_with_cast(expr: &ast::Expr) -> bool {
+    match expr {
+        ast::Expr::CastExpr(_) => true,
+        ast::Expr::BinExpr(binary) => binary.rhs().is_some_and(|rhs| ends_with_cast(&rhs)),
+        _ => false,
+    }
 }
 
 const fn arithmetic_swaps(kind: SyntaxKind) -> Option<&'static [&'static str]> {
@@ -708,6 +744,26 @@ fn split_top(text: &str, separator: char) -> Option<Vec<&str>> {
     Some(parts)
 }
 
+/// True for the function `default` of an `impl Default for T` block. In its
+/// body, `Default::default()` is a call of the function itself.
+fn is_own_default(function: &ast::Fn) -> bool {
+    if function.name().is_none_or(|name| name.text() != "default") {
+        return false;
+    }
+    function
+        .syntax()
+        .parent()
+        .and_then(|list| list.parent())
+        .and_then(ast::Impl::cast)
+        .and_then(|block| block.trait_())
+        .is_some_and(|of| {
+            let text = of.syntax().text().to_string();
+            text.rsplit("::")
+                .next()
+                .is_some_and(|last| last.trim() == "Default")
+        })
+}
+
 /// True for `_` and a lone binding, also `x @ _`. A binding with another
 /// subpattern, `x @ (1 | 2)`, matches only what its subpattern matches, so it is
 /// no catch-all.
@@ -771,38 +827,36 @@ pub fn apply(original: &str, range: &Range<usize>, replacement: &str) -> String 
     text
 }
 
-/// Writes a probe build of a file. Each mutant in `rewrites` gets an undefined
+/// Writes a probe build of a file. Each mutant id in `probes` gets an undefined
 /// name at its place, so the compiler reports the mutants that a build reads.
-pub fn render_probe(original: &str, rewrites: &[&Rewrite]) -> String {
+pub fn render_probe<'a>(
+    original: &str,
+    probes: impl IntoIterator<Item = (u64, &'a ProbeSpot)>,
+) -> String {
     // Each entry is an offset and a text to insert there. An outer wrap opens
     // before an inner one and closes after it.
     let mut opens: Vec<(usize, usize, String)> = Vec::new();
-    let mut closes: Vec<(usize, usize, &str)> = Vec::new();
-    for rewrite in rewrites {
-        let name = format!("{PROBE_PREFIX}{:x}", rewrite.id);
-        match &rewrite.probe {
-            ProbeSpot::Wrap(range) => {
-                let mut text = String::new();
-                // A write to a `String` cannot fail.
-                let _ = write!(text, "({{ {name}; ");
-                opens.push((range.start, usize::MAX - range.end, text));
-                closes.push((range.end, range.start, " })"));
-            }
+    let mut closes: Vec<(usize, usize, String, &str)> = Vec::new();
+    for (id, probe) in probes {
+        let name = format!("{PROBE_PREFIX}{id:x}");
+        let (range, open, close) = match probe {
+            ProbeSpot::Wrap(range) => (range, format!("({{ {name}; "), " })"),
+            ProbeSpot::ArmBody(range) => (range, format!("{{ {name}; "), " }"),
             ProbeSpot::ShorthandField(range) => {
                 let field_name = &original[range.clone()];
-                let mut text = String::new();
-                // A write to a `String` cannot fail.
-                let _ = write!(text, "{field_name}: ({{ {name}; ");
-                opens.push((range.start, usize::MAX - range.end, text));
-                closes.push((range.end, range.start, " })"));
+                (range, format!("{field_name}: ({{ {name}; "), " })")
             }
             ProbeSpot::AfterBrace(offset) => {
                 opens.push((*offset, usize::MAX, format!(" {name}; ")));
+                continue;
             }
-        }
+        };
+        closes.push((range.end, range.start, open.clone(), close));
+        opens.push((range.start, usize::MAX - range.end, open));
     }
     opens.sort();
-    closes.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+    // The text of the open orders the wraps of one range, so each close matches.
+    closes.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| (b.1, &b.2).cmp(&(a.1, &a.2))));
     let mut out = String::with_capacity(original.len() + opens.len() * 32);
     let (mut open_at, mut close_at, mut cursor) = (0, 0, 0);
     while open_at < opens.len() || close_at < closes.len() {
@@ -813,7 +867,7 @@ pub fn render_probe(original: &str, rewrites: &[&Rewrite]) -> String {
         cursor = offset;
         // A close at an offset comes first: the expression before it ends there.
         if next_close <= next_open {
-            out.push_str(closes[close_at].2);
+            out.push_str(closes[close_at].3);
             close_at += 1;
         } else {
             out.push_str(&opens[open_at].2);
@@ -1185,6 +1239,64 @@ mod tests {
     }
 
     #[test]
+    fn the_default_function_of_a_default_impl_gets_no_call_of_itself() {
+        for source in [
+            "struct S(u8);\nimpl Default for S { fn default() -> Self { S(7) } }",
+            "struct S(u8);\nimpl core::default::Default for S { fn default() -> S { S(7) } }",
+        ] {
+            let found = found(source);
+            assert!(found.rewrites.is_empty(), "{source}");
+            assert_eq!(found.unknown_return_types, 1, "{source}");
+        }
+        // Controls: `default` outside a `Default` block, and another function
+        // of a type with a `Default` block.
+        let inherent = "struct S(u8);\nimpl S { fn default() -> Self { S(7) } }";
+        assert_eq!(only_operator(inherent, "return-value").len(), 1);
+        let other = "struct S(u8);\nimpl Default for S { fn default() -> Self { S(7) } }\nimpl S { fn new() -> Self { S(1) } }";
+        assert_eq!(only_operator(other, "return-value").len(), 1);
+    }
+
+    #[test]
+    fn a_shift_to_the_left_after_a_cast_gets_parentheses() {
+        // `x as u32 << 3` does not parse: `<<` after a type starts generic arguments.
+        let source = "fn f(x: u64) { let _ = x as u32 >> 3; }";
+        assert_eq!(
+            only_operator(source, "arithmetic-operator"),
+            ["fn f(x: u64) { let _ = (x as u32) << 3; }"]
+        );
+        // The arm of the schema switch has the same text.
+        let sites = schema_sites(&found(source).rewrites);
+        let Some(site) = sites
+            .iter()
+            .find(|site| site.mutants[0].operator == "arithmetic-operator")
+        else {
+            panic!("the shift has a schema site: {sites:?}");
+        };
+        assert_eq!(
+            crate::mutation::schema::mutated_text(source, site, &site.mutants[0]),
+            "(x as u32) << 3"
+        );
+        // The cast is the last part of the left operand.
+        let nested = "fn f(a: u32, b: u64) { let _ = a * b as u32 >> 3; }";
+        assert!(
+            only_operator(nested, "arithmetic-operator")
+                .contains(&"fn f(a: u32, b: u64) { let _ = (a * b as u32) << 3; }".to_owned())
+        );
+        // Controls: no cast, and a cast that has parentheses.
+        assert_eq!(
+            only_operator("fn f(x: u32) { let _ = x >> 3; }", "arithmetic-operator"),
+            ["fn f(x: u32) { let _ = x << 3; }"]
+        );
+        assert_eq!(
+            only_operator(
+                "fn f(x: u64) { let _ = (x as u32) >> 3; }",
+                "arithmetic-operator"
+            ),
+            ["fn f(x: u64) { let _ = (x as u32) << 3; }"]
+        );
+    }
+
+    #[test]
     fn unsafe_and_bodiless_functions_get_no_return_mutant() {
         assert!(only_operator("unsafe fn f() -> u8 { 1 }", "return-value").is_empty());
         assert!(only_operator("trait T { fn f() -> u8; }", "return-value").is_empty());
@@ -1338,14 +1450,12 @@ mod tests {
 
     #[test]
     fn a_cfg_marks_the_mutant() {
-        let source = "#[cfg(any())] fn f() { let _ = 1 + 2; }";
-        assert!(found(source).rewrites.iter().all(|r| r.under_cfg));
-        assert!(
-            found("fn f() { let _ = 1 + 2; }")
-                .rewrites
-                .iter()
-                .all(|r| !r.under_cfg)
-        );
+        let under_cfg = found("#[cfg(any())] fn f() { let _ = 1 + 2; }").rewrites;
+        assert!(!under_cfg.is_empty());
+        assert!(under_cfg.iter().all(|r| r.under_cfg));
+        let plain = found("fn f() { let _ = 1 + 2; }").rewrites;
+        assert!(!plain.is_empty());
+        assert!(plain.iter().all(|r| !r.under_cfg));
     }
 
     #[test]
@@ -1381,8 +1491,8 @@ mod tests {
 
     fn all_probes(source: &str) -> String {
         let found = found(source);
-        let refs: Vec<&Rewrite> = found.rewrites.iter().collect();
-        let mut text = render_probe(source, &refs);
+        let probes = found.rewrites.iter().map(|r| (r.id, &r.probe));
+        let mut text = render_probe(source, probes);
         for rewrite in &found.rewrites {
             text = text.replace(&format!("{PROBE_PREFIX}{:x}", rewrite.id), "P");
         }
@@ -1412,6 +1522,16 @@ mod tests {
     #[test]
     fn probe_of_an_arm_wraps_only_its_expression() {
         let text = all_probes("const X: u8 = match 1 { 1 => 2, _ => 3 };");
-        assert_eq!(text, "const X: u8 = match 1 { 1 => ({ P; 2 }), _ => 3 };");
+        assert_eq!(text, "const X: u8 = match 1 { 1 => { P; 2 }, _ => 3 };");
+    }
+
+    /// The disabled code of a probe build must also parse.
+    #[test]
+    fn probe_of_a_block_arm_with_no_comma_stays_a_block() {
+        let text = all_probes("const X: u8 = match 1 { 1 => { 2 } 2 => 3 + 4, _ => 5 };");
+        assert_eq!(
+            text,
+            "const X: u8 = match 1 { 1 => { P; { 2 } } 2 => ({ P; { P; 3 + 4 } }), _ => 5 };"
+        );
     }
 }

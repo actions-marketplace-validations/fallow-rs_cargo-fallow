@@ -132,6 +132,11 @@ fn comment_that_hides_nothing_is_a_stale_suppression() {
         .collect();
     assert_eq!(rules, ["stale-suppression"], "{check}");
     assert_eq!(check["findings"][0]["severity"], "warn");
+    let (explained, _) = run(&dir, &["visibility", "--explain"]);
+    assert_eq!(
+        explained["_meta"]["rules"]["stale-suppression"]["check"], "any",
+        "{explained}"
+    );
 }
 
 #[test]
@@ -198,6 +203,77 @@ fn next_line_comment_hides_a_boundary_violation() {
     assert!(!stderr.contains("names no check"), "{stderr}");
 }
 
+/// One `items`, one `reexports` and one `cfg` rule. The file that
+/// [`graph_rules_lib`] writes has a violation of each, and a second violation of
+/// the `items` rule in a macro.
+const GRAPH_RULES: &str = r#"
+[[workspace.metadata.fallow.boundaries.items]]
+rule = "no-hidden"
+from = ["core-lib"]
+deny = ["core_lib::inner::hidden"]
+
+[[workspace.metadata.fallow.boundaries.reexports]]
+rule = "no_glob"
+from = ["core-lib"]
+deny = ["core_lib::facade"]
+
+[[workspace.metadata.fallow.boundaries.cfg]]
+rule = "miri-build"
+builds = [["test"], ["test", "miri"]]
+"#;
+
+/// The library `core`, with `marker(rule)` on the line before each violation
+/// of [`GRAPH_RULES`].
+fn graph_rules_lib(marker: impl Fn(&str) -> String) -> String {
+    format!(
+        "pub mod inner {{\n    pub fn hidden() {{}}\n}}\n\
+         pub mod facade {{\n    pub struct Item;\n}}\n\
+         {}\npub use facade::*;\n\
+         {}\nmacro_rules! hop {{\n    () => {{ pub use crate::inner::hidden; }};\n}}\n\
+         pub fn used() {{\n{}\n    crate::inner::hidden();\n}}\n\
+         #[cfg(all(test, not(miri)))]\nmod helpers {{\n    pub fn parse() {{}}\n}}\n\
+         #[cfg(test)]\nmod checks {{\n    fn call() {{\n{}\n        crate::helpers::parse();\n    }}\n}}\n",
+        marker("no_glob"),
+        marker("no-hidden"),
+        marker("no-hidden"),
+        marker("miri-build"),
+    )
+}
+
+#[test]
+fn the_name_of_an_item_reexport_or_cfg_rule_works_in_a_comment_and_in_the_rules_table() {
+    let plain = graph_rules_lib(|_| String::new());
+    let dir = workspace(GRAPH_RULES, &[("core/src/lib.rs", &plain)]);
+    let (report, stderr) = run(&dir, &["boundaries"]);
+    let mut kinds = findings(&report);
+    kinds.sort();
+    assert_eq!(
+        kinds,
+        [
+            "cfg-path core/src/lib.rs",
+            "glob-reexport core/src/lib.rs",
+            "item-path core/src/lib.rs",
+            "item-path core/src/lib.rs"
+        ],
+        "{report} {stderr}"
+    );
+
+    let marked = graph_rules_lib(|rule| format!("// fallow-ignore-next-line {rule}"));
+    let dir = workspace(GRAPH_RULES, &[("core/src/lib.rs", &marked)]);
+    let (report, stderr) = run(&dir, &["boundaries"]);
+    assert_eq!(findings(&report), Vec::<String>::new(), "{report}");
+    assert_eq!(report["suppressed"], 4, "{report}");
+    assert!(!stderr.contains("names no check"), "{stderr}");
+
+    let levels = format!(
+        "{GRAPH_RULES}\n[workspace.metadata.fallow.rules]\n\
+         no-hidden = \"off\"\nno-glob = \"off\"\nmiri-build = \"off\"\n"
+    );
+    let dir = workspace(&levels, &[("core/src/lib.rs", &plain)]);
+    let (report, _) = run(&dir, &["boundaries"]);
+    assert_eq!(report["total_issues"], 0, "{report}");
+}
+
 #[test]
 fn a_narrowed_run_and_size_without_a_base_judge_no_stale_comment() {
     let core = "pub fn used() {}\n// fallow-ignore-next-line unnecessary_public\npub fn helper() {}\n// fallow-ignore-next-line grown-file\nfn f() {}\n";
@@ -213,6 +289,60 @@ fn a_narrowed_run_and_size_without_a_base_judge_no_stale_comment() {
             .all(|finding| finding["rule"] != "stale-suppression"),
         "{check}"
     );
+}
+
+#[test]
+fn a_run_judges_only_the_comments_of_the_rules_that_it_looks_for() {
+    let core = "\
+pub fn used() {}
+// fallow-ignore-next-line visibility
+fn a() {}
+// fallow-ignore-next-line unnecessary-public
+fn b() {}
+// fallow-ignore-next-line unnecessary_restricted_visibility
+fn c() {}
+// fallow-ignore-next-line dead-public
+fn d() {}
+// fallow-ignore-next-line complexity-crap
+fn e() {}
+// fallow-ignore-next-line complexity, complexity-crap
+fn f() {}
+// fallow-ignore-next-line complexity
+fn g() {}
+";
+    let dir = workspace(
+        "\n[workspace.metadata.fallow.visibility]\nkinds = [\"dead-public\"]\n",
+        &[("core/src/lib.rs", core)],
+    );
+    let stale_lines = |report: &Value| -> Vec<u64> {
+        report["stale_suppressions"]
+            .as_array()
+            .map_or_default(|rows| rows.iter().filter_map(|row| row["line"].as_u64()).collect())
+    };
+
+    let (vis, _) = run(&dir, &["visibility"]);
+    assert_eq!(stale_lines(&vis), [8], "{vis}");
+
+    let (check_vis, _) = run(&dir, &["check", "--only", "visibility"]);
+    let check_lines: Vec<u64> = check_vis["findings"]
+        .as_array()
+        .expect("findings is an array")
+        .iter()
+        .filter(|finding| finding["rule"] == "stale-suppression")
+        .filter_map(|finding| finding["location"]["line"].as_u64())
+        .collect();
+    assert_eq!(check_lines, [8], "{check_vis}");
+
+    let (complexity, _) = run(&dir, &["complexity"]);
+    assert_eq!(stale_lines(&complexity), [14], "{complexity}");
+
+    // Listing every visibility kind still judges the check-level `visibility` comment.
+    let all_kinds = workspace(
+        "\n[workspace.metadata.fallow.visibility]\nkinds = [\"dead-public\", \"unnecessary-public\", \"unnecessary-restricted-visibility\"]\n",
+        &[("core/src/lib.rs", core)],
+    );
+    let (vis_all, _) = run(&all_kinds, &["visibility"]);
+    assert_eq!(stale_lines(&vis_all), [2, 4, 6, 8], "{vis_all}");
 }
 
 #[test]
@@ -235,4 +365,31 @@ fn sarif_names_the_stale_suppression_rule() {
             .any(|rule| rule["id"] == "stale-suppression"),
         "{sarif}"
     );
+}
+
+#[test]
+fn comment_in_a_skipped_package_is_not_stale() {
+    let dir = workspace(
+        "",
+        &[
+            ("core/src/lib.rs", "pub fn used() {}\n"),
+            ("app/src/extra.rs", "// fallow-ignore-file unused-file\n"),
+        ],
+    );
+    let manifest = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n\n[dependencies]\n# fallow-ignore-next-line unused-dependency\ncore-lib = { path = \"../core\" }\n";
+    write(dir.path(), "app/Cargo.toml", manifest);
+    write(dir.path(), "app/src/main.rs", "fn main( {\n");
+
+    let (deps, _) = run(&dir, &["deps"]);
+    assert_eq!(deps["skipped"][0]["package"], "app", "{deps}");
+    assert_eq!(deps["suppressed"], 0, "{deps}");
+    assert!(deps.get("stale_suppressions").is_none(), "{deps}");
+
+    let (files, _) = run(&dir, &["files"]);
+    assert_eq!(
+        files["summary"]["skipped_packages"][0]["package"], "app",
+        "{files}"
+    );
+    assert_eq!(files["suppressed"], 0, "{files}");
+    assert!(files.get("stale_suppressions").is_none(), "{files}");
 }

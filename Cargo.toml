@@ -1,8 +1,8 @@
 [package]
 name = "cargo-fallow"
-version = "0.6.0"
+version = "0.8.0"
 edition = "2024"
-# The floor of fallow-report-protocol.
+# The floor of the pinned ra_ap_parser and ra_ap_syntax crates.
 rust-version = "1.98"
 license = "MIT"
 description = "Keep Rust workspaces clean: unused dependencies, visibility leaks, duplication, boundaries, complexity, and mutation testing"
@@ -20,6 +20,181 @@ include = ["/src/**/*.rs", "/src/hooks/gate.sh", "/skills/cargo-fallow/SKILL.md"
 [workspace]
 exclude = ["tests/fixtures", "fuzz"]
 
+# The module rules of this repository. `cargo fallow boundaries` reads them,
+# and the `boundaries` step of github-action.yml fails on a violation.
+#
+# Each of the next four modules uses only the modules in `allow`, so it cannot
+# enter an import cycle. Add a module to `allow` only when that module is also
+# outside each import cycle.
+[[workspace.metadata.fallow.boundaries.modules]]
+rule = "parse-uses-only-allowed-modules"
+package = "cargo-fallow"
+from = ["crate::parse"]
+deny = ["crate"]
+allow = ["crate::parse"]
+
+[[workspace.metadata.fallow.boundaries.modules]]
+rule = "attrs-uses-only-allowed-modules"
+package = "cargo-fallow"
+from = ["crate::attrs"]
+deny = ["crate"]
+allow = ["crate::attrs"]
+
+[[workspace.metadata.fallow.boundaries.modules]]
+rule = "finding-uses-only-allowed-modules"
+package = "cargo-fallow"
+from = ["crate::finding"]
+deny = ["crate"]
+allow = ["crate::finding", "crate::registry"]
+
+[[workspace.metadata.fallow.boundaries.modules]]
+rule = "report-uses-only-allowed-modules"
+package = "cargo-fallow"
+from = ["crate::report"]
+deny = ["crate"]
+allow = ["crate::report"]
+
+# The layers of the modules, see "Module layers" in CONTRIBUTING.md. A module
+# uses only its own layer and the lower layers.
+
+[[workspace.metadata.fallow.boundaries.modules]]
+rule = "layer-l0"
+package = "cargo-fallow"
+from = ["crate::error", "crate::finding", "crate::report", "crate::registry", "crate::fsio", "crate::work", "crate::format", "crate::console"]
+deny = ["crate"]
+allow = [
+    "crate::error", "crate::finding", "crate::report", "crate::registry", "crate::fsio", "crate::work", "crate::format", "crate::console",
+]
+
+[[workspace.metadata.fallow.boundaries.modules]]
+rule = "layer-l1"
+package = "cargo-fallow"
+from = ["crate::parse", "crate::attrs", "crate::modules", "crate::macro_modules", "crate::workspace", "crate::diff"]
+deny = ["crate"]
+allow = [
+    "crate::error", "crate::finding", "crate::report", "crate::registry", "crate::fsio", "crate::work", "crate::format", "crate::console",
+    "crate::parse", "crate::attrs", "crate::modules", "crate::macro_modules", "crate::workspace", "crate::diff",
+]
+
+[[workspace.metadata.fallow.boundaries.modules]]
+rule = "layer-l2"
+package = "cargo-fallow"
+from = ["crate::source_set", "crate::graph"]
+deny = ["crate"]
+allow = [
+    "crate::error", "crate::finding", "crate::report", "crate::registry", "crate::fsio", "crate::work", "crate::format", "crate::console",
+    "crate::parse", "crate::attrs", "crate::modules", "crate::macro_modules", "crate::workspace", "crate::diff",
+    "crate::source_set", "crate::graph",
+]
+
+[[workspace.metadata.fallow.boundaries.modules]]
+rule = "layer-l3"
+package = "cargo-fallow"
+from = ["crate::rules", "crate::suppress", "crate::baseline", "crate::gates", "crate::scope", "crate::policy", "crate::section", "crate::rule_texts"]
+deny = ["crate"]
+allow = [
+    "crate::error", "crate::finding", "crate::report", "crate::registry", "crate::fsio", "crate::work", "crate::format", "crate::console",
+    "crate::parse", "crate::attrs", "crate::modules", "crate::macro_modules", "crate::workspace", "crate::diff",
+    "crate::source_set", "crate::graph",
+    "crate::rules", "crate::suppress", "crate::baseline", "crate::gates", "crate::scope", "crate::policy", "crate::section", "crate::rule_texts",
+]
+
+[[workspace.metadata.fallow.boundaries.modules]]
+rule = "layer-l4"
+package = "cargo-fallow"
+from = ["crate::deps", "crate::files", "crate::visibility", "crate::structure", "crate::api", "crate::hotspots", "crate::health", "crate::trace", "crate::test_integrity"]
+deny = ["crate"]
+allow = [
+    "crate::error", "crate::finding", "crate::report", "crate::registry", "crate::fsio", "crate::work", "crate::format", "crate::console",
+    "crate::parse", "crate::attrs", "crate::modules", "crate::macro_modules", "crate::workspace", "crate::diff",
+    "crate::source_set", "crate::graph",
+    "crate::rules", "crate::suppress", "crate::baseline", "crate::gates", "crate::scope", "crate::policy", "crate::section", "crate::rule_texts",
+    "crate::deps", "crate::files", "crate::visibility", "crate::structure", "crate::api", "crate::hotspots", "crate::health", "crate::trace", "crate::test_integrity",
+    # `visibility::precise` runs its worker under the memory guard and process
+    # runner of `mutation`, which stays in `mutation` because `guard.rs` reads
+    # `mutation::target_cache::LOCK_FILE`.
+    # Imports in `src/visibility/precise/mod.rs`: `crate::mutation::guard` and
+    # `crate::mutation::process`.
+    "crate::mutation::guard",
+    "crate::mutation::process",
+]
+
+[[workspace.metadata.fallow.boundaries.modules]]
+rule = "layer-l5"
+package = "cargo-fallow"
+from = ["crate::runner", "crate::part"]
+deny = ["crate"]
+allow = [
+    "crate::error", "crate::finding", "crate::report", "crate::registry", "crate::fsio", "crate::work", "crate::format", "crate::console",
+    "crate::parse", "crate::attrs", "crate::modules", "crate::macro_modules", "crate::workspace", "crate::diff",
+    "crate::source_set", "crate::graph",
+    "crate::rules", "crate::suppress", "crate::baseline", "crate::gates", "crate::scope", "crate::policy", "crate::section", "crate::rule_texts",
+    "crate::deps", "crate::files", "crate::visibility", "crate::structure", "crate::api", "crate::hotspots", "crate::health", "crate::trace", "crate::test_integrity",
+    "crate::runner", "crate::part",
+    "crate::mutation", "crate::affected",
+]
+
+[[workspace.metadata.fallow.boundaries.modules]]
+rule = "layer-l6"
+package = "cargo-fallow"
+from = ["crate::render"]
+deny = ["crate"]
+allow = [
+    "crate::error", "crate::finding", "crate::report", "crate::registry", "crate::fsio", "crate::work", "crate::format", "crate::console",
+    "crate::parse", "crate::attrs", "crate::modules", "crate::macro_modules", "crate::workspace", "crate::diff",
+    "crate::source_set", "crate::graph",
+    "crate::rules", "crate::suppress", "crate::baseline", "crate::gates", "crate::scope", "crate::policy", "crate::section", "crate::rule_texts",
+    "crate::deps", "crate::files", "crate::visibility", "crate::structure", "crate::api", "crate::hotspots", "crate::health", "crate::trace", "crate::test_integrity",
+    "crate::runner", "crate::part",
+    "crate::render",
+    "crate::mutation", "crate::affected",
+]
+
+[[workspace.metadata.fallow.boundaries.modules]]
+rule = "layer-l7"
+package = "cargo-fallow"
+from = ["crate::check", "crate::fix", "crate::init", "crate::hooks", "crate::agent", "crate::doctor"]
+deny = ["crate"]
+allow = [
+    "crate::error", "crate::finding", "crate::report", "crate::registry", "crate::fsio", "crate::work", "crate::format", "crate::console",
+    "crate::parse", "crate::attrs", "crate::modules", "crate::macro_modules", "crate::workspace", "crate::diff",
+    "crate::source_set", "crate::graph",
+    "crate::rules", "crate::suppress", "crate::baseline", "crate::gates", "crate::scope", "crate::policy", "crate::section", "crate::rule_texts",
+    "crate::deps", "crate::files", "crate::visibility", "crate::structure", "crate::api", "crate::hotspots", "crate::health", "crate::trace", "crate::test_integrity",
+    "crate::runner", "crate::part",
+    "crate::render",
+    "crate::check", "crate::fix", "crate::init", "crate::hooks", "crate::agent", "crate::doctor",
+    "crate::mutation", "crate::affected",
+]
+
+[[workspace.metadata.fallow.boundaries.modules]]
+rule = "side-trees"
+package = "cargo-fallow"
+from = ["crate::mutation", "crate::affected"]
+deny = ["crate"]
+allow = [
+    "crate::error", "crate::finding", "crate::report", "crate::registry", "crate::fsio", "crate::work", "crate::format", "crate::console",
+    "crate::parse", "crate::attrs", "crate::modules", "crate::macro_modules", "crate::workspace", "crate::diff",
+    "crate::source_set", "crate::graph",
+    "crate::mutation", "crate::affected",
+    "crate::structure::complexity",
+    "crate::structure::source",
+]
+
+# Extra cycle guards inside one layer.
+
+[[workspace.metadata.fallow.boundaries.modules]]
+rule = "structure-does-not-use-api"
+package = "cargo-fallow"
+from = ["crate::structure"]
+deny = ["crate::api"]
+
+[[workspace.metadata.fallow.boundaries.modules]]
+rule = "visibility-does-not-use-deps"
+package = "cargo-fallow"
+from = ["crate::visibility"]
+deny = ["crate::deps"]
+
 # The package installs only `cargo-fallow`. It never installs a binary named
 # `fallow`, because that name belongs to the JavaScript CLI.
 [[bin]]
@@ -29,7 +204,7 @@ path = "src/main.rs"
 [dependencies]
 # The `schema` feature gives the JSON Schema of the shared wire types, for
 # `cargo fallow schema`.
-fallow-report-protocol = { version = "3.44", features = ["schema"] }
+fallow-report-protocol = { version = "4.1.0", features = ["schema"] }
 clap = { version = "4", features = ["derive"] }
 cargo_metadata = "0.23"
 serde = { version = "1", features = ["derive"] }
@@ -49,9 +224,12 @@ ra_ap_project_model = { version = "=0.0.358", optional = true }
 ra_ap_vfs = { version = "=0.0.358", optional = true }
 rustc-hash = "2"
 schemars = "1"
-tempfile = "3"
+tempfile = "3.10"
 toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 # The allocator of musl is slow when several threads allocate at the same
 # time. The Linux release binaries link musl, so they use mimalloc.
@@ -75,7 +253,7 @@ precise = [
 assert_cmd = "2"
 # Validates the JSON reports against `docs/output-schema.json`. No default
 # feature: the tests resolve no remote or file reference.
-jsonschema = { version = "0.63", default-features = false }
+jsonschema = { version = "0.66.1", default-features = false }
 serde_json = "1"
 
 [lints.rust]

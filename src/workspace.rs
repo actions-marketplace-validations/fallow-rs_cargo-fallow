@@ -1,15 +1,53 @@
 //! The workspace model, built from `cargo metadata`.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use cargo_metadata::camino::{Utf8Path, Utf8PathBuf};
-use cargo_metadata::{DependencyKind, MetadataCommand, Package, Target as CargoTarget};
+use cargo_metadata::semver::Version;
+use cargo_metadata::{
+    Dependency, DependencyKind, Metadata, MetadataCommand, Package, Target as CargoTarget,
+    TargetKind,
+};
+use clap::Args;
 use serde::Serialize;
+use serde_json::Value;
 
 use crate::error::{CliError, ErrorCode};
+use crate::parse::Edition;
+
+/// The flags that the command gives to each of its cargo calls.
+#[derive(Debug, Clone, Copy, Default, Args)]
+pub struct CargoArgs {
+    /// Give `--locked` to each cargo call: fail when `Cargo.lock` must change.
+    #[arg(long)]
+    pub locked: bool,
+    /// Give `--offline` to each cargo call: do not use the network.
+    #[arg(long)]
+    pub offline: bool,
+    /// Give `--frozen` to each cargo call: the same as `--locked` and
+    /// `--offline`.
+    #[arg(long)]
+    pub frozen: bool,
+}
+
+impl CargoArgs {
+    /// The cargo flags that are on.
+    pub fn flags(self) -> Vec<String> {
+        [
+            (self.locked, "--locked"),
+            (self.offline, "--offline"),
+            (self.frozen, "--frozen"),
+        ]
+        .into_iter()
+        .filter(|(on, _)| *on)
+        .map(|(_, flag)| flag.to_owned())
+        .collect()
+    }
+}
 
 /// The workspace that one run analyzes.
 #[derive(Debug, Clone)]
@@ -36,11 +74,8 @@ pub struct Member {
     pub manifest_path: String,
     /// The targets, sorted by kind and then by name.
     pub targets: Vec<Target>,
-    /// The names of the direct dependencies. They are not part of the report.
-    #[serde(skip)]
-    pub dependencies: Vec<String>,
-    /// The direct dependencies with their kind and name in code. They are not
-    /// part of the report.
+    /// The direct dependencies in Cargo's declaration order, one link per entry.
+    /// They are not part of the report.
     #[serde(skip)]
     pub links: Vec<Link>,
     /// The names of the features of the package. They are not part of the report.
@@ -73,6 +108,8 @@ pub enum LinkKind {
 pub struct Link {
     /// The package name of the dependency.
     pub package: String,
+    /// True when this declaration points to a workspace member.
+    pub workspace: bool,
     /// The `package = "..."` rename: the key in `Cargo.toml`, when it differs
     /// from the package name.
     pub rename: Option<String>,
@@ -136,6 +173,7 @@ const LOCK_FILE: &str = "Cargo.lock";
 struct LockGuard {
     path: PathBuf,
     before: Option<Vec<u8>>,
+    restored: bool,
 }
 
 impl LockGuard {
@@ -145,11 +183,20 @@ impl LockGuard {
             Err(err) if err.kind() == io::ErrorKind::NotFound => None,
             Err(err) => return Err(lock_error("read", &path, &err)),
         };
-        Ok(Self { path, before })
+        Ok(Self {
+            path,
+            before,
+            restored: false,
+        })
     }
 
     /// Puts the lock file back in its state before the call.
-    fn restore(self) -> Result<(), CliError> {
+    fn restore(mut self) -> Result<(), CliError> {
+        self.restored = true;
+        self.restore_inner()
+    }
+
+    fn restore_inner(&self) -> Result<(), CliError> {
         let after = match fs::read(&self.path) {
             Ok(bytes) => Some(bytes),
             Err(err) if err.kind() == io::ErrorKind::NotFound => None,
@@ -159,12 +206,27 @@ impl LockGuard {
             return Ok(());
         }
         match &self.before {
-            Some(bytes) => {
-                fs::write(&self.path, bytes).map_err(|err| lock_error("restore", &self.path, &err))
+            Some(bytes) => match crate::fsio::write_atomic(&self.path, bytes) {
+                // A read-only folder can still contain a writable lock file.
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                    fs::write(&self.path, bytes)
+                }
+                result => result,
             }
-            None => {
-                fs::remove_file(&self.path).map_err(|err| lock_error("remove", &self.path, &err))
-            }
+            .map_err(|err| lock_error("restore", &self.path, &err)),
+            None => match fs::remove_file(&self.path) {
+                // Another run can remove the new lock file first.
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+                removed => removed.map_err(|err| lock_error("remove", &self.path, &err)),
+            },
+        }
+    }
+}
+
+impl Drop for LockGuard {
+    fn drop(&mut self) {
+        if !self.restored {
+            let _ = self.restore_inner();
         }
     }
 }
@@ -195,14 +257,19 @@ fn metadata(
         check_manifest(path)?;
         command.manifest_path(path);
     }
+    run_metadata(&command).map_err(|err| metadata_error(&err, resolve))
+}
+
+/// Runs a configured Cargo metadata command and counts the process.
+pub fn run_metadata(
+    command: &MetadataCommand,
+) -> Result<cargo_metadata::Metadata, cargo_metadata::Error> {
+    crate::work::count(crate::work::Work::CargoSpawns);
     #[expect(
         clippy::disallowed_methods,
         reason = "the workspace loader is the one module that spawns a process: `cargo metadata`"
     )]
-    let metadata = command
-        .exec()
-        .map_err(|err| metadata_error(&err, resolve))?;
-    Ok(metadata)
+    command.exec()
 }
 
 /// The root of the first workspace that the run read.
@@ -215,19 +282,26 @@ pub fn loaded_root() -> Option<&'static Path> {
     LOADED_ROOT.get().map(PathBuf::as_path)
 }
 
-fn model(metadata: &cargo_metadata::Metadata) -> Workspace {
-    let root = metadata.workspace_root.clone();
-    LOADED_ROOT.get_or_init(|| root.clone().into_std_path_buf());
-    let mut members: Vec<Member> = metadata
-        .workspace_packages()
-        .into_iter()
-        .map(|package| member(&root, package))
-        .collect();
+/// The map of the `pairs`. Each other iterator type compiles its own copy of the
+/// sort behind `collect`, so the callers share this function.
+pub fn text_map(pairs: &mut dyn Iterator<Item = (String, String)>) -> BTreeMap<String, String> {
+    pairs.collect()
+}
+
+/// Sorts the members by name and then by manifest path.
+pub fn sort_members(members: &mut [Member]) {
     members.sort_by(|a, b| {
         a.name
             .cmp(&b.name)
             .then_with(|| a.manifest_path.cmp(&b.manifest_path))
     });
+}
+
+fn model(metadata: &cargo_metadata::Metadata) -> Workspace {
+    let root = metadata.workspace_root.clone();
+    LOADED_ROOT.get_or_init(|| root.clone().into_std_path_buf());
+    let mut members = members(&metadata.workspace_packages(), Origin::Workspace(metadata));
+    sort_members(&mut members);
     Workspace {
         root,
         target_dir: metadata.target_directory.clone(),
@@ -283,7 +357,155 @@ fn first_cargo_error(stderr: &str) -> Option<String> {
     ))
 }
 
-fn member(root: &Utf8Path, package: &Package) -> Member {
+/// A consumer can depend on the main workspace or on another consumer.
+#[derive(Clone, Copy)]
+enum Origin<'a> {
+    Workspace(&'a Metadata),
+    Consumers(&'a Workspace),
+}
+
+fn members(packages: &[&Package], origin: Origin<'_>) -> Vec<Member> {
+    let root = match origin {
+        Origin::Workspace(metadata) => &metadata.workspace_root,
+        Origin::Consumers(workspace) => &workspace.root,
+    };
+    packages
+        .iter()
+        .map(|package| {
+            let links = package
+                .dependencies
+                .iter()
+                .map(|dependency| {
+                    let local = targets_member(origin, packages, package, dependency);
+                    link_of(dependency, local)
+                })
+                .collect();
+            member(root, package, links, matches!(origin, Origin::Consumers(_)))
+        })
+        .collect()
+}
+
+/// Cargo can select a registry package even when the member has the same version.
+/// Without a resolve, a compatible requirement can refer to a local `[patch]`.
+fn targets_member(
+    origin: Origin<'_>,
+    packages: &[&Package],
+    package: &Package,
+    dependency: &Dependency,
+) -> bool {
+    let Some(other) = packages
+        .iter()
+        .find(|other| other.name.as_str() == dependency.name)
+    else {
+        return matches!(origin, Origin::Consumers(workspace) if targets_parent(workspace, dependency));
+    };
+    if let Origin::Workspace(metadata) = origin
+        && let Some(resolved) = resolved_packages(metadata, package, dependency)
+    {
+        return resolved.iter().any(|target| target.id == other.id);
+    }
+    match &dependency.path {
+        Some(path) => matches_folder(path, &other.manifest_path),
+        None => matches_version(dependency, &other.version),
+    }
+}
+
+/// A consumer can depend on a member outside its own workspace.
+fn targets_parent(workspace: &Workspace, dependency: &Dependency) -> bool {
+    workspace.members.iter().any(|other| {
+        other.name == dependency.name
+            && match &dependency.path {
+                Some(path) => matches_folder(path, &workspace.root.join(&other.manifest_path)),
+                None => Version::parse(&other.version)
+                    .is_ok_and(|version| matches_version(dependency, &version)),
+            }
+    })
+}
+
+/// A consumer can use a symlink to the member folder.
+fn matches_folder(path: &Utf8Path, manifest: &Utf8Path) -> bool {
+    let Some(folder) = manifest.parent() else {
+        return false;
+    };
+    path == folder
+        || matches!((path.canonicalize(), folder.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
+/// Cargo reports `*` for a Git dependency without a version. Unlike a registry
+/// wildcard, that declaration can select a prerelease through `[patch]`.
+fn matches_version(dependency: &Dependency, version: &Version) -> bool {
+    dependency.req.matches(version)
+        || (dependency.req.comparators.is_empty()
+            && dependency
+                .source
+                .as_ref()
+                .is_some_and(|source| source.repr.starts_with("git+")))
+}
+
+/// The crate name of a target name.
+pub fn crate_name(target: &str) -> String {
+    target.replace('-', "_")
+}
+
+/// True for a target that gives a crate name to other crates.
+pub fn is_library(target: &cargo_metadata::Target) -> bool {
+    target.kind.iter().any(|kind| {
+        matches!(
+            kind,
+            TargetKind::Lib
+                | TargetKind::RLib
+                | TargetKind::DyLib
+                | TargetKind::CDyLib
+                | TargetKind::StaticLib
+                | TargetKind::ProcMacro
+        )
+    })
+}
+
+/// The library name in Rust code, before a dependency rename.
+pub fn lib_name(package: &Package) -> Option<String> {
+    package
+        .targets
+        .iter()
+        .find(|target| is_library(target))
+        .map(|target| crate_name(&target.name))
+}
+
+/// Cargo groups the edges by library name or alias, then by kind and platform.
+/// A package can use different versions of the same dependency under different names.
+pub fn resolved_packages<'a>(
+    metadata: &'a Metadata,
+    package: &Package,
+    dependency: &Dependency,
+) -> Option<Vec<&'a Package>> {
+    let node = metadata
+        .resolve
+        .as_ref()?
+        .nodes
+        .iter()
+        .find(|node| node.id == package.id)?;
+    let found: Vec<_> = metadata
+        .packages
+        .iter()
+        .filter(|target| target.name.as_str() == dependency.name)
+        .filter(|target| {
+            let name = dependency
+                .rename
+                .as_deref()
+                .map_or_else(|| lib_name(target), |rename| Some(crate_name(rename)));
+            node.deps.iter().any(|edge| {
+                edge.pkg == target.id
+                    && Some(&edge.name) == name.as_ref()
+                    && edge.dep_kinds.iter().any(|kind| {
+                        kind.kind == dependency.kind && kind.target == dependency.target
+                    })
+            })
+        })
+        .collect();
+    (!found.is_empty()).then_some(found)
+}
+
+fn member(root: &Utf8Path, package: &Package, links: Vec<Link>, consumer: bool) -> Member {
     let mut targets: Vec<Target> = package
         .targets
         .iter()
@@ -295,35 +517,25 @@ fn member(root: &Utf8Path, package: &Package) -> Member {
         version: package.version.to_string(),
         manifest_path: relative_path(root, &package.manifest_path),
         targets,
-        dependencies: package
-            .dependencies
-            .iter()
-            .map(|dependency| dependency.name.clone())
-            .collect(),
-        links: package.dependencies.iter().map(link_of).collect(),
+        links,
         features: package.features.keys().cloned().collect(),
         published: is_published(package),
-        consumer: false,
+        consumer,
     }
 }
 
-/// The members of a consumer workspace, with paths relative to `root`. A
-/// consumer workspace is a separate workspace, for example `fuzz/`, whose
-/// code uses the items of the workspace at `root`.
-pub fn consumer_members(
-    root: &Utf8Path,
+/// Cargo only lists the workspace packages with `--no-deps`.
+pub fn consumer_packages(
     manifest: &Path,
     cargo_flags: &[String],
-) -> Result<Vec<Member>, CliError> {
-    let metadata = metadata(Some(manifest), false, cargo_flags)?;
-    Ok(metadata
-        .workspace_packages()
-        .into_iter()
-        .map(|package| Member {
-            consumer: true,
-            ..member(root, package)
-        })
-        .collect())
+) -> Result<Vec<Package>, CliError> {
+    Ok(metadata(Some(manifest), false, cargo_flags)?.packages)
+}
+
+/// Resolve the links after all consumer packages have joined the graph.
+pub fn consumer_members(workspace: &Workspace, packages: &[Package]) -> Vec<Member> {
+    let packages: Vec<_> = packages.iter().collect();
+    members(&packages, Origin::Consumers(workspace))
 }
 
 /// True for a package that a registry can publish: `publish` is not `false`
@@ -335,9 +547,10 @@ pub fn is_published(package: &Package) -> bool {
         .is_none_or(|registries| !registries.is_empty())
 }
 
-fn link_of(dependency: &cargo_metadata::Dependency) -> Link {
+fn link_of(dependency: &Dependency, workspace: bool) -> Link {
     Link {
         package: dependency.name.clone(),
+        workspace,
         rename: dependency.rename.clone(),
         kind: match dependency.kind {
             DependencyKind::Development => LinkKind::Dev,
@@ -390,7 +603,7 @@ pub fn cargo_check(
     root: &Path,
     flags: &[String],
     all_features: bool,
-) -> Result<Vec<crate::fix::check::Diagnostic>, String> {
+) -> Result<Vec<Diagnostic>, String> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     #[expect(
         clippy::disallowed_methods,
@@ -419,10 +632,11 @@ pub fn cargo_check(
     if let Some(path) = manifest_path {
         command.arg("--manifest-path").arg(path);
     }
+    crate::work::count(crate::work::Work::CargoSpawns);
     let output = command
         .output()
         .map_err(|err| format!("cannot run `cargo check`: {err}"))?;
-    let diagnostics = crate::fix::check::diagnostics(&String::from_utf8_lossy(&output.stdout));
+    let diagnostics = diagnostics(&String::from_utf8_lossy(&output.stdout));
     if output.status.success() {
         return Ok(diagnostics
             .into_iter()
@@ -432,7 +646,7 @@ pub fn cargo_check(
     let mut errors: Vec<String> = diagnostics
         .iter()
         .filter(|diagnostic| diagnostic.error)
-        .map(crate::fix::check::Diagnostic::line)
+        .map(Diagnostic::line)
         .collect();
     if errors.is_empty() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -449,9 +663,31 @@ pub fn cargo_check(
     })
 }
 
+/// The arguments of `cargo tree` after the scope.
+const TREE_ARGS: [&str; 6] = [
+    "--edges",
+    "normal,build",
+    "--prefix",
+    "none",
+    "--format",
+    "{p} [{f}]",
+];
+
+/// Runs `work` while keeping `Cargo.lock` in its initial state.
+///
+/// Multiple `cargo` subprocesses inside `work` can run concurrently without
+/// racing to restore the lock file.
+pub fn with_lock_guard<T>(root: &Path, work: impl FnOnce() -> T) -> Result<T, String> {
+    let lock = LockGuard::new(root.join(LOCK_FILE)).map_err(|err| err.message)?;
+    let result = work();
+    lock.restore().map_err(|err| err.message)?;
+    Ok(result)
+}
+
 /// Runs `cargo tree` with the scope arguments, for example `--workspace`, and
 /// the arguments of the `feature-unification-drift` rule. Returns the output,
-/// or the first error line of cargo.
+/// or the first error line of cargo. Callers wrap one or more calls in
+/// [`with_lock_guard`] so `Cargo.lock` stays as it was before the run.
 pub fn cargo_tree(
     manifest_path: Option<&Path>,
     root: &Path,
@@ -467,14 +703,11 @@ pub fn cargo_tree(
     if manifest_path.is_none() {
         command.current_dir(root);
     }
-    command
-        .arg("tree")
-        .args(scope)
-        .args(crate::deps::drift::TREE_ARGS)
-        .args(flags);
+    command.arg("tree").args(scope).args(TREE_ARGS).args(flags);
     if let Some(path) = manifest_path {
         command.arg("--manifest-path").arg(path);
     }
+    crate::work::count(crate::work::Work::CargoSpawns);
     let output = command
         .output()
         .map_err(|err| format!("cannot run `cargo tree`: {err}"))?;
@@ -544,9 +777,207 @@ pub fn rustfmt(text: &str, edition: &str, folder: &Path) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+/// The parser edition for the edition name in the Cargo metadata. A name that
+/// this version of the parser does not know gets its newest edition.
+pub fn parse_edition(name: &str) -> Edition {
+    match name {
+        "2015" => Edition::Edition2015,
+        "2018" => Edition::Edition2018,
+        "2021" => Edition::Edition2021,
+        "2024" => Edition::Edition2024,
+        _ => Edition::CURRENT,
+    }
+}
+
+/// One compiler message from `cargo check`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Diagnostic {
+    /// True for an error, false for a warning.
+    pub error: bool,
+    /// The lint or error code, for example `private_interfaces` or `E0603`.
+    pub code: String,
+    /// The message.
+    pub message: String,
+    /// The file of the primary span.
+    pub file: String,
+    /// The one-based line of the primary span.
+    pub line: u64,
+    /// The one-based column of the primary span.
+    pub column: u64,
+    /// The file, the first line and the last line of each span. A warning
+    /// that names no item, for example "multiple fields are never read",
+    /// marks each item with a span.
+    pub spans: Vec<(String, u64, u64)>,
+}
+
+impl Diagnostic {
+    /// The message as one line in the short format of the compiler.
+    pub fn line(&self) -> String {
+        let level = if self.error { "error" } else { "warning" };
+        let code = if self.code.is_empty() {
+            String::new()
+        } else {
+            format!("[{}]", self.code)
+        };
+        if self.file.is_empty() {
+            return format!("{level}{code}: {}", self.message);
+        }
+        format!(
+            "{}:{}:{}: {level}{code}: {}",
+            self.file, self.line, self.column, self.message
+        )
+    }
+}
+
+/// The compiler messages in the JSON output of `cargo check`. A line that is
+/// not a compiler message is skipped.
+pub fn diagnostics(stdout: &str) -> Vec<Diagnostic> {
+    stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|value| value["reason"] == "compiler-message")
+        .filter_map(|value| {
+            let message = &value["message"];
+            let level = message["level"].as_str()?;
+            if level != "warning" && level != "error" {
+                return None;
+            }
+            let all = message["spans"].as_array().map_or_default(Vec::as_slice);
+            let span = all
+                .iter()
+                .find(|span| span["is_primary"] == true)
+                .or_else(|| all.first())
+                .cloned()
+                .unwrap_or(Value::Null);
+            let spans = all
+                .iter()
+                .filter_map(|span| {
+                    let start = span["line_start"].as_u64()?;
+                    Some((
+                        span["file_name"].as_str()?.to_owned(),
+                        start,
+                        span["line_end"].as_u64().unwrap_or(start),
+                    ))
+                })
+                .collect();
+            Some(Diagnostic {
+                error: level == "error",
+                code: message["code"]["code"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                message: message["message"].as_str().unwrap_or_default().to_owned(),
+                file: span["file_name"].as_str().unwrap_or_default().to_owned(),
+                line: span["line_start"].as_u64().unwrap_or(0),
+                column: span["column_start"].as_u64().unwrap_or(0),
+                spans,
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn io_error(err: CliError) -> io::Error {
+        io::Error::other(err.message)
+    }
+
+    #[test]
+    fn a_git_patch_without_a_version_can_select_a_prerelease() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let manifest = dir.path().join("Cargo.toml");
+        fs::write(
+            &manifest,
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+             [workspace]\nmembers = [\"shared\"]\n\
+             [dependencies]\nshared = \"*\"\n\
+             preview = { package = \"shared\", git = \"https://example.com/shared\" }\n\
+             [patch.\"https://example.com/shared\"]\nshared = { path = \"shared\" }\n",
+        )?;
+        fs::create_dir_all(dir.path().join("shared/src"))?;
+        fs::create_dir(dir.path().join("src"))?;
+        fs::write(dir.path().join("src/lib.rs"), "")?;
+        fs::write(dir.path().join("shared/src/lib.rs"), "")?;
+        fs::write(
+            dir.path().join("shared/Cargo.toml"),
+            "[package]\nname = \"shared\"\nversion = \"0.2.0-dev\"\nedition = \"2024\"\n",
+        )?;
+        let workspace = load(Some(&manifest), &["--offline".into()]).map_err(io_error)?;
+        let links = &workspace.members[0].links;
+        assert!(
+            links
+                .iter()
+                .any(|link| link.rename.is_some() && link.workspace)
+        );
+        assert!(
+            links
+                .iter()
+                .any(|link| link.rename.is_none() && !link.workspace)
+        );
+        Ok(())
+    }
+
+    fn changed_lock(path: &Path) -> io::Result<LockGuard> {
+        fs::write(path, b"old")?;
+        let guard = LockGuard::new(path.to_owned()).map_err(io_error)?;
+        fs::write(path, b"new")?;
+        Ok(guard)
+    }
+
+    #[test]
+    fn a_restore_replaces_the_lock_file_through_a_rename() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(LOCK_FILE);
+        let guard = changed_lock(&path)?;
+        let seen = dir.path().join("seen");
+        fs::hard_link(&path, &seen)?;
+
+        guard.restore().map_err(io_error)?;
+        assert_eq!(fs::read(path)?, b"old");
+        assert_eq!(fs::read(seen)?, b"new");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_restore_works_in_a_folder_without_write_permission() -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(LOCK_FILE);
+        let guard = changed_lock(&path)?;
+        let permissions = fs::metadata(dir.path())?.permissions();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555))?;
+        let result = guard.restore();
+        fs::set_permissions(dir.path(), permissions)?;
+
+        result.map_err(io_error)?;
+        assert_eq!(fs::read(path)?, b"old");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_restore_keeps_a_link_and_an_unchanged_file() -> io::Result<()> {
+        use std::os::unix::fs::{MetadataExt as _, symlink};
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(LOCK_FILE);
+        let target = dir.path().join("target");
+        symlink(&target, &path)?;
+        changed_lock(&path)?.restore().map_err(io_error)?;
+        assert_eq!(fs::read_link(&path)?, target);
+        assert_eq!(fs::read(&target)?, b"old");
+
+        fs::rename(target, &path)?;
+        let inode = fs::metadata(&path)?.ino();
+        let guard = LockGuard::new(path.clone()).map_err(io_error)?;
+        guard.restore().map_err(io_error)?;
+        assert_eq!(fs::metadata(path)?.ino(), inode);
+        Ok(())
+    }
 
     #[test]
     fn cargo_error_keeps_its_location() {
@@ -598,6 +1029,53 @@ mod tests {
         assert_eq!(
             relative_path(root, Utf8Path::new(r"C:\work\repo\crates\a\lib.rs")),
             "crates/a/lib.rs"
+        );
+    }
+
+    #[test]
+    fn edition_names_map_to_the_parser_editions() {
+        assert_eq!(parse_edition("2015"), Edition::Edition2015);
+        assert_eq!(parse_edition("2018"), Edition::Edition2018);
+        assert_eq!(parse_edition("2021"), Edition::Edition2021);
+        assert_eq!(parse_edition("2024"), Edition::Edition2024);
+        assert_eq!(parse_edition("2099"), Edition::CURRENT);
+    }
+
+    #[test]
+    fn a_compiler_message_line_gives_a_diagnostic() {
+        let stdout = "{\"reason\":\"compiler-artifact\"}\n\
+            {\"reason\":\"compiler-message\",\"message\":{\"level\":\"warning\",\"message\":\"m\",\
+            \"code\":{\"code\":\"private_interfaces\"},\"spans\":[{\"file_name\":\"a.rs\",\
+            \"line_start\":3,\"column_start\":5,\"is_primary\":true}]}}\nnot json\n";
+        let found = diagnostics(stdout);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].line(), "a.rs:3:5: warning[private_interfaces]: m");
+    }
+
+    #[test]
+    fn a_message_without_a_file_has_no_place() {
+        let message = Diagnostic {
+            error: true,
+            code: String::new(),
+            message: "aborting".to_owned(),
+            file: String::new(),
+            line: 0,
+            column: 1,
+            spans: Vec::new(),
+        };
+        assert_eq!(message.line(), "error: aborting");
+    }
+
+    #[test]
+    fn each_span_of_a_message_gives_its_lines() {
+        let stdout = "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"warning\",\
+            \"message\":\"multiple fields are never read\",\"code\":{\"code\":\"dead_code\"},\
+            \"spans\":[{\"file_name\":\"a.rs\",\"line_start\":3,\"line_end\":3,\"column_start\":5,\
+            \"is_primary\":true},{\"file_name\":\"a.rs\",\"line_start\":7,\"column_start\":1}]}}\n";
+        let found = diagnostics(stdout);
+        assert_eq!(
+            found[0].spans,
+            [("a.rs".to_owned(), 3, 3), ("a.rs".to_owned(), 7, 7)]
         );
     }
 }

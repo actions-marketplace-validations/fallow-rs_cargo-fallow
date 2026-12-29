@@ -18,21 +18,20 @@ use std::fmt::Write as _;
 use fallow_report_protocol::{GateOutcome, GateStatus};
 use serde::Serialize;
 
-use crate::error::{CliError, ErrorCode};
+use crate::console::printable;
+use crate::error::CliError;
 use crate::finding::{self as shared, Category, Draft, Impact, Location, Severity};
-use crate::gates::RustGateName as Gate;
-use crate::render::Progress;
+use crate::gates::count_gate;
+use crate::modules::matches_prefix;
+use crate::report::RustGateName as Gate;
 use crate::scope::Scope;
-use crate::section::{Section, to_value};
-use crate::structure::SizeArgs;
-use crate::structure::config::{self, matches_prefix};
-use crate::structure::git::{self, Change, Changes};
-use crate::structure::report::{Action, Report, count_gate, gates_text, plural, shared_actions};
-use crate::structure::sarif;
-use crate::structure::source::{
-    self, Loaded, Needs, Skipped, count_lines, has_generated_marker, is_generated,
-};
-use crate::workspace::{self, Workspace};
+use crate::section::{Checked, Facts, Section};
+use crate::source_set::{has_generated_marker, is_generated};
+use crate::structure::config;
+use crate::structure::git::{self, Change, Changes, NewVersion};
+use crate::structure::report::{Action, Report, plural, shared_actions};
+use crate::structure::source::{Loaded, Skipped, count_lines};
+use crate::workspace::Workspace;
 
 /// The folders whose files the growth rule skips.
 const SKIPPED_FOLDERS: [&str; 4] = ["tests", "test", "snapshots", "__snapshots__"];
@@ -143,48 +142,6 @@ pub struct Summary {
     pub skipped_files: Vec<Skipped>,
 }
 
-pub fn run(args: &SizeArgs) -> Result<Section, CliError> {
-    if args.fail_on_growth && args.base.is_none() && !args.staged {
-        return Err(CliError::new(
-            ErrorCode::InvalidArgument,
-            "`--fail-on-growth` needs an old version to compare with",
-        )
-        .with_help("Add `--base <ref>` or `--staged`."));
-    }
-    let progress = Progress::new(args.common.quiet);
-    progress.step("Reading cargo metadata");
-    let workspace = workspace::load(
-        args.common.manifest_path.as_deref(),
-        &args.common.cargo.flags(),
-    )?;
-    let settings: config::Size = config::section(&workspace, "size")?;
-    // A growth finding depends on the old version of the run, so the run
-    // does not judge stale baseline entries.
-    let scope = Scope::load(&workspace, &args.common.scope)?.narrowed(true);
-    let root = workspace.root.as_std_path();
-    let changes = match (&args.base, args.staged) {
-        (Some(base), _) => Some(git::since_base(root, base)?),
-        (None, true) => Some(git::staged(root)?),
-        (None, false) => None,
-    };
-    progress.step("Measuring the files");
-    let loaded = source::load(
-        &workspace,
-        Needs {
-            functions: true,
-            tokens: None,
-        },
-    );
-    scope.annotate(section(&Inputs {
-        workspace: &workspace,
-        loaded: &loaded,
-        settings: &settings,
-        changes: changes.as_ref(),
-        enforced: args.fail_on_growth || args.fail_on_issues,
-        scope: &scope,
-    })?)
-}
-
 /// The inputs of one size check.
 pub struct Inputs<'a> {
     /// The workspace.
@@ -203,7 +160,7 @@ pub struct Inputs<'a> {
 
 /// Measures the files and functions, and applies the growth rule to the
 /// changes.
-pub fn section(inputs: &Inputs<'_>) -> Result<Section, CliError> {
+pub fn section(inputs: &Inputs<'_>) -> Result<Checked<Report<Summary, Finding>>, CliError> {
     let Inputs {
         workspace,
         loaded,
@@ -248,11 +205,10 @@ pub fn section(inputs: &Inputs<'_>) -> Result<Section, CliError> {
             .cmp(&a.line_count)
             .then_with(|| (&a.path, a.line).cmp(&(&b.path, b.line)))
     });
-    let (mut findings, checked) = match changes {
-        Some(changes) => growth(root, changes, settings)?,
+    let (findings, checked) = match changes {
+        Some(changes) => growth(root, changes, settings, scope)?,
         None => (Vec::new(), 0),
     };
-    findings.retain(|finding| scope.keeps(&finding.path));
     let mut skipped_files = loaded.skipped_files();
     skipped_files.extend(
         changes
@@ -289,12 +245,15 @@ pub fn section(inputs: &Inputs<'_>) -> Result<Section, CliError> {
         GateOutcome::new(GateStatus::Skipped, false)
     };
     report.gate_outcomes.insert(Gate::FileGrowth, outcome);
-    Ok(Section {
-        human: human(&report),
-        json: to_value(&report)?,
-        sarif: sarif_log(&report, &findings),
-        findings,
-        gates: report.gate_outcomes,
+    let facts = Facts::new(report.kind, report.total_issues);
+    let gates = report.gate_outcomes.clone();
+    Ok(Checked {
+        report,
+        section: Section {
+            findings,
+            facts,
+            gates,
+        },
     })
 }
 
@@ -326,13 +285,14 @@ fn shared_findings(report: &Report<Summary, Finding>) -> Vec<shared::Finding> {
         .collect()
 }
 
-/// The growth findings and the number of checked changes. The rule reads an
-/// old blob only for a file over the limit, because a partial clone fetches
-/// each missing blob over the network.
+/// The growth findings in the scope and the number of checked changes. The rule
+/// reads old blobs only for files over the limit, because a partial clone
+/// fetches each missing blob over the network.
 fn growth(
     root: &std::path::Path,
     changes: &Changes,
     settings: &config::Size,
+    scope: &Scope,
 ) -> Result<(Vec<Finding>, usize), CliError> {
     let checked: Vec<&Change> = changes
         .files
@@ -340,18 +300,38 @@ fn growth(
         .filter(|change| is_checked_path(&change.path))
         .filter(|change| !matches_prefix(&change.path, &settings.exclude))
         .collect();
-    let mut findings: Vec<Finding> = Vec::new();
-    for change in &checked {
-        let Some(text) = git::blob(root, &change.new_spec)? else {
+    let new_specs: Vec<&str> = checked
+        .iter()
+        .map(|change| change.new_spec.as_str())
+        .collect();
+    let new_blobs = git::blobs(root, changes.new_version.index_file(), &new_specs)?;
+
+    let mut candidates: Vec<(&Change, u32)> = Vec::new();
+    for (&change, text) in checked.iter().zip(new_blobs) {
+        let Some(text) = text else {
             continue;
         };
-        let lines = count_lines(&text);
-        if lines <= settings.max_file_lines || is_generated(&text) || has_generated_marker(&text) {
+        let Some(lines) = lines_over_limit(&text, settings.max_file_lines) else {
             continue;
+        };
+        // The comments must come from the version that the rule measures.
+        if let NewVersion::Index(_) = changes.new_version {
+            scope.read_suppressions_from("size", &change.path, &text);
         }
+        candidates.push((change, lines));
+    }
+
+    let old_specs: Vec<&str> = candidates
+        .iter()
+        .flat_map(|(change, _)| change.old_specs.iter().map(String::as_str))
+        .collect();
+    let mut old_blobs = git::blobs(root, None, &old_specs)?.into_iter();
+
+    let mut findings: Vec<Finding> = Vec::new();
+    for (change, lines) in candidates {
         let mut previous: Option<u32> = None;
-        for spec in &change.old_specs {
-            if let Some(old) = git::blob(root, spec)? {
+        for _ in &change.old_specs {
+            if let Some(old) = old_blobs.next().flatten() {
                 previous = previous.max(Some(count_lines(&old)));
             }
         }
@@ -366,8 +346,41 @@ fn growth(
             settings.max_file_lines,
         ));
     }
+    retain_in_scope(&mut findings, root, &changes.new_version, scope)?;
     findings.sort_by(|a, b| a.path.cmp(&b.path));
     Ok((findings, checked.len()))
+}
+
+/// The line count of a file over `limit`, or `None` for a file in the limit and
+/// for a generated file.
+fn lines_over_limit(text: &str, limit: u32) -> Option<u32> {
+    let lines = count_lines(text);
+    (lines > limit && !is_generated(text) && !has_generated_marker(text)).then_some(lines)
+}
+
+/// Keeps the growth findings in the scope.
+///
+/// `--changed-since` reads the working tree, and the growth rule does not. A
+/// working file can be equal to the ref when its version in HEAD or in the index
+/// is not. So the files that HEAD changed and each staged file are in the scope.
+fn retain_in_scope(
+    findings: &mut Vec<Finding>,
+    root: &std::path::Path,
+    new_version: &NewVersion,
+    scope: &Scope,
+) -> Result<(), CliError> {
+    match new_version {
+        NewVersion::Head if findings.is_empty() => {}
+        NewVersion::Head => {
+            let committed = scope.committed_files(root)?;
+            findings.retain(|finding| {
+                scope.keeps(&finding.path)
+                    || (committed.contains(&finding.path) && scope.keeps_package_of(&finding.path))
+            });
+        }
+        NewVersion::Index(_) => findings.retain(|finding| scope.keeps_package_of(&finding.path)),
+    }
+    Ok(())
 }
 
 fn finding(change: &Change, lines: u32, previous: Option<u32>, label: &str, limit: u32) -> Finding {
@@ -407,7 +420,8 @@ fn finding(change: &Change, lines: u32, previous: Option<u32>, label: &str, limi
     }
 }
 
-fn human(report: &Report<Summary, Finding>) -> String {
+/// The human body of the `size` report without its gate block.
+pub fn human_body(report: &Report<Summary, Finding>) -> String {
     let summary = &report.summary;
     let mut text = format!(
         "cargo fallow size: {} {}, limits {} lines for a file and {} for a function\n",
@@ -420,15 +434,16 @@ fn human(report: &Report<Summary, Finding>) -> String {
         Some(label) => {
             let _ = writeln!(
                 text,
-                "Growth rule: {} changed {} against {label}",
+                "Growth rule: {} changed {} against {}",
                 summary.checked_changes,
                 plural(summary.checked_changes, "file", "files"),
+                printable(label),
             );
             if report.findings.is_empty() {
                 text.push_str("No file over the limit grew\n");
             }
             for finding in &report.findings {
-                let _ = writeln!(text, "  {}", finding.message);
+                let _ = writeln!(text, "  {}", printable(&finding.message));
             }
         }
         None => text.push_str(
@@ -441,7 +456,7 @@ fn human(report: &Report<Summary, Finding>) -> String {
         summary
             .large_files
             .iter()
-            .map(|file| format!("{} ({} lines)", file.path, file.lines)),
+            .map(|file| format!("{} ({} lines)", printable(&file.path), file.lines)),
     );
     hotspots(
         &mut text,
@@ -449,14 +464,21 @@ fn human(report: &Report<Summary, Finding>) -> String {
         summary.large_functions.iter().map(|function| {
             format!(
                 "{}:{} {} ({} lines)",
-                function.path, function.line, function.name, function.line_count
+                printable(&function.path),
+                function.line,
+                printable(&function.name),
+                function.line_count
             )
         }),
     );
     for file in &summary.skipped_files {
-        let _ = writeln!(text, "  skipped {}: {}", file.path, file.reason);
+        let _ = writeln!(
+            text,
+            "  skipped {}: {}",
+            printable(&file.path),
+            printable(&file.reason)
+        );
     }
-    text.push_str(&gates_text(&report.gate_outcomes));
     text
 }
 
@@ -478,8 +500,9 @@ fn hotspots(text: &mut String, title: &str, lines: impl ExactSizeIterator<Item =
     }
 }
 
-fn sarif_log(report: &Report<Summary, Finding>, findings: &[shared::Finding]) -> serde_json::Value {
-    let rules = BTreeMap::from([
+/// The SARIF rule descriptions of the `size` check.
+pub fn sarif_rules() -> BTreeMap<String, String> {
+    BTreeMap::from([
         (
             "grown-file".to_owned(),
             "A file over the line limit grew.".to_owned(),
@@ -488,8 +511,7 @@ fn sarif_log(report: &Report<Summary, Finding>, findings: &[shared::Finding]) ->
             "new-large-file".to_owned(),
             "A new file is over the line limit.".to_owned(),
         ),
-    ]);
-    sarif::log(&rules, findings, &report.gate_outcomes)
+    ])
 }
 
 #[cfg(test)]

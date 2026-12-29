@@ -16,13 +16,18 @@ gate fails the run only when you give its flag. `--fail-on-issues` is the
 gate flag of each command. The older gate flag of a command, for example
 `--fail-on-violations`, does the same thing, with one exception for `size`.
 
+The `boundaries`, `size`, `complexity` and `dupes` commands read each file of
+the module tree of each target. A `mod name;` in the tokens of a macro call,
+such as `cfg_unix! { mod signal; }`, and an `automod::dir!` call add their
+files too.
+
 Without `--base` or `--staged`, the growth gate of `size` does not run. Thus
 `size --fail-on-issues` alone exits 0. `size --fail-on-growth` alone exits 2,
 because that flag asks for the growth gate.
 
 | Command | Reports | Gate flag | Gate |
 | --- | --- | --- | --- |
-| `cargo fallow boundaries` | Violations of the crate, source, module, item and glob re-export rules | `--fail-on-issues` or `--fail-on-violations` | `boundary-violations` |
+| `cargo fallow boundaries` | Violations of the crate, source, module, item, glob re-export and `cfg` rules | `--fail-on-issues` or `--fail-on-violations` | `boundary-violations` |
 | `cargo fallow size` | Files and functions over the line limits, and growth of a large file | `--fail-on-issues` or `--fail-on-growth`. The gate needs `--base <REF>` or `--staged`, also in `cargo fallow check` | `file-growth` |
 | `cargo fallow complexity` | Functions over the cyclomatic or the cognitive limit. With `--coverage <LCOV>`, also functions at or over the CRAP limit | `--fail-on-issues` or `--fail-on-complexity` | `health-findings` |
 | `cargo fallow dupes` | Clone groups on normalized token streams | `--fail-on-issues` or `--fail-on-clones`, and `--threshold <PERCENT>` | `duplication-findings`, `duplication-threshold` |
@@ -44,7 +49,8 @@ rule = "core-must-not-depend-on-protocol"
 from = ["app-core"]
 deny = ["@protocol"]
 
-# A file below `paths` must not contain a pattern of `deny`. A pattern matches
+# A file below `paths` must not contain a pattern of `deny`. The walk skips
+# `.git` and workspace or package root `target` directories. A pattern matches
 # the same tokens, so a comment or a string does not match. Use
 # `match = "text"` to match the plain text.
 [[workspace.metadata.fallow.boundaries.sources]]
@@ -66,7 +72,8 @@ allow = [
 ]
 
 # A module of `from` must not use a module of `deny`. The rule reads `use`
-# items and paths that start with `crate`, `self` or `super`.
+# items and paths that start with `crate`, `self` or `super`, also in the
+# arguments of a macro call.
 [[workspace.metadata.fallow.boundaries.modules]]
 rule = "render-does-not-run"
 package = "app-cli"
@@ -98,20 +105,37 @@ builds = [["test"], ["test", "miri"]]
 [workspace.metadata.fallow.size]
 max-file-lines = 2000     # a file over this must not grow
 max-function-lines = 60
+exclude = []              # folders and files that the check skips
 
 [workspace.metadata.fallow.complexity]
 max-cyclomatic = 20
 max-cognitive = 15
 cyclomatic-policy = "standard"  # or "flat-match"
 max-crap = 30.0           # only with --coverage; 0 turns the CRAP check off
+exclude = []              # folders and files that the check skips
 
 [workspace.metadata.fallow.dupes]
 mode = "mild"             # strict, mild, weak or semantic
 min-tokens = 50
 min-lines = 5
+min-occurrences = 2       # the smallest number of places of a clone group
 threshold = 0.0           # 0 means no limit
+skip-local = false        # true skips a group with all places in one folder
+ignore-imports = true     # false keeps `use` and `extern crate` items
 production = false        # true leaves out test code
+exclude = []              # folders and files that the check skips
 ```
+
+A crate rule, a group, a module rule, an item rule and a glob re-export rule
+name workspace packages or modules. A name that matches nothing makes the
+table not valid: a package that is not a workspace member, or a module path
+that the package does not have. The run then stops with exit code 2 and the
+code `CARGO_FALLOW_INVALID_CONFIG`. For a module rule, the name check skips a
+package when a file in that package fails to parse, and a module with a glob
+import or an item-level macro call counts as open. In macro arguments, a
+module rule reads `crate::`, `self::` and `super::` paths as tokens (also in
+macros such as `stringify!` or `quote!`), and does not expand grouped `use`
+braces.
 
 A source rule gives one finding for each pattern in a file: the first match
 outside the code that `scope` skips.
@@ -133,6 +157,12 @@ reads, one time, and a `require` pattern must not be empty. Else the table is
 not valid. A file that the source walk does not reach, and
 the bench and example targets, count as production code.
 
+When copies follow each other directly, each copy is one instance of the clone
+group. When the last copy shares fewer than `min-tokens` tokens with the next
+item, those trailing tokens are not part of the group for any instance. As in
+other token-based matches, shared tokens at the end of a preceding item can
+shift where each instance starts.
+
 With `production = true`, or with `cargo fallow dupes --production`, the
 clone search leaves out test code. Test code is a test target, a file below
 a test module declaration, and an item with a test attribute, for example
@@ -151,6 +181,14 @@ path, for example `#[tokio::test]`. The built-in `#[bench]` and
 for example `#[gpui::bench]`, is not. Code in a macro call, for example
 a test in `proptest! { ... }`, stays production code, because the parser keeps
 a macro call as tokens.
+
+`exclude` lists folders and files, relative to the workspace root, with `/`
+separators. An entry matches the path itself and each path below it. An entry
+is not a glob pattern. A `min-occurrences` value under 2 counts as 2, and the
+summary has the count of the groups under the value. With `skip-local = true`,
+the check leaves out a clone group when each place is in the same folder.
+`exclude`, `min-occurrences`, `skip-local` and `ignore-imports` have no
+command-line flag.
 
 A `cfg` rule reads each `use` item and each path in a function body or a
 signature, when the path starts with `crate`, `self`, `super` or `::`. For
@@ -208,18 +246,22 @@ group. See [Trace](trace.md).
 The fingerprint of a clone group is a hash of its normalized tokens. An edit
 inside a copy changes the tokens, so the group gets a new fingerprint. For
 this reason, the [baseline](adoption.md#baselines) entry of a clone group
-also has an `instances` list: the file, the first line, the last line and the
-`functions` of each copy. `functions` holds the names of the functions that
-share a line with the copy, in the form of the `complexity` report.
+also has an `instances` list: the file, the first line, the last line, the
+`functions` and the `tokens` of each copy. `functions` holds the names of the
+functions that share a line with the copy, in the form of the `complexity`
+report. `tokens` is the number of tokens from the start to the end of the copy.
 
 A run with a baseline matches each clone group in two steps:
 
 1. A group whose fingerprint is in the baseline matches that entry. The group
    must not have more copies than the saved group: the fingerprint reads the
-   tokens of one copy, so a new identical copy keeps the fingerprint.
-2. A group with a new fingerprint can match a saved group that no fingerprint
-   matched. Each copy of the group must be a saved copy after an edit. A copy
-   is a saved copy after an edit when it is in the same file, and:
+   tokens of one copy, so a new identical copy keeps the fingerprint. The
+   `tokens` show the new copy, also when two copies share a line. A group with
+   a new copy is new, and its saved group matches no other group.
+2. A group whose fingerprint is not in the baseline can match a saved group
+   that no fingerprint matched. Each copy of the group must be a saved copy
+   after an edit. A copy is a saved copy after an edit when it is in the same
+   file, and:
    - each function that the copy touches is a function of the saved copy, or
    - the copy is outside each function, and it shares at least half of its
      lines with the saved copy.
@@ -231,6 +273,10 @@ groups together have no more lines than the saved group. An edit can also
 join two saved clones in the same functions. The joined group then matches
 both saved groups.
 
+A saved clone can hold a block that repeats inside it. An edit of one copy can
+then give a group with more copies than the saved group. This group matches
+when its copies together have no more tokens than the saved copies.
+
 A matched group counts as known, and its saved group is not stale. Thus an
 edit that changes, extends or shortens the code inside a saved clone does
 not fail the gate. An edit above the clone moves its lines, but it does not
@@ -240,7 +286,9 @@ A group still counts as new in these cases:
 
 - The group has a copy in a file or a function that the saved group does not
   have, for example a copy that grew into the next function.
-- The group has more copies than the saved group, for example a third copy.
+- The group has more copies than the saved group, and its copies together have
+  more tokens than the saved copies. For example, a third copy inside a
+  function of the saved group makes the group new.
 - The group is in the functions of a saved clone, but the saved clone has its
   own group, or the lines of the saved clone are used up. For example, an
   edit inside a saved clone that also adds a second, separate clone to the
@@ -250,16 +298,40 @@ A group still counts as new in these cases:
 
 A function name has the form of the `complexity` report: `name`, or
 `Type::name` in an `impl`. Two functions with the same name in one file, for
-example in two `impl` blocks of one type, count as one function. A baseline
-from an older version has no `instances`, so only step 1 applies, without
-the copy count. Save the baseline again to add them.
+example in two `impl` blocks of one type, count as one function.
+
+A baseline from an older version can have entries with missing fields. Save the
+baseline again to add them.
+
+- Without `instances`, only step 1 applies, without the check for a new copy.
+- Without `tokens`, the number of copies decides in step 1, and the number of
+  lines decides in step 2.
 
 The growth rule of `size` is the rule of `scripts/check-file-size.mjs` in
 fallow, applied to `.rs` files. A file over the limit must not grow, and a new
 file must not be over the limit. The rule does not check test files, files in
 test and snapshot folders, or files with a generator header or an
 `@generated` comment. `--base <REF>` compares HEAD with the merge base.
-`--staged` compares the index with HEAD.
+`--staged` compares the index with HEAD. In a pre-commit hook, it reads the
+index of the commit, also for `git commit -a` and `git commit <path>`.
+
+`--changed-since` finds the changed files in the working tree. The growth rule
+can also report a file whose working file is equal to the ref:
+
+- With `--base`, it also reports the growth of each file that HEAD changed
+  since the fork point of the `--changed-since` ref.
+- With `--staged`, it reports each staged file that grew.
+
+The `changed_files` list and the other results of `size` and `check` keep the
+scope of the working tree.
+
+With `--staged`, the growth rule reads the suppression comments from the index,
+the version that it measures. With `--base`, it reads them from the working
+tree.
+
+`size`, `complexity` and `dupes` skip a generated file. A comment that only
+mentions `@generated` does not make a file generated. See
+[Generated files](visibility.md#generated-files).
 
 `complexity` and `dupes` use the same models as fallow for JavaScript. A
 unit is a `fn` with a body, or a closure. To suppress a complexity finding,
@@ -309,8 +381,8 @@ re-exports and glob imports.
   name of a denied item or of a member of a denied type. The items of a
   denied module or crate do not count here. A high count tells you that the rule cannot see
   some uses.
-- A path in the documentation or in an attribute does not count. A path in
-  the tokens of a macro counts when it resolves. The finding then has
+- A path in the documentation or in an attribute does not count. A path or an
+  import in the tokens of a macro counts when it resolves. The finding then has
   `origin: "macro"`, and its line is the line of the macro.
 - `allow-via` lists modules. A use whose path goes through one of them
   stays allowed. A name that an import through `allow-via` brings in also
@@ -334,11 +406,15 @@ re-exports and glob imports.
 - A glob re-export rule reads each `pub use <path>::*` in the packages of
   `from`, in a module that the crate exports. It matches the module that the glob path resolves to, so
   `use app_types as t; pub use t::extract::*;` matches `deny = ["app_types"]`.
+  The rule also reads `pub use` items in the tokens of a macro call in an
+  exported module. The line is then the line of the macro.
 
 The rules do not check that code uses an item ("must use" rules), and they
 do not infer types.
 
 ## CRAP score
+
+Use a regular UTF-8 file of at most 512 MiB for `--coverage`.
 
 `complexity --coverage <LCOV>` and `check --coverage <LCOV>` read an LCOV
 file and give each function a CRAP score (change risk anti-pattern). The
@@ -352,8 +428,9 @@ CRAP = CC^2 * (1 - cov)^3 + CC
 `CC` is the cyclomatic complexity that the limit reads, so it follows
 `cyclomatic-policy`. `cov` is the share of the `DA` lines in
 the span of the function that have a count above 0. The lines inside a
-closure or an inner `fn` belong to that unit, not to the parent. Make the
-LCOV file with `cargo llvm-cov`:
+closure or an inner `fn` belong to that unit, not to the parent. The first and
+the last line of that unit count for both. Make the LCOV file with
+`cargo llvm-cov`:
 
 ```bash
 cargo llvm-cov --lcov --output-path lcov.info
@@ -410,6 +487,9 @@ bound on the time and the memory of a run:
 
 For the growth rule, `size` runs git with a clean environment. The command
 removes `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` and the other variables
-that point git to another repository. `--base` must name a commit, and a value
+that point git to another repository. Only `--staged` reads the index file that
+`GIT_INDEX_FILE` names, because git gives the index of the commit to a hook in
+that variable. `--staged` ignores the index of another repository. When that
+file does not exist, `size` stops with exit code 2. `--base` must name a commit, and a value
 that starts with `-` is an error. A changed path that is not UTF-8 text goes
 in `skipped_files`.

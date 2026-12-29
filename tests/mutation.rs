@@ -90,6 +90,8 @@ fn run(files: &[(&str, &str)], flags: &[&str]) -> Run {
     let output = Command::cargo_bin("cargo-fallow")
         .expect("the binary exists")
         .env("MBX_DISABLE", "1")
+        // A fixture must write profiles only in the work folder of this run.
+        .env_remove("LLVM_PROFILE_FILE")
         // An outer nextest run names its own profile, and a fixture has no such profile.
         .env_remove("NEXTEST_PROFILE")
         // The cache of a fixture goes to the target folder. A shared folder of the
@@ -266,7 +268,9 @@ fn a_schema_mutant_has_the_same_result_in_a_rebuild() {
         &[("src/lib.rs", CHECK)],
         &["--tier", "schema", "--no-schema"],
     );
+    assert_eq!(schema.code, Some(0), "{}", schema.stderr);
     assert_eq!(rebuild.code, Some(0), "{}", rebuild.stderr);
+    assert!(!schema.mutants().is_empty(), "{}", schema.report);
     assert_eq!(schema.mutants().len(), rebuild.mutants().len());
     for (a, b) in schema.mutants().iter().zip(rebuild.mutants()) {
         assert_eq!(a["id"], b["id"], "{a} {b}");
@@ -673,24 +677,34 @@ mod tests {
     }
 }
 ";
-    let run = run(&[("src/lib.rs", lib)], &["--tier", "all"]);
-    let report = &run.report;
-    assert_eq!(run.code, Some(0), "{}", run.stderr);
-    let off: Vec<&Value> = run
-        .mutants()
-        .iter()
-        .filter(|mutant| mutant["line"] == 7)
-        .collect();
-    // `==` in the schema tier, and two return values in the rebuild tier.
-    assert_eq!(off.len(), 3, "{report}");
-    for mutant in off {
-        assert_eq!(mutant["status"], "no_coverage", "{report}");
-        assert!(
-            mutant["reason"]
-                .as_str()
-                .is_some_and(|reason| reason.contains("no build reads")),
-            "{report}"
-        );
+    // `==` and two return values, and only `==` with `--tier schema`. With
+    // `--no-schema` and no line data, only the probe finds that no build reads them.
+    let cases: [(&[&str], usize); 3] = [
+        (&["--tier", "all"], 3),
+        (&["--tier", "all", "--no-schema", "--no-selection"], 3),
+        (&["--tier", "schema", "--no-schema", "--no-selection"], 1),
+    ];
+    for (flags, count) in cases {
+        let run = run(&[("src/lib.rs", lib)], flags);
+        let report = &run.report;
+        assert_eq!(run.code, Some(0), "{}", run.stderr);
+        assert_eq!(report["rebuild"]["probe_verified"], true, "{report}");
+        let (off, built): (Vec<&Value>, Vec<&Value>) =
+            run.mutants().iter().partition(|mutant| mutant["line"] == 7);
+        assert_eq!(off.len(), count, "{flags:?}: {report}");
+        for mutant in off {
+            assert_eq!(mutant["status"], "no_coverage", "{flags:?}: {report}");
+            assert!(
+                mutant["reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason.contains("no build reads")),
+                "{flags:?}: {report}"
+            );
+        }
+        assert_eq!(built.len(), count, "{flags:?}: {report}");
+        for mutant in built {
+            assert_ne!(mutant["status"], "no_coverage", "{flags:?}: {report}");
+        }
     }
 }
 
@@ -870,6 +884,42 @@ fn doctests_can_stay_out() {
 }
 
 #[test]
+fn a_doctest_only_package_has_no_passing_test_with_no_doctests() {
+    let lib = r"
+/// ```
+/// assert!(fixture::f(1));
+/// ```
+pub fn f(x: u8) -> bool { x == 1 }
+";
+    let files = [("src/lib.rs", lib)];
+    let enabled = run(&files, &["--tier", "schema"]);
+    assert_eq!(enabled.find("!=")["status"], "killed", "{}", enabled.report);
+
+    let skipped = run(&files, &["--tier", "schema", "--no-doctests"]);
+    assert_eq!(
+        skipped.report["gaps"]["doctests"], false,
+        "{}",
+        skipped.report
+    );
+    let baseline = &skipped.report["baseline"];
+    for tree in ["clean", "schema"] {
+        let doc = &baseline[tree]["doc"];
+        assert_eq!(doc["status"], "did_not_run", "{baseline}");
+        assert_eq!(doc["pass"], 0, "{baseline}");
+        assert_eq!(doc["elapsed_ms"], 0, "{baseline}");
+    }
+    assert_eq!(baseline["tests_pass_with_schema"], true, "{baseline}");
+    let mutant = skipped.find("!=");
+    assert_eq!(mutant["status"], "no_coverage", "{mutant}");
+    assert_eq!(
+        mutant["reason"], "the package has no test that passes",
+        "{mutant}"
+    );
+    assert_eq!(mutant["tests_run"], 0, "{mutant}");
+    assert_eq!(mutant["doctests_run"], 0, "{mutant}");
+}
+
+#[test]
 fn no_run_compiles_and_reports_pending_mutants() {
     let run = run(&[("src/lib.rs", CHECK)], &["--no-run"]);
     let report = &run.report;
@@ -903,7 +953,7 @@ fn an_invalid_mutant_record_aborts_the_test_process() {
     let run = run(&[("src/lib.rs", CHECK)], &["--tier", "schema", "--no-run"]);
     assert_eq!(run.code, Some(0), "{}", run.stderr);
     let schema = run.work.path().join("run/schema");
-    let target = run.work.path().join("run/target-schema");
+    let target = run.work.path().join("run/target");
     let record = run.work.path().join("record");
     let test = |value: &str| {
         fs::write(&record, value).expect("write the record");
@@ -956,7 +1006,7 @@ fn the_switch_sees_the_mutant_while_other_processes_read_their_record() {
     fs::write(&record, format!("fallow-mutant:{killed}")).expect("write the record");
     // Cargo 1.100 puts test binaries in the build directory, not in
     // `debug/deps`, so search the whole profile directory.
-    let binary = find_fixture_binary(&run.work.path().join("run/target-schema/debug"))
+    let binary = find_fixture_binary(&run.work.path().join("run/target/debug"))
         .expect("the test binary of the fixture");
     let with_record = |program: &[&str]| {
         let mut command = Process::new("sh");
@@ -1041,11 +1091,16 @@ fn a_package_name_with_a_dash_gets_its_tests_selected() {
     );
     assert_eq!(code, Some(0), "{stderr}");
     assert_eq!(report["selection"]["tests_mapped"], 2, "{report}");
-    for mutant in report["mutants"].as_array().expect("the mutants") {
-        if mutant["operator"] == "relational-operator" {
-            assert_eq!(mutant["status"], "survived", "{report}");
-            assert_eq!(mutant["tests_run"], 1, "{mutant}");
-        }
+    let relational: Vec<&Value> = report["mutants"]
+        .as_array()
+        .expect("the mutants")
+        .iter()
+        .filter(|mutant| mutant["operator"] == "relational-operator")
+        .collect();
+    assert!(!relational.is_empty(), "{report}");
+    for mutant in relational {
+        assert_eq!(mutant["status"], "survived", "{report}");
+        assert_eq!(mutant["tests_run"], 1, "{mutant}");
     }
 }
 
@@ -1190,7 +1245,9 @@ fn a_mutant_runs_only_the_tests_that_execute_its_line() {
     assert_eq!(selected.report["selection"]["enabled"], true);
     assert_eq!(selected.report["selection"]["map"], "built");
     assert_eq!(selected.report["selection"]["tests_mapped"], 2);
-    for mutant in selected.with_operator("relational-operator") {
+    let selected_relational = selected.with_operator("relational-operator");
+    assert!(!selected_relational.is_empty(), "{}", selected.report);
+    for mutant in &selected_relational {
         assert_eq!(mutant["status"], "survived", "{}", selected.report);
         assert_eq!(mutant["tests_run"], 1, "{mutant}");
     }
@@ -1200,9 +1257,17 @@ fn a_mutant_runs_only_the_tests_that_execute_its_line() {
         &[("src/lib.rs", TWO_FUNCTIONS)],
         &["--tier", "schema", "--no-retry", "--no-selection"],
     );
+    assert_eq!(all.code, Some(0), "{}", all.stderr);
     assert_eq!(all.report["selection"]["enabled"], false);
     assert_eq!(all.report["selection"]["map"], "none");
-    for mutant in all.with_operator("relational-operator") {
+    let all_relational = all.with_operator("relational-operator");
+    assert_eq!(
+        all_relational.len(),
+        selected_relational.len(),
+        "{}",
+        all.report
+    );
+    for mutant in all_relational {
         assert_eq!(mutant["status"], "survived", "{}", all.report);
         assert_eq!(mutant["tests_run"], 2, "{mutant}");
     }
@@ -1300,6 +1365,44 @@ fn a_test_that_writes_no_profile_runs_for_each_mutant() {
 }
 
 #[test]
+fn a_failed_profile_merge_keeps_the_test_and_removes_its_profiles() {
+    let lib = r#"
+pub fn check(a: u8) -> bool {
+    a == 1
+}
+
+#[test]
+fn broken_profile() {
+    assert!(check(1));
+    if let Some(path) = std::env::var_os("LLVM_PROFILE_FILE") {
+        let bad = std::path::Path::new(&path).with_file_name("bad.profraw");
+        std::fs::write(bad, b"invalid profile").unwrap();
+    }
+}
+
+#[test]
+fn valid_profile() {
+    assert_eq!(1 + 1, 2);
+}
+"#;
+    let run = run(&[("src/lib.rs", lib)], &["--tier", "schema", "--no-retry"]);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(run.report["selection"]["tests_mapped"], 1, "{}", run.report);
+    assert_eq!(
+        run.report["selection"]["tests_unmapped"],
+        serde_json::json!(["fixture::fixture$broken_profile"]),
+        "{}",
+        run.report
+    );
+    assert_eq!(run.find("!=")["status"], "killed", "{}", run.report);
+    let logs = fs::read_dir(run.work.path().join("run/logs")).expect("read the logs");
+    for entry in logs {
+        let path = entry.expect("read the log entry").path();
+        assert!(!path.is_dir(), "profile folder remains: {}", path.display());
+    }
+}
+
+#[test]
 fn a_doctest_still_decides_a_mutant_with_no_test_coverage() {
     let lib = "/// Doc.\n///\n/// ```\n/// assert!(fixture::f(1));\n/// assert!(!fixture::f(2));\n/// ```\npub fn f(x: u8) -> bool {\n    x == 1\n}\n\n/// Doc.\n///\n/// ```\n/// let _ = fixture::g(1);\n/// ```\npub fn g(x: u8) -> bool {\n    x == 3\n}\n\n#[test]\nfn other() {}\n";
     let run = run(&[("src/lib.rs", lib)], &["--tier", "schema"]);
@@ -1332,6 +1435,54 @@ fn a_doctest_still_decides_a_mutant_with_no_test_coverage() {
         "{unseen}"
     );
     assert!(unseen["doctests_run"].as_u64() > Some(0), "{unseen}");
+}
+
+#[test]
+fn a_file_filter_keeps_the_package_map_for_inspect() {
+    let source = tempfile::tempdir().expect("create a temporary directory");
+    let lib = r"
+pub mod other;
+pub fn local(x: u8) -> bool { x == 1 }
+#[test]
+fn check_local() { assert!(local(1)); }
+#[test]
+fn check_other() { assert!(other::check(1)); }
+";
+    let other = "pub fn check(x: u8) -> bool { x == 1 }\n";
+    write_crate(
+        source.path(),
+        &[("src/lib.rs", lib), ("src/other.rs", other)],
+    );
+    let (full, _, _) = run_in(source.path(), &["--tier", "schema"], None);
+    let id = full["mutants"]
+        .as_array()
+        .expect("mutants")
+        .iter()
+        .find(|row| row["file"] == "src/other.rs" && row["replacement"] == "!=")
+        .and_then(|row| row["id"].as_str())
+        .expect("the mutant outside the filter");
+    let cache = source.path().join("target/fallow-mutation/fixture");
+    let saved = source.path().join("target/full");
+    fs::rename(&cache, &saved).expect("save the full map");
+
+    let (narrow, _, _) = run_in(
+        source.path(),
+        &["--tier", "schema", "--file", "src/lib.rs"],
+        None,
+    );
+    assert_eq!(narrow["selection"]["map"], "built", "{narrow}");
+    let (inspect, _, _) = run_in(source.path(), &["--inspect", id], None);
+    assert_eq!(inspect["coverage"]["map"], "cached", "{inspect}");
+    assert_eq!(inspect["coverage"]["state"], "covered", "{inspect}");
+    let map = fs::read_dir(&saved)
+        .expect("the full cache")
+        .map(|entry| entry.expect("a cache entry").file_name())
+        .find(|name| name.to_string_lossy().starts_with("coverage-"))
+        .expect("the full map");
+    assert_eq!(
+        fs::read(cache.join(&map)).expect("the narrow map"),
+        fs::read(saved.join(map)).expect("the full map")
+    );
 }
 
 #[test]
@@ -1547,4 +1698,49 @@ fn find_fixture_binary(dir: &Path) -> Option<std::path::PathBuf> {
         }
     }
     None
+}
+
+/// A test that starts a binary with a hyphen in its name reads the path from
+/// `CARGO_BIN_EXE_demo-cli`. The compiler gets that variable from cargo through
+/// the compiler wrapper. A wrapper in Dash drops it (fallow-rs/cargo-fallow#255).
+#[test]
+fn a_test_reads_the_path_of_a_binary_with_a_hyphen() {
+    let manifest = "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\npublish = false\n\n[[bin]]\nname = \"demo-cli\"\npath = \"src/main.rs\"\n\n[workspace]\n";
+    let lib = r#"
+/// The greeting of the binary.
+///
+/// ```
+/// assert_eq!(fixture::greeting(2), "hi");
+/// ```
+pub fn greeting(count: u8) -> &'static str {
+    if count == 2 { "hi" } else { "bye" }
+}
+"#;
+    let main = "fn main() {\n    println!(\"{}\", fixture::greeting(2));\n}\n";
+    let test = r#"
+#[test]
+fn the_binary_prints_the_greeting() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_demo-cli"))
+        .output()
+        .expect("the binary runs");
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "hi");
+}
+"#;
+    let run = run(
+        &[
+            ("Cargo.toml", manifest),
+            ("src/lib.rs", lib),
+            ("src/main.rs", main),
+            ("tests/cli.rs", test),
+        ],
+        &["--tier", "schema"],
+    );
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let mutants = run.mutants();
+    assert!(!mutants.is_empty(), "{}", run.report);
+    assert!(
+        mutants.iter().all(|mutant| mutant["status"] == "killed"),
+        "{}",
+        run.report
+    );
 }

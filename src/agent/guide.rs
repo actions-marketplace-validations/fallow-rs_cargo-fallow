@@ -8,10 +8,11 @@
 //! of the fallow block for JavaScript, so both blocks can live in one file.
 
 use std::fs;
-use std::io::{self, Write as _};
+use std::io;
 use std::ops::Range;
 use std::path::Path;
 
+use crate::fsio::Mode;
 use crate::hooks::files::{self, Outcome, ScriptState, read_error, write_error};
 
 /// The start marker of the block.
@@ -24,13 +25,16 @@ pub const END: &str = "<!-- cargo-fallow:agents:end -->";
 const BODY: &str = "## cargo-fallow
 
 This repository uses `cargo fallow` for the analysis of the Rust code. Run it
-with `--format json --quiet`, and read the JSON on stdout. Exit code 1 means
-that an enforced gate failed. Exit code 2 means an error.
+with `--format json --quiet`, and read the JSON on stdout. Use one single-pass
+`cargo fallow check` command instead of running `deps`, `files`, `visibility`
+or structure subcommands in sequence. Exit code 1 means that an enforced gate
+failed. Exit code 2 means an error.
 
 | Task | Command |
 | --- | --- |
-| Check the changed files | `cargo fallow check --changed-since main --format json --quiet` |
-| Check the workspace | `cargo fallow check --format json --quiet` |
+| Gate the changed files | `cargo fallow check --changed-since origin/main --fail-on-issues --format json --quiet` |
+| Gate the workspace | `cargo fallow check --fail-on-issues --format json --quiet` |
+| Check setup and CI scripts | `cargo fallow doctor --format json --quiet` |
 | Explain a rule | `cargo fallow explain <rule> --format json` |
 | Preview the fixes | `cargo fallow fix --dry-run --format json --quiet` |
 
@@ -171,14 +175,8 @@ fn read(path: &Path) -> Result<Option<String>, String> {
 /// Writes the file through a temporary file and a rename, so a failed write
 /// does not leave a cut file.
 fn write(path: &Path, text: &str) -> Result<(), String> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut file =
-        tempfile::NamedTempFile::new_in(parent).map_err(|err| write_error(path, &err))?;
-    file.write_all(text.as_bytes())
-        .map_err(|err| write_error(path, &err))?;
-    file.persist(path)
-        .map(drop)
-        .map_err(|err| write_error(path, &err.error))
+    crate::fsio::write_owned(path, text.as_bytes(), Mode::Keep)
+        .map_err(|err| write_error(path, &err))
 }
 
 /// Adds or refreshes the block in `AGENTS.md` under `root`.

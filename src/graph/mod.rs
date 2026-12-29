@@ -10,27 +10,47 @@
 //! macros. A name in macro tokens counts as a reference to each item with that
 //! name, so a gap in the graph hides a finding and does not make one.
 
+pub mod build_names;
 pub mod credits;
 pub mod doc_links;
-mod expansion;
+pub mod expansion;
 pub mod extract;
+pub mod gaps;
+pub mod includes;
+mod item_attrs;
+pub mod refs;
 pub mod resolve;
+pub mod shared_list;
+mod symbols;
 pub mod tokens;
+mod use_tree;
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::thread;
 
-use crate::files::{FileScans, Scan, scan_file, skips_the_parse};
-use crate::gates::parse_edition;
+use rustc_hash::{FxHashMap, FxHashSet};
+
 use crate::graph::extract::{
-    Binding, CodeInclude, DocInclude, FileFacts, ItemFlags, ItemKind, Origin, RawRef, RefKind, Vis,
-    doc_refs_of_markdown, extract, extract_and,
+    Binding, CodeInclude, DocInclude, DocPath, FileFacts, ItemFlags, ItemKind, Origin, RawItem,
+    RawRef, RefKind, UNKNOWN_CFG, Vis, doc_refs_of_markdown,
 };
-use crate::modules::{SkippedFile, TargetRoot, normalize, walk};
+use crate::graph::gaps::{Gap, GapKind, add_include_gaps};
+use crate::graph::refs::{Place, Ref, plain};
+use crate::graph::shared_list::{ListPool, SharedList};
+use crate::graph::symbols::Symbols;
+use crate::macro_modules::{DefinedModules, folder_files};
+use crate::modules::{
+    FolderLists, ModuleDecl, SkippedFile, TargetRoot, Visit, child_dir, missing, normalize,
+    resolve_module, walk,
+};
 use crate::parse::Edition;
-use crate::structure::source::{has_generated_marker, is_generated};
+use crate::source_set::Failure;
+pub use crate::workspace::crate_name;
+use crate::workspace::parse_edition;
 use crate::workspace::{Link, LinkKind, Member, Target, Workspace};
 
 /// An index into [`Graph::crates`].
@@ -75,7 +95,8 @@ impl CrateKind {
         }
     }
 
-    fn of(target: &Target) -> Self {
+    /// The crate kind of a Cargo target.
+    pub fn of(target: &Target) -> Self {
         let has = |kind: &str| target.kind.iter().any(|value| value == kind);
         if has("proc-macro") {
             Self::ProcMacro
@@ -182,8 +203,8 @@ pub struct Item {
     pub kind: ItemKind,
     /// The written visibility.
     pub vis: Vis,
-    /// The file, relative to the workspace root.
-    pub file: String,
+    /// The file. [`Graph::item_file`] gives its path.
+    pub file: FileId,
     /// The one-based line of the name.
     pub line: u32,
     /// The one-based column of the name.
@@ -192,6 +213,9 @@ pub struct Item {
     pub end_line: u32,
     /// The written visibility keyword, when the item has one.
     pub vis_span: Option<crate::graph::extract::Span>,
+    /// True for a name in a `use` with a `{...}` group. The visibility keyword
+    /// applies to each name of the group.
+    pub in_use_group: bool,
     /// The enclosing item.
     pub parent: Option<ItemId>,
     /// The self type path of an `impl` block.
@@ -206,9 +230,25 @@ pub struct Item {
     pub under_cfg: bool,
     /// The `cfg` conditions on the item and on each enclosing node of its
     /// file. The conditions of the module declarations are on the `mod` items.
-    pub cfg: Vec<String>,
+    pub cfg: SharedList,
     /// The root facts.
     pub flags: ItemFlags,
+}
+
+/// Where the name of an import is in scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportScope {
+    /// A `use` item of a module: in that module.
+    Module,
+    /// An `extern crate` item of a module: in that module. In the root module,
+    /// the name is in scope in each module of the crate.
+    Crate,
+    /// An item of a block: only in that block. The graph keeps it in the module
+    /// around the block.
+    Block,
+    /// A `use` item in the tokens of a macro call: in the module of the call.
+    /// The macro can leave it out, so `cfg` has the unknown condition.
+    Macro,
 }
 
 /// One import.
@@ -230,47 +270,16 @@ pub struct Import {
     pub item: Option<ItemId>,
     /// The file of the `use` item.
     pub file: FileId,
-    /// The one-based line of the `use` item.
+    /// The one-based line of the first attribute or keyword of the `use` item.
+    /// In macro tokens, it is the line where the call starts.
     pub line: u32,
     /// The `cfg` conditions on the `use` item and on each enclosing node of
     /// its file.
-    pub cfg: Vec<String>,
+    pub cfg: SharedList,
     /// True for `#[macro_use] extern crate`.
     pub macro_use: bool,
-}
-
-/// One reference.
-#[derive(Debug, Clone)]
-pub struct Ref {
-    /// The crate of the code.
-    pub krate: CrateId,
-    /// The module of the code.
-    pub module: ModuleId,
-    /// The item that holds the code.
-    pub owner: Option<ItemId>,
-    /// The reference.
-    pub kind: RefKind,
-    /// Where the reference is.
-    pub origin: Origin,
-    /// True in test code.
-    pub test_only: bool,
-    /// True when a `cfg` that can be off in a build with all features and
-    /// tests is on the code or on a module declaration of its file.
-    pub under_cfg: bool,
-    /// The file of the code. For the code of an `include!` file, the file of
-    /// the call.
-    pub file: FileId,
-    /// The one-based line of the code, or zero when the place is not known.
-    pub line: u32,
-    /// The `cfg` conditions on each enclosing node of the code in its file.
-    pub cfg: Vec<String>,
-    /// True for a name in the tokens of an output macro such as `quote!`,
-    /// but not for a `#name` variable.
-    pub output: bool,
-    /// True for the path of an attribute, for example `#[krate::name]`, and
-    /// of a macro call in the place of an item, for example `krate::name!(..);`
-    /// in a module.
-    pub invocation: bool,
+    /// Where the name is in scope.
+    pub scope: ImportScope,
 }
 
 /// The workspace module graph.
@@ -284,16 +293,21 @@ pub struct Graph {
     pub items: Vec<Item>,
     /// The imports.
     pub imports: Vec<Import>,
-    /// The references.
-    pub refs: Vec<Ref>,
-    /// The files of the imports and the references, relative to the
+    /// The references. Code outside the graph reads them through
+    /// [`Graph::refs`] and [`Graph::reference`].
+    refs: Vec<Ref>,
+    /// The names of the references.
+    symbols: Symbols,
+    /// The `cfg` conditions of the references.
+    cfgs: ListPool,
+    /// The files of the items, the imports and the references, relative to the
     /// workspace root. A file in more than one crate has one entry for each
-    /// crate.
+    /// crate, so compare the paths and not the ids.
     pub paths: Vec<String>,
     /// The number of parsed files, counted once for each crate.
     pub files: u32,
-    /// The files that a declaration reached but that did not parse.
-    pub skipped: Vec<SkippedFile>,
+    /// The code that the graph does not have.
+    pub gaps: Vec<Gap>,
     /// The `.rs` files under the root folders that no declaration reached.
     pub unreached: u32,
     /// The parsed files with a generator header or an `@generated` comment in
@@ -302,6 +316,9 @@ pub struct Graph {
     /// The modules with a macro call or an `include!` call at the level of
     /// the items. Such a module can have items that the graph does not see.
     pub macro_modules: BTreeSet<ModuleId>,
+    /// The crates with an extra file read through `include!` or a macro- or
+    /// block-declared module.
+    pub including_crates: BTreeSet<CrateId>,
 }
 
 /// The parsed files of one crate.
@@ -314,48 +331,150 @@ struct CrateFiles {
 struct ParsedFile {
     path: String,
     module_path: Vec<String>,
+    /// See [`crate::modules::Visit::is_mod_rs`].
+    is_mod_rs: bool,
     under_cfg: bool,
     cfg_off: bool,
     /// True when only a test build loads the file.
     test_only: bool,
     generated: bool,
+    facts: Arc<FileFacts>,
+    extra: ExtraCode,
+}
+
+/// One literal `include!` file at module item level whose items, imports and
+/// references join the enclosing module of the call.
+struct IncludedFile {
+    path: String,
+    site: RawRef,
+    generated: bool,
     facts: FileFacts,
-    /// The scan of the `files` check, from the same parse.
-    scan: Option<Scan>,
 }
 
-/// Builds the graph of a workspace.
+/// The code of the extra files of one parsed file, see [`CodeFile`].
+#[derive(Default)]
+struct ExtraCode {
+    /// Literal `include!` files at module item level.
+    included: Vec<IncludedFile>,
+    /// References from non-item-level `include!` files, macro/block-declared
+    /// module files, and unresolvable `include!` call sites.
+    refs: Vec<RawRef>,
+    /// The module files that the graph cannot read or parse.
+    unread: Vec<SkippedFile>,
+    /// True when the graph tried to read a file.
+    reads: bool,
+}
+
+/// The parsed facts and generated flag of one file for [`build_from`].
+#[derive(Debug, Clone)]
+pub struct GraphFile {
+    /// The extracted module graph facts of the file. The graph shares them
+    /// with the cache of the caller.
+    pub facts: Arc<FileFacts>,
+    /// True when the file has a generator header or an `@generated` marker.
+    pub generated: bool,
+}
+
+/// Supplies parsed facts for one `(path, edition)` key during a graph build.
+pub type Files<'a> = dyn Fn(&str, Edition) -> Result<GraphFile, Failure> + Sync + 'a;
+
+/// Builds the graph of a workspace by reading and parsing files directly.
+#[cfg(test)]
 pub fn build(workspace: &Workspace, production: &Production) -> Graph {
-    build_inner(workspace, production, false).0
+    use crate::graph::extract::extract;
+    use crate::source_set::{has_generated_marker, is_generated};
+
+    let root = workspace.root.as_std_path();
+    build_from(
+        workspace,
+        production,
+        &|path, edition| {
+            let source = fs::read_to_string(root.join(path))?;
+            let generated = is_generated(&source) || has_generated_marker(&source);
+            let facts = extract(&source, edition).map_err(Failure::Parse)?;
+            Ok(GraphFile {
+                facts: Arc::new(facts),
+                generated,
+            })
+        },
+        &|| {},
+    )
 }
 
-/// Builds the graph, and gives the scan of the `files` check for each file
-/// that the graph parses. The `files` check then needs no second parse.
-pub fn build_with_scans(workspace: &Workspace, production: &Production) -> (Graph, FileScans) {
-    build_inner(workspace, production, true)
+/// Builds the graph of a workspace using `files` to load each source file.
+/// Calls `parsed` after the last call of `files` and before the graph is
+/// assembled. A caller that drops its cached facts in `parsed` lets the graph
+/// take the facts of each file without a copy.
+pub fn build_from(
+    workspace: &Workspace,
+    production: &Production,
+    files: &Files<'_>,
+    parsed: &dyn Fn(),
+) -> Graph {
+    build_inner(workspace, production, files, parsed, None)
 }
 
-fn build_inner(workspace: &Workspace, production: &Production, scan: bool) -> (Graph, FileScans) {
+/// Builds the graph of only the library and proc-macro targets of the members
+/// that `keep` accepts, using `files` to load each source file. `keep` must
+/// accept each member that a library of an accepted member depends on: a
+/// dependency that is not in the graph resolves as an external crate.
+pub fn build_libraries_from(
+    workspace: &Workspace,
+    keep: &dyn Fn(&Member) -> bool,
+    files: &Files<'_>,
+) -> Graph {
+    build_inner(workspace, &Production::default(), files, &|| {}, Some(keep))
+}
+
+fn build_inner(
+    workspace: &Workspace,
+    production: &Production,
+    files: &Files<'_>,
+    on_parsed: &dyn Fn(),
+    libraries_of: Option<&dyn Fn(&Member) -> bool>,
+) -> Graph {
+    crate::work::count(crate::work::Work::GraphBuilds);
     let root = workspace.root.as_std_path();
     let targets: Vec<(&Member, &Target)> = workspace
         .members
         .iter()
         .flat_map(|member| member.targets.iter().map(move |target| (member, target)))
+        .filter(|(member, target)| {
+            libraries_of.is_none_or(|keep| CrateKind::of(target).is_library() && keep(member))
+        })
         .collect();
-    let parsed = parse_all(root, &targets, scan);
+    let mut parsed = parse_all(root, &targets, files);
+    let defined = collect_defined(&parsed);
+    let dir_cache = DirCache::default();
+    let contexts: Vec<CrateContext<'_>> = targets
+        .iter()
+        .enumerate()
+        .map(|(krate, (member, target))| CrateContext {
+            root,
+            package: Path::new(&member.manifest_path)
+                .parent()
+                .unwrap_or_else(|| Path::new("")),
+            krate,
+            edition: parse_edition(&target.edition),
+            doctest: CrateKind::of(target).is_library() && target.doctest,
+            defined: &defined,
+            files,
+            dir_cache: &dir_cache,
+        })
+        .collect();
+    for (context, crate_files) in contexts.iter().zip(&mut parsed) {
+        for file in &mut crate_files.files {
+            file.extra = extra_code(context, file);
+        }
+    }
+    on_parsed();
     let mut graph = Graph::default();
-    let mut scans = FileScans::default();
     let libs = libraries(&targets, true);
     let own_libs = libraries(&targets, false);
-    for (id, ((member, target), mut files)) in targets.iter().zip(parsed).enumerate() {
+    for (id, ((member, target), crate_files)) in targets.iter().zip(parsed).enumerate() {
         let libs = if member.consumer { &libs } else { &own_libs };
         let kind = CrateKind::of(target);
         let edition = parse_edition(&target.edition);
-        for file in &mut files.files {
-            if let Some(found) = file.scan.take() {
-                scans.entry((file.path.clone(), edition)).or_insert(found);
-            }
-        }
         let production = is_production(production, member, target, kind);
         let lib = libs
             .get(member.name.as_str())
@@ -390,23 +509,34 @@ fn build_inner(workspace: &Workspace, production: &Production, scan: bool) -> (G
             required_features: target.required_features.clone(),
             doc_externs,
         });
-        let generated = files.files.iter().filter(|file| file.generated);
+        let generated = crate_files.files.iter().filter(|file| file.generated);
         graph
             .generated_files
             .extend(generated.map(|file| file.path.clone()));
-        let package = Path::new(&member.manifest_path)
-            .parent()
-            .unwrap_or_else(|| Path::new(""));
-        add_files(
-            &mut graph,
-            root,
-            package,
-            id,
-            files,
-            kind.is_library() && target.doctest,
-        );
+        add_files(&mut graph, &contexts[id], crate_files);
     }
-    (graph, scans)
+    graph.symbols.finish();
+    graph.cfgs.finish();
+    add_include_gaps(&mut graph);
+    graph.gaps.sort_by(|a, b| {
+        (a.krate, &a.path, a.line, a.api_relevant).cmp(&(b.krate, &b.path, b.line, b.api_relevant))
+    });
+    graph.gaps.dedup();
+    crate::work::add(crate::work::Work::Refs, graph.refs.len());
+    crate::work::add(crate::work::Work::Items, graph.items.len());
+    crate::work::add(crate::work::Work::Imports, graph.imports.len());
+    graph
+}
+
+/// The module declarations of every macro definition in the workspace.
+fn collect_defined(parsed: &[CrateFiles]) -> DefinedModules {
+    let mut defined = DefinedModules::default();
+    for files in parsed {
+        for file in &files.files {
+            defined.merge(&file.facts.defined);
+        }
+    }
+    defined
 }
 
 /// The library of each package, by package name. A workspace crate links
@@ -440,15 +570,12 @@ fn is_production(
                 .any(|(package, bin)| *package == member.name && *bin == target.name))
 }
 
-/// The most threads of one parse pool: the graph build, or the source rules
-/// of the boundary check.
-pub const MAX_WORKERS: usize = 8;
-
 /// Parses the files of each target. The targets run on parallel threads.
-fn parse_all(root: &Path, targets: &[(&Member, &Target)], scan: bool) -> Vec<CrateFiles> {
+fn parse_all(root: &Path, targets: &[(&Member, &Target)], files: &Files<'_>) -> Vec<CrateFiles> {
+    let lists = FolderLists::new(root);
     let workers = thread::available_parallelism()
         .map_or(1, usize::from)
-        .clamp(1, MAX_WORKERS);
+        .clamp(1, crate::source_set::MAX_WORKERS);
     let next = std::sync::atomic::AtomicUsize::new(0);
     let results: std::sync::Mutex<Vec<Option<CrateFiles>>> = std::sync::Mutex::new(
         std::iter::repeat_with(|| None)
@@ -463,9 +590,9 @@ fn parse_all(root: &Path, targets: &[(&Member, &Target)], scan: bool) -> Vec<Cra
                     let Some((_, target)) = targets.get(index) else {
                         break;
                     };
-                    let files = parse_target(root, target, scan);
+                    let parsed = parse_target(root, target, files, &lists);
                     if let Ok(mut slots) = results.lock() {
-                        slots[index] = Some(files);
+                        slots[index] = Some(parsed);
                     }
                 }
             });
@@ -485,44 +612,75 @@ fn parse_all(root: &Path, targets: &[(&Member, &Target)], scan: bool) -> Vec<Cra
         .collect()
 }
 
-fn parse_target(root: &Path, target: &Target, want_scan: bool) -> CrateFiles {
+fn format_failure(failure: Failure) -> String {
+    match failure {
+        Failure::Read(err) => format!("cannot read the file: {err}"),
+        Failure::Parse(outcome) => format!("the parse failed: {outcome:?}"),
+    }
+}
+
+fn parse_target(
+    root: &Path,
+    target: &Target,
+    files: &Files<'_>,
+    lists: &FolderLists,
+) -> CrateFiles {
     let edition = parse_edition(&target.edition);
     let roots = [TargetRoot {
         path: target.src_path.clone(),
         edition,
         test_only: false,
     }];
-    let walked = walk(root, &roots, |visit| {
-        let source = fs::read_to_string(root.join(&visit.path))
-            .map_err(|err| format!("cannot read the file: {err}"))?;
-        let generated = is_generated(&source) || has_generated_marker(&source);
-        // The `files` walk gives no parse to a file that it skips, so its scan
-        // of such a file is empty.
-        let skip = want_scan && skips_the_parse(&source, generated);
-        let (facts, scan) = extract_and(&source, visit.edition, |file| {
-            (want_scan && !skip).then(|| scan_file(file, &visit.path))
-        })
-        .map_err(|outcome| format!("the parse failed: {outcome:?}"))?;
-        let scan = if skip { Some(Scan::default()) } else { scan };
+    let walked = walk(root, &roots, |visit, skipped| {
+        let GraphFile {
+            mut facts,
+            generated,
+        } = files(&visit.path, visit.edition).map_err(format_failure)?;
+        declare_folders(root, visit, &mut facts, skipped);
         let modules = facts.modules.clone();
         Ok((
             ParsedFile {
                 path: visit.path.clone(),
                 module_path: visit.module_path.clone(),
+                is_mod_rs: visit.is_mod_rs,
                 under_cfg: visit.under_cfg,
                 cfg_off: visit.cfg_off,
                 test_only: visit.test_only,
                 generated,
                 facts,
-                scan,
+                extra: ExtraCode::default(),
             },
             modules,
         ))
     });
+    let unreached = walked.unreached(lists);
     CrateFiles {
         files: walked.files,
         skipped: walked.skipped,
-        unreached: walked.unreached,
+        unreached,
+    }
+}
+
+/// Adds a module for each file that an `automod::dir!` call of the file
+/// declares.
+fn declare_folders(
+    root: &Path,
+    visit: &Visit,
+    facts: &mut Arc<FileFacts>,
+    skipped: &mut Vec<SkippedFile>,
+) {
+    if facts.module_folders.is_empty() {
+        return;
+    }
+    let facts = Arc::make_mut(facts);
+    for (template, folder) in std::mem::take(&mut facts.module_folders) {
+        for decl in folder_files(root, visit, &folder, skipped) {
+            facts.items.push(RawItem {
+                name: decl.name.clone(),
+                ..template.clone()
+            });
+            facts.modules.push(decl);
+        }
     }
 }
 
@@ -531,16 +689,12 @@ fn parse_target(root: &Path, target: &Target, want_scan: bool) -> CrateFiles {
 fn normal_link(member: &Member, link: &Link) -> bool {
     member.links.iter().any(|other| {
         other.kind == LinkKind::Normal
+            && other.workspace == link.workspace
             && other.package == link.package
             && other.rename == link.rename
             && other.platform == link.platform
             && other.optional == link.optional
     })
-}
-
-/// The crate name of a target name.
-pub fn crate_name(target: &str) -> String {
-    target.replace('-', "_")
 }
 
 fn externs_of(
@@ -577,7 +731,10 @@ fn externs_of(
         _ => link_kind != LinkKind::Build,
     };
     for link in member.links.iter().filter(|link| wanted(link.kind)) {
-        let target = libs.get(link.package.as_str()).copied();
+        let target = libs
+            .get(link.package.as_str())
+            .copied()
+            .filter(|_| link.workspace);
         let lib_name = target
             .and_then(|_| {
                 workspace
@@ -609,6 +766,49 @@ fn externs_of(
     names
 }
 
+/// Caches lowercase ASCII entry names per workspace folder to skip repeated
+/// `stat` calls when macro-declared module files do not exist.
+#[derive(Default)]
+struct DirCache {
+    entries: RefCell<FxHashMap<PathBuf, Option<FxHashSet<String>>>>,
+}
+
+impl DirCache {
+    /// Returns false when `folder` has a cached listing (or does not exist)
+    /// and holds neither `<name>.rs` nor `<name>`.
+    fn may_contain_module(&self, root: &Path, folder: &Path, name: &str) -> bool {
+        if !name.is_ascii() {
+            return true;
+        }
+        let mut cache = self.entries.borrow_mut();
+        let entry = cache.entry(folder.to_path_buf()).or_insert_with(|| {
+            match fs::read_dir(root.join(folder)) {
+                Ok(dir) => {
+                    let mut names = FxHashSet::default();
+                    for item in dir {
+                        let Ok(item) = item else {
+                            return None;
+                        };
+                        if let Some(entry_name) = item.file_name().to_str()
+                            && entry_name.is_ascii()
+                        {
+                            names.insert(entry_name.to_ascii_lowercase());
+                        }
+                    }
+                    Some(names)
+                }
+                Err(error) if missing(&error) => Some(FxHashSet::default()),
+                Err(_) => None,
+            }
+        });
+        let Some(names) = entry.as_ref() else {
+            return true;
+        };
+        let lower = name.to_ascii_lowercase();
+        names.contains(&lower) || names.contains(&format!("{lower}.rs"))
+    }
+}
+
 /// The crate that [`add_files`] adds the files of.
 struct CrateContext<'a> {
     root: &'a Path,
@@ -616,29 +816,23 @@ struct CrateContext<'a> {
     krate: CrateId,
     edition: Edition,
     doctest: bool,
+    defined: &'a DefinedModules,
+    files: &'a Files<'a>,
+    dir_cache: &'a DirCache,
 }
 
-fn add_files(
-    graph: &mut Graph,
-    root: &Path,
-    package: &Path,
-    krate: CrateId,
-    files: CrateFiles,
-    doctest: bool,
-) {
-    graph.skipped.extend(files.skipped);
+fn add_files(graph: &mut Graph, context: &CrateContext<'_>, files: CrateFiles) {
+    graph.gaps.extend(
+        files
+            .skipped
+            .into_iter()
+            .map(|file| Gap::unread(context.krate, file)),
+    );
     graph.unreached += files.unreached;
-    let context = CrateContext {
-        root,
-        package,
-        krate,
-        edition: graph.crates[krate].edition,
-        doctest,
-    };
     let mut by_path: BTreeMap<Vec<String>, ModuleId> = BTreeMap::new();
-    by_path.insert(Vec::new(), graph.crates[krate].root_module);
+    by_path.insert(Vec::new(), graph.crates[context.krate].root_module);
     for file in files.files {
-        add_file(graph, &mut by_path, &context, file);
+        add_file(graph, &mut by_path, context, file);
     }
 }
 
@@ -652,117 +846,311 @@ fn add_file(
     graph.files += 1;
     let file_id = FileId::try_from(graph.paths.len()).unwrap_or(FileId::MAX);
     graph.paths.push(file.path.clone());
-    let base = file.module_path.clone();
+    let mut modules = FileModules {
+        by_path,
+        base: file.module_path.clone(),
+        last: None,
+    };
     if file.facts.allow_dead {
-        let module = module_id(graph, by_path, &base);
+        let module = module_id(graph, modules.by_path, &modules.base);
         graph.modules[module].allow_dead = true;
     }
-    let ids = add_items(graph, by_path, context.krate, &file);
-    for path in item_macro_paths(&base, &file.facts) {
-        let module = module_id(graph, by_path, &path);
+    let ids = add_items(graph, &mut modules, context.krate, &file, file_id);
+    for path in item_macro_paths(&modules.base, &file.facts) {
+        let module = module_id(graph, modules.by_path, &path);
         graph.macro_modules.insert(module);
     }
     let ParsedFile {
         path,
+        under_cfg,
         cfg_off,
         test_only,
-        mut facts,
+        facts,
+        extra,
         ..
     } = file;
-    for raw in std::mem::take(&mut facts.uses) {
-        let module = inline_module(graph, by_path, &base, &raw.inline);
+    // Another target or the cache of the caller can still hold the facts.
+    let mut facts = Arc::unwrap_or_clone(facts);
+    let site_cfg = SharedList::default();
+    let base_flags = FileFlags {
+        under_cfg,
+        cfg_off,
+        test_only,
+    };
+    add_uses(
+        graph,
+        &mut modules,
+        context.krate,
+        std::mem::take(&mut facts.uses),
+        &ids,
+        file_id,
+        &site_cfg,
+    );
+    if extra.reads {
+        graph.including_crates.insert(context.krate);
+    }
+    graph.gaps.extend(
+        extra
+            .unread
+            .into_iter()
+            .map(|file| Gap::unread(context.krate, file)),
+    );
+    for included in extra.included {
+        add_included_file(graph, &mut modules, context, included, base_flags);
+    }
+    add_refs(
+        graph,
+        &mut modules,
+        context,
+        file_refs(context, &path, facts, extra.refs),
+        &ids,
+        file_id,
+        base_flags,
+        &site_cfg,
+    );
+}
+
+/// Module-level flags inherited by files included from a parsed file.
+#[derive(Clone, Copy)]
+struct FileFlags {
+    under_cfg: bool,
+    cfg_off: bool,
+    test_only: bool,
+}
+
+/// Adds the items, imports and references of a module-level literal `include!`
+/// file to the enclosing module of its call site.
+fn add_included_file(
+    graph: &mut Graph,
+    modules: &mut FileModules<'_>,
+    context: &CrateContext<'_>,
+    mut included: IncludedFile,
+    flags: FileFlags,
+) {
+    if included.generated {
+        graph.generated_files.insert(included.path.clone());
+    }
+    let file_id = FileId::try_from(graph.paths.len()).unwrap_or(FileId::MAX);
+    graph.paths.push(included.path.clone());
+    let mut inc_base = modules.base.clone();
+    inc_base.extend(included.site.inline.iter().cloned());
+    let mut inc_modules = FileModules {
+        by_path: modules.by_path,
+        base: inc_base,
+        last: None,
+    };
+    if included.facts.allow_dead {
+        let module = module_id(graph, inc_modules.by_path, &inc_modules.base);
+        graph.modules[module].allow_dead = true;
+    }
+    let inc_flags = FileFlags {
+        under_cfg: flags.under_cfg || included.site.under_cfg,
+        cfg_off: flags.cfg_off || included.site.under_cfg,
+        test_only: flags.test_only || included.site.test_only,
+    };
+    let ids = add_raw_items(
+        graph,
+        &mut inc_modules,
+        &included.facts.items,
+        ItemScope {
+            krate: context.krate,
+            file_id,
+            under_cfg: inc_flags.under_cfg,
+            test_only: inc_flags.test_only,
+            cfg: &included.site.cfg,
+        },
+    );
+    for path in item_macro_paths(&inc_modules.base, &included.facts) {
+        let module = module_id(graph, inc_modules.by_path, &path);
+        graph.macro_modules.insert(module);
+    }
+    add_uses(
+        graph,
+        &mut inc_modules,
+        context.krate,
+        std::mem::take(&mut included.facts.uses),
+        &ids,
+        file_id,
+        &included.site.cfg,
+    );
+    add_refs(
+        graph,
+        &mut inc_modules,
+        context,
+        file_refs(context, &included.path, included.facts, Vec::new()),
+        &ids,
+        file_id,
+        inc_flags,
+        &included.site.cfg,
+    );
+}
+
+#[allow(clippy::too_many_arguments, reason = "graph assembly helper")]
+fn add_uses(
+    graph: &mut Graph,
+    modules: &mut FileModules<'_>,
+    krate: CrateId,
+    uses: Vec<crate::graph::extract::RawUse>,
+    ids: &[ItemId],
+    file_id: FileId,
+    site_cfg: &SharedList,
+) {
+    for mut raw in uses {
+        if !site_cfg.is_empty() {
+            raw.cfg = site_cfg.joined(&raw.cfg);
+        }
+        let module = modules.inline(graph, &raw.inline);
         graph
             .imports
-            .push(import_of(raw, context.krate, module, &ids, file_id));
+            .push(import_of(raw, krate, module, ids, file_id));
     }
-    let refs = file_refs(
-        context.root,
-        context.package,
-        &path,
-        facts,
-        context.edition,
-        context.doctest,
-    );
-    for raw in refs {
+}
+
+#[allow(clippy::too_many_arguments, reason = "graph assembly helper")]
+fn add_refs(
+    graph: &mut Graph,
+    modules: &mut FileModules<'_>,
+    context: &CrateContext<'_>,
+    refs: Vec<RawRef>,
+    ids: &[ItemId],
+    file_id: FileId,
+    flags: FileFlags,
+    site_cfg: &SharedList,
+) {
+    for mut raw in refs {
         if raw.origin == Origin::Doc && !context.doctest {
             continue;
         }
-        let module = inline_module(graph, by_path, &base, &raw.inline);
-        graph.refs.push(Ref {
+        let module = modules.inline(graph, &raw.inline);
+        raw.test_only |= flags.test_only;
+        raw.under_cfg |= flags.cfg_off;
+        if !site_cfg.is_empty() {
+            raw.cfg = site_cfg.joined(&raw.cfg);
+        }
+        let place = Place {
             krate: context.krate,
             module,
             owner: raw.owner.map(|index| ids[index]),
-            kind: unraw_kind(raw.kind),
-            origin: raw.origin,
-            test_only: raw.test_only || test_only,
-            under_cfg: raw.under_cfg || cfg_off,
             file: file_id,
-            line: raw.line,
-            cfg: raw.cfg,
-            output: raw.output,
-            invocation: raw.invocation,
-        });
+        };
+        graph.add_ref(&place, &raw);
     }
+}
+
+/// Scope inherited by every item of a file or an included file.
+#[derive(Clone, Copy)]
+struct ItemScope<'a> {
+    krate: CrateId,
+    file_id: FileId,
+    under_cfg: bool,
+    test_only: bool,
+    cfg: &'a SharedList,
 }
 
 /// Adds the items of one file to the graph, and returns their ids in the
 /// order of the file facts.
 fn add_items(
     graph: &mut Graph,
-    by_path: &mut BTreeMap<Vec<String>, ModuleId>,
+    modules: &mut FileModules<'_>,
     krate: CrateId,
     file: &ParsedFile,
+    file_id: FileId,
 ) -> Vec<ItemId> {
-    let mut ids = Vec::with_capacity(file.facts.items.len());
-    for raw in &file.facts.items {
-        let module = inline_module(graph, by_path, &file.module_path, &raw.inline);
+    add_raw_items(
+        graph,
+        modules,
+        &file.facts.items,
+        ItemScope {
+            krate,
+            file_id,
+            under_cfg: file.under_cfg,
+            test_only: file.test_only,
+            cfg: &SharedList::default(),
+        },
+    )
+}
+
+fn add_raw_items(
+    graph: &mut Graph,
+    modules: &mut FileModules<'_>,
+    items: &[RawItem],
+    scope: ItemScope<'_>,
+) -> Vec<ItemId> {
+    let mut ids = Vec::with_capacity(items.len());
+    for raw in items {
+        let module = modules.inline(graph, &raw.inline);
         let id = graph.items.len();
         ids.push(id);
         let child_module = (raw.kind == ItemKind::Module).then(|| {
-            let mut child = file.module_path.clone();
+            let mut child = modules.base.clone();
             child.extend(raw.inline.iter().cloned());
             child.push(raw.name.clone());
-            let child_id = module_id(graph, by_path, &child);
-            graph.modules[child_id].item = Some(id);
+            let child_id = module_id(graph, modules.by_path, &child);
+            // A test build can declare the module a second time, with a mock
+            // file. The module is then not test code.
+            let mock = raw.test_only
+                && graph.modules[child_id]
+                    .item
+                    .is_some_and(|known| !graph.items[known].test_only);
+            if !mock {
+                graph.modules[child_id].item = Some(id);
+            }
             child_id
         });
         graph.items.push(Item {
-            krate,
+            krate: scope.krate,
             module,
             name: raw.name.clone(),
             kind: raw.kind,
             vis: raw.vis.clone(),
-            file: file.path.clone(),
+            file: scope.file_id,
             line: raw.line,
             column: raw.column,
             end_line: raw.end_line,
             vis_span: raw.vis_span,
+            in_use_group: raw.in_use_group,
             parent: None,
             impl_self: raw.impl_self.clone(),
             impl_trait: raw.impl_trait.is_some(),
             child_module,
-            test_only: raw.test_only || file.test_only || module_is_test(graph, module),
-            under_cfg: raw.under_cfg || file.under_cfg,
-            cfg: raw.cfg.clone(),
+            test_only: raw.test_only || scope.test_only || module_is_test(graph, module),
+            under_cfg: raw.under_cfg || scope.under_cfg,
+            cfg: scope.cfg.joined(&raw.cfg),
             flags: raw.flags,
         });
     }
-    for (raw, id) in file.facts.items.iter().zip(&ids) {
+    for (raw, id) in items.iter().zip(&ids) {
         graph.items[*id].parent = raw.parent.map(|parent| ids[parent]);
     }
     ids
 }
 
-/// The module of an inline module path under the module path of a file.
-fn inline_module(
-    graph: &mut Graph,
-    by_path: &mut BTreeMap<Vec<String>, ModuleId>,
-    base: &[String],
-    inline: &[String],
-) -> ModuleId {
-    let mut path = base.to_vec();
-    path.extend(inline.iter().cloned());
-    module_id(graph, by_path, &path)
+/// The module lookup of one file.
+struct FileModules<'a> {
+    by_path: &'a mut BTreeMap<Vec<String>, ModuleId>,
+    /// The module path of the file.
+    base: Vec<String>,
+    /// The last inline module path and its module. Most items, imports and
+    /// references have the same inline modules as the one before them.
+    last: Option<(SharedList, ModuleId)>,
+}
+
+impl FileModules<'_> {
+    /// The module of an inline module path under the module path of the file.
+    /// The first use of a path makes the module, so the order of the calls
+    /// sets the module ids.
+    fn inline(&mut self, graph: &mut Graph, inline: &SharedList) -> ModuleId {
+        if let Some((last, module)) = &self.last
+            && last == inline
+        {
+            return *module;
+        }
+        let mut path = self.base.clone();
+        path.extend(inline.iter().cloned());
+        let module = module_id(graph, self.by_path, &path);
+        self.last = Some((inline.clone(), module));
+        module
+    }
 }
 
 /// The module paths of the macro calls and the `include!` calls at the level
@@ -787,32 +1175,52 @@ fn item_macro_paths(base: &[String], facts: &FileFacts) -> Vec<Vec<String>> {
         .collect()
 }
 
-/// The references of one file, with the references of the files that it
-/// includes as code or as documentation.
+/// The code of the files that one file includes as code, and of the module
+/// files that macros or blocks declare. It does not read the graph, so the
+/// reads are complete before the assembly starts.
+fn extra_code(context: &CrateContext<'_>, file: &ParsedFile) -> ExtraCode {
+    let declared = declared_files(context, &file.path, file.is_mod_rs, &file.facts);
+    let mut reading = Reading {
+        budget: MAX_INCLUDED_FILES,
+        unread: Vec::new(),
+    };
+    let files = file
+        .facts
+        .code_includes
+        .iter()
+        .map(|include| {
+            let include_items = include.site.owner.is_none();
+            Ok(include_file(&file.path, include.clone(), include_items))
+        })
+        .chain(declared)
+        .collect();
+    let mut extra = ExtraCode::default();
+    included_code(
+        context,
+        &mut vec![file.path.clone()],
+        files,
+        &mut reading,
+        &mut extra,
+    );
+    extra.unread = reading.unread;
+    extra.reads = reading.budget < MAX_INCLUDED_FILES;
+    extra
+}
+
+/// The references of one file, with `extra`, the references of its extra
+/// files, and the references of the documentation files that it includes.
 fn file_refs(
-    root: &Path,
-    package: &Path,
+    context: &CrateContext<'_>,
     path: &str,
     facts: FileFacts,
-    edition: Edition,
-    doctest: bool,
+    extra: Vec<RawRef>,
 ) -> Vec<RawRef> {
     let mut refs = facts.refs;
-    let mut budget = MAX_INCLUDED_FILES;
-    refs.extend(included_code(
-        root,
-        &mut vec![path.to_owned()],
-        facts.code_includes,
-        edition,
-        &mut budget,
-    ));
-    if doctest {
-        refs.extend(included_docs(root, path, &facts.doc_includes, edition));
-    }
-    refs.extend(included_doc_links(
-        root,
-        package,
+    refs.extend(extra);
+    refs.extend(file_docs(
+        context,
         path,
+        &facts.doc_includes,
         facts.doc_link_includes,
     ));
     refs
@@ -837,39 +1245,15 @@ fn import_of(
         line: raw.line,
         cfg: raw.cfg,
         macro_use: raw.macro_use,
+        scope: raw.scope,
     }
 }
 
-/// The name without the `r#` prefix of a raw identifier. The items have their
-/// names in this form.
+/// [`plain`] for an owned name. It copies only a name with the prefix.
 fn unraw(name: String) -> String {
-    match name.strip_prefix("r#") {
-        Some(plain) => plain.to_owned(),
-        None => name,
-    }
-}
-
-fn unraw_kind(kind: RefKind) -> RefKind {
-    let all = |segments: Vec<String>| segments.into_iter().map(unraw).collect();
-    match kind {
-        RefKind::Path { segments, global } => RefKind::Path {
-            segments: all(segments),
-            global,
-        },
-        RefKind::Method(name) => RefKind::Method(unraw(name)),
-        RefKind::Field(name) => RefKind::Field(unraw(name)),
-        RefKind::RecordField {
-            segments,
-            global,
-            field,
-        } => RefKind::RecordField {
-            segments: all(segments),
-            global,
-            field: unraw(field),
-        },
-        RefKind::Macro(name) => RefKind::Macro(unraw(name)),
-        RefKind::Attribute(name) => RefKind::Attribute(unraw(name)),
-        RefKind::Member(name) => RefKind::Member(unraw(name)),
+    match plain(&name) {
+        plain if plain.len() == name.len() => name,
+        plain => plain.to_owned(),
     }
 }
 
@@ -907,116 +1291,447 @@ fn module_id(
     id
 }
 
-/// The maximum number of `include!` files that the graph reads for one file.
-/// A file over this budget keeps the `include` reference at the call.
-const MAX_INCLUDED_FILES: u32 = 64;
+/// The maximum number of extra files that the graph reads for one file:
+/// `include!` files, macro-declared or block-declared module files, and the
+/// files that they declare. An `include!` file over this budget keeps the
+/// `include` reference at the call.
+const MAX_INCLUDED_FILES: u32 = 256;
 
-/// The maximum depth of nested `include!` files.
+/// The maximum depth of nested `include!` files and their module files.
 const MAX_INCLUDE_DEPTH: usize = 8;
 
-/// The references of the files that `include!("path")` reads. The code of the
-/// file is part of the module of the call, so each reference gets the inline
-/// modules, the owner and the test state of the call. An import of the file
-/// becomes a path reference, because the graph does not add the items of the
-/// file. `chain` holds the file of the call and the files that include it.
-/// When the file cannot be read or parsed, is on the chain, is too deep or is
-/// over the budget, the `include` reference at the call stays.
-fn included_code(
-    root: &Path,
-    chain: &mut Vec<String>,
-    includes: Vec<CodeInclude>,
-    edition: Edition,
-    budget: &mut u32,
-) -> Vec<RawRef> {
-    let Some(file) = chain.last().cloned() else {
-        return Vec::new();
+/// A file that the graph reads only for its references: an `include!` file, a
+/// module file that an `include!` file declares, or a module file that a macro
+/// definition or a block declares.
+struct CodeFile {
+    /// The path, relative to the workspace root, when the file can exist.
+    path: Option<String>,
+    /// The call, in the module of the code of the file.
+    site: RawRef,
+    /// See [`crate::modules::Visit::is_mod_rs`]. rustc also starts the module
+    /// files of an `include!` file in the folder of that file.
+    is_mod_rs: bool,
+    /// True for an `include!` file. A macro can drop a declaration, so its
+    /// file is not required.
+    required: bool,
+    /// True for a module-level literal `include!` file whose items and imports
+    /// join the enclosing module of the call.
+    include_items: bool,
+}
+
+/// The file of a literal `include!` call in `file`.
+fn include_file(file: &str, include: CodeInclude, include_items: bool) -> CodeFile {
+    let folder = Path::new(file).parent().unwrap_or_else(|| Path::new(""));
+    CodeFile {
+        path: normalize(&folder.join(&include.path)),
+        site: include.site,
+        is_mod_rs: true,
+        required: true,
+        include_items,
+    }
+}
+
+/// The file of a module declaration in `file`, or `None` when no file exists.
+/// A macro can drop a declaration in its tokens, so a file that does not exist
+/// is no problem.
+fn module_file(
+    context: &CrateContext<'_>,
+    file: &str,
+    is_mod_rs: bool,
+    decl: &ModuleDecl,
+    site: RawRef,
+) -> Option<Result<CodeFile, SkippedFile>> {
+    let dir = child_dir(file, is_mod_rs);
+    if decl.path_attr.is_none() && decl.inline_folder.is_none() {
+        let mut folder = dir.clone();
+        folder.extend(&decl.inline_path);
+        if !context
+            .dir_cache
+            .may_contain_module(context.root, &folder, &decl.name)
+        {
+            return None;
+        }
+    }
+    let resolved = resolve_module(context.root, file, &dir, decl)?;
+    Some(resolved.map(|(path, is_mod_rs)| CodeFile {
+        path: Some(path),
+        site,
+        is_mod_rs,
+        required: false,
+        include_items: false,
+    }))
+}
+
+/// The module files that the code of one file declares and that the walk of the
+/// crate does not follow. The graph reads them only for their references.
+fn declared_files(
+    context: &CrateContext<'_>,
+    path: &str,
+    is_mod_rs: bool,
+    facts: &FileFacts,
+) -> Vec<Result<CodeFile, SkippedFile>> {
+    let mut inaccessible = FxHashSet::default();
+    macro_declarations(context.defined, facts)
+        .into_iter()
+        .chain(facts.block_modules.iter().cloned())
+        .filter_map(|(decl, mut place)| {
+            let guessed = matches!(place.kind, RefKind::Path { .. })
+                && matches!(place.origin, Origin::Macro | Origin::PublicMacro);
+            if guessed && inaccessible.contains(&decl.inline_path) {
+                return None;
+            }
+            if decl.cfg_off && !place.cfg.iter().any(|cond| cond == UNKNOWN_CFG) {
+                place.cfg = place.cfg.extended(&[UNKNOWN_CFG.to_owned()]);
+            }
+            let site = RawRef {
+                inline: decl.module_path().into(),
+                test_only: place.test_only || decl.test_only,
+                under_cfg: place.under_cfg || decl.cfg_off,
+                ..place
+            };
+            let mut file = module_file(context, path, is_mod_rs, &decl, site)?;
+            // Each name in the macro input can be a module. Report a folder
+            // that blocks all of those probes once, without a guessed name.
+            if guessed && let Err(error) = &mut file {
+                let mut folder = child_dir(path, is_mod_rs);
+                folder.extend(&decl.inline_path);
+                if let Err(cause) = fs::metadata(context.root.join(&folder).join("."))
+                    && !missing(&cause)
+                    && let Some(path) = normalize(&folder)
+                {
+                    inaccessible.insert(decl.inline_path);
+                    error.path = path;
+                    error.reason = format!("cannot access the module folder: {cause}");
+                }
+            }
+            Some(file)
+        })
+        .collect()
+}
+
+/// The module declarations that the macro definitions of the workspace can make
+/// at the macro calls of one file, each with the reference at its place. The
+/// graph does not expand a macro, so each definition counts for each call at
+/// the level of the items. A module that the file declares stays out, because
+/// the walk of the crate follows it.
+fn macro_declarations(defined: &DefinedModules, facts: &FileFacts) -> Vec<(ModuleDecl, RawRef)> {
+    let walked: BTreeSet<Vec<String>> = facts.modules.iter().map(ModuleDecl::module_path).collect();
+    let mut seen = BTreeSet::new();
+    let mut found = Vec::new();
+    let all: Vec<(ModuleDecl, &RawRef)> = facts
+        .refs
+        .iter()
+        .filter(|raw| raw.owner.is_none())
+        .flat_map(|place| {
+            declarations_at(defined, place)
+                .into_iter()
+                .map(move |decl| (decl, place))
+        })
+        .collect();
+    // The first place of a module decides if its references are test code, so
+    // the places and declarations in test code come last.
+    for test_only in [false, true] {
+        for (decl, place) in &all {
+            if (place.test_only || decl.test_only) != test_only {
+                continue;
+            }
+            let module = decl.module_path();
+            let folder = decl
+                .inline_folder
+                .as_ref()
+                .map(|folder| (folder.from_file_folder, folder.path.clone()));
+            let key = (module.clone(), folder, decl.path_attr.clone());
+            if walked.contains(&module) || !seen.insert(key) {
+                continue;
+            }
+            let mut place = (*place).clone();
+            place.cfg = place.cfg.extended(&[UNKNOWN_CFG.to_owned()]);
+            found.push((decl.clone(), place));
+        }
+    }
+    found
+}
+
+/// The module declarations that `defined` can make at `place`.
+fn declarations_at(defined: &DefinedModules, place: &RawRef) -> Vec<ModuleDecl> {
+    let mut decls = match &place.kind {
+        RefKind::Macro(_) => defined.named.clone(),
+        RefKind::Path { segments, .. }
+            if defined.from_input
+                && matches!(place.origin, Origin::Macro | Origin::PublicMacro) =>
+        {
+            segments
+                .iter()
+                .map(|segment| ModuleDecl {
+                    name: unraw(segment.clone()),
+                    inline_path: Vec::new(),
+                    inline_folder: None,
+                    path_attr: None,
+                    under_cfg: true,
+                    cfg_off: true,
+                    test_only: false,
+                })
+                .collect()
+        }
+        _ => Vec::new(),
     };
-    let folder = Path::new(&file).parent().unwrap_or_else(|| Path::new(""));
-    let mut refs = Vec::new();
-    for include in includes {
-        let path = normalize(&folder.join(&include.path)).filter(|path| {
-            !chain.contains(path) && chain.len() <= MAX_INCLUDE_DEPTH && *budget > 0
-        });
-        let facts = path.as_ref().and_then(|path| {
-            *budget -= 1;
-            let source = fs::read_to_string(root.join(path)).ok()?;
-            extract(&source, edition).ok()
-        });
-        let (Some(path), Some(facts)) = (path, facts) else {
-            refs.push(include.site);
-            continue;
-        };
-        let site = include.site;
-        let at_site = |inline: Vec<String>,
-                       kind: RefKind,
-                       origin: Origin,
-                       test_only: bool,
-                       cfg: Vec<String>| {
-            let mut full = site.inline.clone();
-            full.extend(inline);
-            let mut conditions = site.cfg.clone();
-            conditions.extend(cfg);
-            RawRef {
-                inline: full,
-                owner: site.owner,
-                kind,
-                origin,
-                test_only: test_only || site.test_only,
-                under_cfg: site.under_cfg,
-                line: site.line,
-                cfg: conditions,
-                output: false,
-                invocation: false,
+    if !place.inline.is_empty() {
+        for decl in &mut decls {
+            let mut path = place.inline.to_vec();
+            path.extend(std::mem::take(&mut decl.inline_path));
+            decl.inline_path = path;
+        }
+    }
+    decls
+}
+
+/// `raw`, a reference in an included file, at the place of the call `site`.
+/// The code is part of the module of the call, so the reference gets the
+/// inline modules, the owner and the test state of the call.
+fn at_site(site: &RawRef, raw: RawRef) -> RawRef {
+    RawRef {
+        inline: site.inline.joined(&raw.inline),
+        owner: site.owner,
+        kind: raw.kind,
+        origin: raw.origin,
+        test_only: raw.test_only || site.test_only,
+        under_cfg: site.under_cfg || raw.under_cfg,
+        line: site.line,
+        cfg: site.cfg.joined(&raw.cfg),
+        output: false,
+        invocation: false,
+        included: true,
+    }
+}
+
+/// The read of the extra files of one file.
+struct Reading {
+    /// The number of files that the graph can still read.
+    budget: u32,
+    /// The module files that the graph cannot read or parse.
+    unread: Vec<SkippedFile>,
+}
+
+/// Reads the files that `include!("path")` reaches and the module files that
+/// they declare. Module-level literal `include!` files contribute their items,
+/// imports and references to `extra.included`. Other files contribute only
+/// references to `extra.refs`. `chain` holds the file of the call and the files
+/// that include it. When an `include!` file cannot be read or parsed, is on the
+/// chain, is too deep or is over the budget, the `include` reference at the
+/// call stays. A module file that cannot be read or parsed goes into
+/// `reading.unread`.
+fn included_code(
+    context: &CrateContext<'_>,
+    chain: &mut Vec<String>,
+    files: Vec<Result<CodeFile, SkippedFile>>,
+    reading: &mut Reading,
+    extra: &mut ExtraCode,
+) {
+    for file in files {
+        let file = match file {
+            Ok(file) => file,
+            Err(error) => {
+                reading.unread.push(error);
+                continue;
             }
         };
-        for import in facts.uses {
-            let kind = RefKind::Path {
-                segments: import.path,
-                global: import.global,
-            };
-            refs.push(at_site(
-                import.inline,
-                kind,
-                Origin::Body,
-                false,
-                import.cfg,
-            ));
+        let site = file.site;
+        // The graph has the code of a file on the chain.
+        let Some(path) = file.path.filter(|path| !chain.contains(path)) else {
+            if file.required {
+                extra.refs.push(site);
+            }
+            continue;
+        };
+        let (facts, generated) = match read_code(context, &path, chain.len(), &mut reading.budget) {
+            Ok(loaded) => loaded,
+            Err(_) if file.required => {
+                extra.refs.push(site);
+                continue;
+            }
+            Err(reason) => {
+                reading.unread.push(SkippedFile { path, reason });
+                continue;
+            }
+        };
+        let nested = nested_files(
+            context,
+            &path,
+            file.is_mod_rs,
+            &site,
+            file.include_items,
+            &facts,
+        );
+        if file.include_items {
+            extra.included.push(IncludedFile {
+                path: path.clone(),
+                site,
+                generated,
+                facts,
+            });
+        } else {
+            extra.refs.extend(code_refs(context, &path, &site, facts));
         }
-        for raw in facts.refs {
-            refs.push(at_site(
-                raw.inline,
-                raw.kind,
-                raw.origin,
-                raw.test_only,
-                raw.cfg,
-            ));
-        }
-        let nested = facts
-            .code_includes
-            .into_iter()
-            .map(|nested| CodeInclude {
-                path: nested.path,
-                site: at_site(
-                    nested.site.inline,
-                    nested.site.kind,
-                    nested.site.origin,
-                    nested.site.test_only,
-                    nested.site.cfg,
-                ),
-            })
-            .collect();
         chain.push(path);
-        refs.extend(included_code(root, chain, nested, edition, budget));
+        included_code(context, chain, nested, reading, extra);
         chain.pop();
     }
+}
+
+/// The facts and generated flag of an extra file, or the reason that the graph
+/// does not have them. `depth` is the number of files on the chain to this
+/// file.
+fn read_code(
+    context: &CrateContext<'_>,
+    path: &str,
+    depth: usize,
+    budget: &mut u32,
+) -> Result<(FileFacts, bool), String> {
+    if depth > MAX_INCLUDE_DEPTH {
+        return Err(format!(
+            "more than {MAX_INCLUDE_DEPTH} files include each other"
+        ));
+    }
+    if *budget == 0 {
+        return Err(format!(
+            "one file includes more than {MAX_INCLUDED_FILES} files"
+        ));
+    }
+    *budget -= 1;
+    (context.files)(path, context.edition)
+        .map(|file| (Arc::unwrap_or_clone(file.facts), file.generated))
+        .map_err(format_failure)
+}
+
+/// The files that the code of an included file reads: its `include!` calls, its
+/// module declarations, also in macro calls. `site` is the place of the file.
+fn nested_files(
+    context: &CrateContext<'_>,
+    path: &str,
+    is_mod_rs: bool,
+    site: &RawRef,
+    include_items: bool,
+    facts: &FileFacts,
+) -> Vec<Result<CodeFile, SkippedFile>> {
+    let includes = facts.code_includes.iter().map(|include| {
+        let nested_items = include_items && include.site.owner.is_none();
+        let include = CodeInclude {
+            path: include.path.clone(),
+            site: at_site(site, include.site.clone()),
+        };
+        Ok(include_file(path, include, nested_items))
+    });
+    let modules = facts.modules.iter().filter_map(|decl| {
+        let mut items = facts.items.iter().filter(|item| {
+            item.kind == ItemKind::Module
+                && item.name == decl.name
+                && *item.inline == decl.inline_path
+        });
+        // Two declarations of one module have different conditions, and the
+        // declaration does not show which conditions are its own.
+        let cfg = match (items.next(), items.next()) {
+            (Some(item), None) => item.cfg.clone(),
+            _ => vec![UNKNOWN_CFG.to_owned()].into(),
+        };
+        let raw = RawRef {
+            inline: decl.module_path().into(),
+            test_only: decl.test_only,
+            cfg,
+            ..site.clone()
+        };
+        module_file(context, path, is_mod_rs, decl, at_site(site, raw)).map(|result| {
+            result.map(|file| CodeFile {
+                include_items,
+                ..file
+            })
+        })
+    });
+    let declared = declared_files(context, path, is_mod_rs, facts)
+        .into_iter()
+        .map(|result| {
+            result.map(|file| CodeFile {
+                site: at_site(site, file.site),
+                ..file
+            })
+        });
+    includes.chain(modules).chain(declared).collect()
+}
+
+/// The references of the code and the documentation of one included file at
+/// the place `site`.
+fn code_refs(
+    context: &CrateContext<'_>,
+    path: &str,
+    site: &RawRef,
+    facts: FileFacts,
+) -> Vec<RawRef> {
+    let mut refs = facts.refs;
+    refs.extend(facts.uses.into_iter().map(|import| RawRef {
+        inline: import.inline,
+        kind: RefKind::Path {
+            segments: import.path,
+            global: import.global,
+        },
+        origin: Origin::Body,
+        test_only: false,
+        cfg: import.cfg,
+        ..site.clone()
+    }));
+    refs.extend(file_docs(
+        context,
+        path,
+        &facts.doc_includes,
+        facts.doc_link_includes,
+    ));
+    refs.into_iter().map(|raw| at_site(site, raw)).collect()
+}
+
+/// The references of the documentation files that one file includes.
+fn file_docs(
+    context: &CrateContext<'_>,
+    path: &str,
+    blocks: &[DocPath],
+    links: Vec<DocInclude>,
+) -> Vec<RawRef> {
+    let CrateContext {
+        root,
+        package,
+        edition,
+        doctest,
+        ..
+    } = *context;
+    let mut refs = Vec::new();
+    if doctest {
+        refs.extend(included_docs(root, package, path, blocks, edition));
+    }
+    refs.extend(included_doc_links(root, package, path, links));
     refs
 }
 
-fn included_docs(root: &Path, file: &str, includes: &[String], edition: Edition) -> Vec<RawRef> {
+/// The path of an included documentation file, relative to the workspace
+/// root. `package` is the folder of the package, and `folder` is the folder of
+/// the file with the attribute. A path of the package starts with `/`, as in
+/// `concat!(env!("CARGO_MANIFEST_DIR"), "/README.md")`.
+fn doc_file(package: &Path, folder: &Path, include: &DocPath) -> Option<String> {
+    normalize(&if include.from_package {
+        package.join(include.path.trim_start_matches(['/', '\\']))
+    } else {
+        folder.join(&include.path)
+    })
+}
+
+/// The code blocks of the files that `#[doc = include_str!(..)]` reads.
+fn included_docs(
+    root: &Path,
+    package: &Path,
+    file: &str,
+    includes: &[DocPath],
+    edition: Edition,
+) -> Vec<RawRef> {
     let folder = Path::new(file).parent().unwrap_or_else(|| Path::new(""));
     includes
         .iter()
-        .filter_map(|include| normalize(&folder.join(include)))
+        .filter_map(|include| doc_file(package, folder, include))
         .filter_map(|path| fs::read_to_string(root.join(path)).ok())
         .flat_map(|markdown| doc_refs_of_markdown(&markdown, edition))
         .collect()
@@ -1024,8 +1739,6 @@ fn included_docs(root: &Path, file: &str, includes: &[String], edition: Edition)
 
 /// The intra-doc links of the files that `#[doc = include_str!(..)]` reads.
 /// Each link gets the module, the owner and the line of the attribute.
-/// A path of the folder of the package starts with `/`, as in
-/// `concat!(env!("CARGO_MANIFEST_DIR"), "/README.md")`.
 fn included_doc_links(
     root: &Path,
     package: &Path,
@@ -1035,13 +1748,8 @@ fn included_doc_links(
     let folder = Path::new(file).parent().unwrap_or_else(|| Path::new(""));
     let mut refs = Vec::new();
     for include in includes {
-        let path = if include.from_package {
-            package.join(include.path.trim_start_matches(['/', '\\']))
-        } else {
-            folder.join(&include.path)
-        };
-        let Some(markdown) =
-            normalize(&path).and_then(|path| fs::read_to_string(root.join(path)).ok())
+        let Some(markdown) = doc_file(package, folder, &include.path)
+            .and_then(|path| fs::read_to_string(root.join(path)).ok())
         else {
             continue;
         };
@@ -1056,6 +1764,11 @@ fn included_doc_links(
 }
 
 impl Graph {
+    /// The path of the file that holds `item`, relative to the workspace root.
+    pub fn item_file(&self, item: &Item) -> &str {
+        &self.paths[item.file as usize]
+    }
+
     /// The module path of an item, with the item name, as hawk prints it:
     /// `module::Type::method`.
     pub fn item_path(&self, item: ItemId) -> String {
@@ -1078,6 +1791,14 @@ impl Graph {
         chain.reverse();
         parts.extend(chain);
         parts.join("::")
+    }
+
+    /// The files that a declaration reached and that the graph cannot read or
+    /// parse.
+    pub fn unread_files(&self) -> impl Iterator<Item = &Gap> {
+        self.gaps
+            .iter()
+            .filter(|gap| gap.kind == GapKind::UnreadFile)
     }
 }
 

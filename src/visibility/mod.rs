@@ -24,14 +24,16 @@ pub mod precise;
 pub mod report;
 pub mod trace;
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::graph::credits::{Credits, Site};
-use crate::graph::extract::{Binding, ItemFlags, ItemKind, Origin, RefKind, Vis};
+use crate::graph::extract::{Binding, ItemFlags, ItemKind, Origin, Vis};
+use crate::graph::gaps::{Gap, GapKind};
 use crate::graph::resolve::{Class, Credit, Resolver};
-use crate::graph::{CrateKind, Graph, Import, ItemId, ModuleId};
+use crate::graph::{CrateId, CrateKind, Graph, Import, ItemId, ModuleId};
 
 /// The options of the check.
 #[derive(Debug, Clone, Default)]
@@ -61,7 +63,6 @@ pub enum FindingKind {
 
 impl FindingKind {
     /// Each kind.
-    #[cfg(test)]
     pub const ALL: [Self; 3] = [
         Self::DeadPublic,
         Self::UnnecessaryPublic,
@@ -115,10 +116,9 @@ pub struct Analysis {
     /// or in a consumer workspace. rust-analyzer does not see such code, so
     /// `--precise` mode does not decide these items. Sorted.
     pub cfg_used: Vec<ItemId>,
-    /// The undecided candidates that code the graph cannot read can use: the
-    /// output of an `include!` with a path that is not a literal, for example
-    /// a file in `OUT_DIR`. rust-analyzer does not search those files either,
-    /// so `--precise` mode does not decide these candidates. Sorted.
+    /// The undecided candidates that code in a gap of the graph can use.
+    /// rust-analyzer does not decide these candidates in `--precise` mode.
+    /// Sorted.
     pub opaque: Vec<Finding>,
 }
 
@@ -141,14 +141,14 @@ impl Analysis {
     /// after [`refine`] and [`Self::retain_kinds`]: a re-export finding
     /// outside the scope still holds back its target.
     pub fn retain_scope(&mut self, graph: &Graph, scope: &crate::scope::Scope) {
-        let in_files = |finding: &Finding| scope.keeps(&graph.items[finding.item].file);
+        let in_files = |finding: &Finding| scope.keeps(graph.item_file(&graph.items[finding.item]));
         self.findings.retain(|finding| {
             let item = &graph.items[finding.item];
             in_files(finding)
                 && !scope.hides(
                     "visibility",
                     finding.kind.label(),
-                    &item.file,
+                    graph.item_file(item),
                     Some(&(item.line..=item.line)),
                 )
                 && scope.keeps_entry_of(|| report::baseline_entry(graph, finding))
@@ -159,20 +159,35 @@ impl Analysis {
 }
 
 /// True when the exported items of the crate are an external API: an
-/// excluded crate, a library that `public` names, or without `public` a
-/// library that a registry can publish.
+/// excluded crate, or a library that [`is_api_library`] accepts.
 pub fn is_api(krate: &crate::graph::Crate, exclude: &[String], public: Option<&[String]>) -> bool {
-    if exclude.contains(&krate.name) {
-        return true;
-    }
-    if !krate.kind.is_library() {
-        return false;
-    }
-    public.map_or(krate.published, |names| {
-        names
-            .iter()
-            .any(|name| name_matches(name, &krate.name) || name_matches(name, &krate.package))
-    })
+    exclude.contains(&krate.name)
+        || (krate.kind.is_library()
+            && is_api_library(
+                &krate.name,
+                &krate.package,
+                krate.published,
+                exclude,
+                public,
+            ))
+}
+
+/// True when the exported items of a library are an external API: an
+/// excluded library, a library that `public` names, or without `public` a
+/// library that a registry can publish.
+pub fn is_api_library(
+    name: &str,
+    package: &str,
+    published: bool,
+    exclude: &[String],
+    public: Option<&[String]>,
+) -> bool {
+    exclude.iter().any(|excluded| excluded == name)
+        || public.map_or(published, |patterns| {
+            patterns
+                .iter()
+                .any(|pattern| name_matches(pattern, name) || name_matches(pattern, package))
+        })
 }
 
 /// True when `name` matches `pattern`. A `*` in the pattern matches any text.
@@ -196,7 +211,10 @@ pub fn name_matches(pattern: &str, name: &str) -> bool {
 }
 
 /// The options of the analysis for the resolved command options.
-pub fn check_options(options: &crate::cli::VisibilityOptions, root: PathBuf) -> Options {
+pub fn check_options(
+    options: &crate::visibility::config::VisibilityOptions,
+    root: PathBuf,
+) -> Options {
     Options {
         exclude: options.exclude.clone(),
         public: options.public.clone(),
@@ -208,7 +226,7 @@ pub fn check_options(options: &crate::cli::VisibilityOptions, root: PathBuf) -> 
 /// The report of a fast-mode run with the resolved command options.
 pub fn fast_report(
     graph: &Graph,
-    options: &crate::cli::VisibilityOptions,
+    options: &crate::visibility::config::VisibilityOptions,
     workspace: &crate::workspace::Workspace,
     scope: &crate::scope::Scope,
 ) -> report::VisibilityReport {
@@ -229,9 +247,16 @@ pub fn fast_report(
 
 /// Runs the check.
 pub fn analyze(graph: &Graph, options: &Options) -> Analysis {
-    let resolver = Resolver::new(graph);
-    let credits = resolver.credits();
-    let surface = Surface::new(graph, &resolver, options);
+    analyze_with_context(graph, options).0
+}
+
+/// Runs the check and returns the resolved credits and public surface so
+/// `visibility --trace` can reuse them without a second resolution pass.
+fn analyze_with_context(graph: &Graph, options: &Options) -> (Analysis, Credits, Surface) {
+    // Each item that a name can mean is a use. An exported item must be the one
+    // that the re-export means.
+    let credits = Resolver::wide(graph).credits();
+    let surface = Surface::new(graph, &Resolver::new(graph), options);
     let findings = decide(graph, &surface, &credits, options, |_| true);
     // A doc block credit and a doc link credit stay: a type-aware check of
     // the crate cannot see the doc tests and the doc links either.
@@ -265,14 +290,14 @@ pub fn analyze(graph: &Graph, options: &Options) -> Analysis {
         cfg_used,
         opaque: Vec::new(),
     };
-    hold_opaque(graph, options, &mut analysis);
+    hold_opaque(graph, options, &credits, &mut analysis);
     // A crate of a consumer workspace is not part of the workspace, so it
     // gets no finding.
     let own = |finding: &Finding| !graph.crates[graph.items[finding.item].krate].consumer;
     analysis.findings.retain(own);
     analysis.undecided.retain(own);
     analysis.opaque.retain(own);
-    analysis
+    (analysis, credits, surface)
 }
 
 /// Removes the findings and candidates in a generated file. The generator
@@ -286,80 +311,257 @@ pub fn skip_generated(graph: &Graph, analysis: &mut Analysis) {
     let keep = |finding: &Finding| {
         !graph
             .generated_files
-            .contains(&graph.items[finding.item].file)
+            .contains(graph.item_file(&graph.items[finding.item]))
     };
     analysis.findings.retain(keep);
     analysis.undecided.retain(keep);
     analysis.opaque.retain(keep);
 }
 
-/// How far code that the graph cannot read reaches into a crate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// How far code that the graph does not have reaches into a crate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Reach {
+    /// The code can have a value of the crate, so it can use each `pub`
+    /// member: a field, a method or a variant.
+    Members,
     /// The code can name each `pub` item of the crate.
     Public,
     /// The code is in the crate, so it can name each item.
     All,
 }
 
-/// The crates that code from an `include!` with a path that the graph cannot
-/// read can name. The code is in the crate of the call, so that crate is open
-/// for each kind. The code can name the `pub` items of each dependency. When
-/// the package has a build script, the generated code can name only the crates
-/// that the build script text names as `name::`, as in the `deps` check.
-fn opaque_crates(graph: &Graph, options: &Options) -> FxHashMap<usize, Reach> {
-    let including: FxHashSet<usize> = graph
-        .refs
-        .iter()
-        .filter(|reference| matches!(&reference.kind, RefKind::Macro(name) if name == "include"))
-        .map(|reference| reference.krate)
-        .collect();
+impl Reach {
+    /// True when the code can make `finding` wrong.
+    fn holds(self, graph: &Graph, finding: &Finding) -> bool {
+        let restricted = finding.kind == FindingKind::UnnecessaryRestricted;
+        match self {
+            Self::All => true,
+            Self::Public => !restricted,
+            Self::Members => !restricted && graph.items[finding.item].parent.is_some(),
+        }
+    }
+}
+
+/// The crates that the code of a gap can name, with the reach of that code.
+///
+/// An unread file and a direct `include!` call open their own crate for each
+/// kind. A macro call opens its own crate only when its module has other code,
+/// the build script writes a crate-local path or the package has no build
+/// script. The code can name the `pub` items of each dependency. When the
+/// package has a build script, the code of an `include!` or macro call can name
+/// only the crates that the build script text names as `name::`, as in the
+/// `deps` check. Other code can also have a value of an indirect dependency.
+fn opaque_crates(graph: &Graph, options: &Options) -> FxHashMap<CrateId, Reach> {
     let mut open = FxHashMap::default();
-    if including.is_empty() {
+    if graph.gaps.is_empty() {
         return open;
     }
-    let generated = crate::deps::usage::build_script_names(graph, &options.root);
-    for krate in including {
-        open.insert(krate, Reach::All);
-        let entry = &graph.crates[krate];
-        let names = generated.get(&entry.package);
+    let generated = crate::graph::build_names::build_script_names(graph, &options.root);
+    let build_gaps: FxHashSet<&str> = graph
+        .gaps
+        .iter()
+        .filter(|gap| graph.crates[gap.krate].kind == CrateKind::Build)
+        .map(|gap| graph.crates[gap.krate].package.as_str())
+        .collect();
+    let shared = named_modules(graph);
+    for gap in &graph.gaps {
+        let entry = &graph.crates[gap.krate];
+        let names = match gap.kind {
+            GapKind::UnreadFile => None,
+            GapKind::OpaqueInclude | GapKind::MacroInclude => (!build_gaps
+                .contains(entry.package.as_str()))
+            .then(|| generated.get(&entry.package))
+            .flatten(),
+        };
+        if !apart(gap, names, &shared) {
+            raise(&mut open, gap.krate, Reach::All);
+        }
         for dependency in &entry.externs {
-            let Some(target) = dependency.target else {
-                continue;
-            };
-            if names.is_none_or(|names| names.contains(&dependency.name)) {
-                open.entry(target).or_insert(Reach::Public);
+            if let Some(target) = dependency.target
+                && names.is_none_or(|names| names.contains(&dependency.name))
+            {
+                raise(&mut open, target, Reach::Public);
             }
+        }
+        if names.is_none() {
+            open_members(graph, gap.krate, &mut open);
         }
     }
     open
 }
 
+/// The modules with an item other than a module declaration, an import, or a
+/// child module that has one. Included code in such a module can use those
+/// names without a crate-local path.
+fn named_modules(graph: &Graph) -> FxHashSet<ModuleId> {
+    let mut named: FxHashSet<ModuleId> = graph
+        .items
+        .iter()
+        .filter(|item| item.kind != ItemKind::Module)
+        .map(|item| item.module)
+        .chain(graph.imports.iter().map(|import| import.module))
+        .collect();
+    let mut waiting: Vec<ModuleId> = named.iter().copied().collect();
+    while let Some(module) = waiting.pop() {
+        if let Some(parent) = graph.modules[module].parent
+            && named.insert(parent)
+        {
+            waiting.push(parent);
+        }
+    }
+    named
+}
+
+/// True when the code behind a macro cannot name an item of its own crate. The
+/// code is alone in its module, and the build script writes no path of the
+/// crate. A direct `include!` call always opens its own crate.
+fn apart(gap: &Gap, names: Option<&BTreeSet<String>>, shared: &FxHashSet<ModuleId>) -> bool {
+    gap.kind == GapKind::MacroInclude
+        && gap.module.is_some_and(|module| !shared.contains(&module))
+        && names.is_some_and(|names| {
+            !["crate", "super", "self"]
+                .iter()
+                .any(|name| names.contains(*name))
+        })
+}
+
+/// The `mod` items that hold some of the macro calls of their crate, but not
+/// all. The code of another call can name such a module, because a generator
+/// can write a `super::` path from one of its files to another.
+fn generated_modules(graph: &Graph) -> FxHashSet<ItemId> {
+    let mut total: FxHashMap<CrateId, usize> = FxHashMap::default();
+    let mut calls: FxHashMap<ItemId, usize> = FxHashMap::default();
+    for gap in graph
+        .gaps
+        .iter()
+        .filter(|gap| gap.kind == GapKind::MacroInclude)
+    {
+        *total.entry(gap.krate).or_default() += 1;
+        let mut next = gap.module;
+        while let Some(module) = next.map(|id| &graph.modules[id]) {
+            if let Some(item) = module.item {
+                *calls.entry(item).or_default() += 1;
+            }
+            next = module.parent;
+        }
+    }
+    calls.retain(|item, count| *count < total[&graph.items[*item].krate]);
+    calls.into_keys().collect()
+}
+
+/// Records `reach` for `krate`, or keeps the known reach when it is wider.
+fn raise(open: &mut FxHashMap<CrateId, Reach>, krate: CrateId, reach: Reach) {
+    let known = open.entry(krate).or_insert(reach);
+    *known = reach.max(*known);
+}
+
+/// Opens the members of each crate that `krate` depends on, also through
+/// another crate. Code can use a member of a value without the crate name.
+/// Dev-dependencies of a dependency are skipped because `krate` cannot build
+/// against them.
+fn open_members(graph: &Graph, krate: CrateId, open: &mut FxHashMap<CrateId, Reach>) {
+    let mut seen = FxHashSet::default();
+    let mut waiting = vec![krate];
+    while let Some(next) = waiting.pop() {
+        for dependency in &graph.crates[next].externs {
+            if next != krate && dependency.dev {
+                continue;
+            }
+            if let Some(target) = dependency.target
+                && seen.insert(target)
+            {
+                raise(open, target, Reach::Members);
+                waiting.push(target);
+            }
+        }
+    }
+}
+
+/// The items that the signatures of `held` items name, also through other
+/// signatures. Narrowing such a type triggers `private_interfaces`.
+fn signature_targets(credits: &Credits, held: &[Finding]) -> FxHashSet<ItemId> {
+    let mut by_owner: FxHashMap<ItemId, Vec<ItemId>> = FxHashMap::default();
+    for credit in &credits.direct {
+        if credit.origin == Origin::Signature
+            && let Some(owner) = credit.owner
+        {
+            by_owner.entry(owner).or_default().push(credit.item);
+        }
+    }
+    for site in &credits.sites {
+        if site.credit.origin == Origin::Signature
+            && let Some(owner) = site.credit.owner
+        {
+            by_owner
+                .entry(owner)
+                .or_default()
+                .extend_from_slice(credits.targets(site));
+        }
+    }
+    let mut targets = FxHashSet::default();
+    let mut waiting: Vec<ItemId> = held.iter().map(|finding| finding.item).collect();
+    while let Some(owner) = waiting.pop() {
+        for &target in by_owner.get(&owner).into_iter().flatten() {
+            if targets.insert(target) {
+                waiting.push(target);
+            }
+        }
+    }
+    targets
+}
+
+/// Drops findings on shared files whose sibling instance was held, and appends
+/// them to `held`.
+fn hold_shared_files(graph: &Graph, kept: &mut Vec<Finding>, held: &mut Vec<Finding>) {
+    let before = kept.clone();
+    keep_shared_files(graph, kept);
+    let remaining: FxHashSet<Finding> = kept.iter().copied().collect();
+    held.extend(
+        before
+            .into_iter()
+            .filter(|finding| !remaining.contains(finding)),
+    );
+}
+
 /// Moves each finding that code the graph cannot read can make wrong to the
 /// undecided list, and records those candidates in [`Analysis::opaque`].
-fn hold_opaque(graph: &Graph, options: &Options, analysis: &mut Analysis) {
+fn hold_opaque(graph: &Graph, options: &Options, credits: &Credits, analysis: &mut Analysis) {
     let open = opaque_crates(graph, options);
-    if open.is_empty() {
+    let modules = generated_modules(graph);
+    if open.is_empty() && modules.is_empty() {
         return;
     }
-    let is_opaque = |finding: &Finding| match open.get(&graph.items[finding.item].krate) {
-        Some(Reach::All) => true,
-        Some(Reach::Public) => finding.kind != FindingKind::UnnecessaryRestricted,
-        None => false,
+    let is_opaque = |finding: &Finding| {
+        let named =
+            finding.kind != FindingKind::UnnecessaryPublic && modules.contains(&finding.item);
+        named
+            || open
+                .get(&graph.items[finding.item].krate)
+                .is_some_and(|reach| reach.holds(graph, finding))
     };
-    let (held, kept): (Vec<Finding>, Vec<Finding>) = analysis
+    let (mut held, mut kept): (Vec<Finding>, Vec<Finding>) = analysis
         .findings
         .drain(..)
         .partition(|finding| is_opaque(finding));
+    if !held.is_empty() {
+        let required = signature_targets(credits, &held);
+        let (sig_held, remaining): (Vec<Finding>, Vec<Finding>) = kept
+            .into_iter()
+            .partition(|finding| required.contains(&finding.item));
+        held.extend(sig_held);
+        kept = remaining;
+        hold_shared_files(graph, &mut kept, &mut held);
+    }
     analysis.findings = kept;
-    analysis.undecided.extend(held);
+    analysis.undecided.extend(held.iter().copied());
     analysis.undecided.sort();
     analysis.undecided.dedup();
+    let held_set: FxHashSet<Finding> = held.into_iter().collect();
     analysis.opaque = analysis
         .undecided
         .iter()
         .copied()
-        .filter(|finding| is_opaque(finding))
+        .filter(|finding| is_opaque(finding) || held_set.contains(finding))
         .collect();
 }
 
@@ -447,7 +649,11 @@ impl Surface {
             macro_covered: Vec::new(),
             dead_allowed: Vec::new(),
         };
+        let mut pub_items_by_module: Vec<Vec<ItemId>> = vec![Vec::new(); graph.modules.len()];
         for (id, entry) in graph.items.iter().enumerate() {
+            if entry.parent.is_none() && entry.vis == Vis::Public {
+                pub_items_by_module[entry.module].push(id);
+            }
             let is_type = matches!(
                 entry.kind,
                 ItemKind::Struct | ItemKind::Enum | ItemKind::Union | ItemKind::TypeAlias
@@ -460,9 +666,17 @@ impl Surface {
                     .push(id);
             }
         }
+        let mut processed_reexports = vec![false; graph.imports.len()];
+        let mut glob_expanded: FxHashSet<ModuleId> = FxHashSet::default();
         loop {
             let before = surface.exported_modules.len();
-            surface.grow(graph, resolver);
+            surface.grow(
+                graph,
+                resolver,
+                &pub_items_by_module,
+                &mut processed_reexports,
+                &mut glob_expanded,
+            );
             if before == surface.exported_modules.len() {
                 break;
             }
@@ -481,18 +695,26 @@ impl Surface {
         surface
     }
 
-    fn grow(&mut self, graph: &Graph, resolver: &Resolver<'_>) {
+    fn grow(
+        &mut self,
+        graph: &Graph,
+        resolver: &Resolver<'_>,
+        pub_items_by_module: &[Vec<ItemId>],
+        processed_reexports: &mut [bool],
+        glob_expanded: &mut FxHashSet<ModuleId>,
+    ) {
         self.grow_modules(graph);
         for (index, import) in graph.imports.iter().enumerate() {
-            if import.vis != Vis::Public {
+            if import.vis != Vis::Public || processed_reexports[index] {
                 continue;
             }
             self.modules_with_reexports.insert(import.module);
             if !self.exported_modules.contains(&import.module) {
                 continue;
             }
+            processed_reexports[index] = true;
             if import.binding == Binding::Glob {
-                self.add_glob_reexport(graph, resolver, index);
+                self.add_glob_reexport(resolver, index, pub_items_by_module, glob_expanded);
             } else {
                 self.add_named_reexport(graph, resolver, import, index);
             }
@@ -517,14 +739,20 @@ impl Surface {
 
     /// Records the modules and the top-level `pub` items that a `pub use`
     /// glob in an exported module re-exports.
-    fn add_glob_reexport(&mut self, graph: &Graph, resolver: &Resolver<'_>, index: usize) {
+    fn add_glob_reexport(
+        &mut self,
+        resolver: &Resolver<'_>,
+        index: usize,
+        pub_items_by_module: &[Vec<ItemId>],
+        glob_expanded: &mut FxHashSet<ModuleId>,
+    ) {
         let (modules, enums) = resolver.glob_sources(index);
         for module in modules {
             self.exported_modules.insert(module);
-            let items = graph.items.iter().enumerate().filter(|(_, entry)| {
-                entry.module == module && entry.parent.is_none() && entry.vis == Vis::Public
-            });
-            self.glob_exported.extend(items.map(|(item, _)| item));
+            if glob_expanded.insert(module) {
+                self.glob_exported
+                    .extend(pub_items_by_module[module].iter().copied());
+            }
         }
         self.glob_exported.extend(enums);
     }
@@ -605,6 +833,8 @@ impl Surface {
             return false;
         }
         if entry.flags.macro_export
+            || entry.flags.in_macro
+            || only_doc_tests(graph, item)
             || self.macro_covered[item]
             || matches!(entry.kind, ItemKind::Impl | ItemKind::Macro)
         {
@@ -727,7 +957,9 @@ fn add_use(graph: &Graph, uses: &mut [Uses], credit: &Credit) {
         .is_some_and(|owner| graph.items[owner].flags.macro_export);
     if credit.krate != target.krate || credit.origin == Origin::Doc || from_macro_export {
         entry.cross_crate = true;
-    } else if credit.owner != Some(credit.item) {
+    } else if credit.owner != Some(credit.item) || credit.module != target.module {
+        // Code in the item can use it through a glob import of another module,
+        // and the item must be visible in that module.
         entry.from_modules.push(use_module(graph, credit));
     }
 }
@@ -760,11 +992,37 @@ struct SiteFacts {
     exposed: usize,
 }
 
+/// How many distinct workspace crates appear among the sites of a group.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum CrateSpread {
+    /// No in-crate site recorded yet.
+    #[default]
+    None,
+    /// Every in-crate site belongs to one crate.
+    One(CrateId),
+    /// Sites belong to at least two distinct crates.
+    Many,
+}
+
+impl CrateSpread {
+    fn add(&mut self, krate: CrateId) {
+        *self = match *self {
+            Self::None => Self::One(krate),
+            Self::One(existing) if existing == krate => Self::One(existing),
+            Self::One(_) | Self::Many => Self::Many,
+        };
+    }
+}
+
 /// The facts of the sites of one name group, once for the group.
 #[derive(Default)]
 struct GroupUse {
     /// The crate and the module of each site, with the number of sites.
+    /// Empty when `outside` is true or `crates` is [`CrateSpread::Many`],
+    /// because every item in the group is then marked `cross_crate`.
     places: FxHashMap<(usize, ModuleId), usize>,
+    /// Distinct workspace crates among the non-outside sites of the group.
+    crates: CrateSpread,
     /// True when a site is a doc test or the body of a `#[macro_export]`
     /// macro: such code is in another crate for each item.
     outside: bool,
@@ -787,6 +1045,28 @@ fn add_site_uses(graph: &Graph, credits: &Credits, sites: &[&Site], uses: &mut [
     }
 }
 
+impl GroupUse {
+    /// Updates crate spread and records the site place when all sites of the
+    /// group still belong to one workspace crate.
+    fn record_place(
+        &mut self,
+        graph: &Graph,
+        credit: &Credit,
+        outside: bool,
+    ) -> Option<(usize, ModuleId)> {
+        if !outside {
+            self.crates.add(credit.krate);
+        }
+        if self.outside || self.crates == CrateSpread::Many {
+            self.places.clear();
+            return None;
+        }
+        let place = (credit.krate, use_module(graph, credit));
+        *self.places.entry(place).or_default() += 1;
+        Some(place)
+    }
+}
+
 /// The facts of the sites of each group.
 fn group_uses(graph: &Graph, credits: &Credits, sites: &[&Site]) -> FxHashMap<usize, GroupUse> {
     let mut groups: FxHashMap<usize, GroupUse> = FxHashMap::default();
@@ -805,11 +1085,9 @@ fn group_uses(graph: &Graph, credits: &Credits, sites: &[&Site]) -> FxHashMap<us
                     .is_some_and(|owner| signature_visible(graph, owner)),
         );
         group.exposed += exposed;
-        let place = (!outside).then(|| (credit.krate, use_module(graph, credit)));
-        if let Some(place) = place {
-            *group.places.entry(place).or_default() += 1;
-        }
-        if let Some(owner) = credit.owner
+        let place = group.record_place(graph, credit, outside);
+        if (exposed > 0 || place.is_some())
+            && let Some(owner) = credit.owner
             && credits.groups[site.group].binary_search(&owner).is_ok()
         {
             let own = group.own.entry(owner).or_default();
@@ -826,12 +1104,27 @@ fn apply_group_use(graph: &Graph, facts: &GroupUse, item: ItemId, entry: &mut Us
     let krate = graph.items[item].krate;
     let own = facts.own.get(&item);
     entry.exposed |= facts.exposed > own.map_or(0, |own| own.exposed);
-    entry.cross_crate |= facts.outside;
-    for (&place, &count) in &facts.places {
-        if place.0 != krate {
+    if facts.outside {
+        entry.cross_crate = true;
+        return;
+    }
+    match facts.crates {
+        CrateSpread::None => {}
+        CrateSpread::Many => {
             entry.cross_crate = true;
-        } else if count > own.map_or(0, |own| own.count(place)) {
-            entry.from_modules.push(place.1);
+        }
+        CrateSpread::One(site_krate) if site_krate != krate => {
+            entry.cross_crate = true;
+        }
+        CrateSpread::One(_) => {
+            if entry.cross_crate {
+                return;
+            }
+            for (&place, &count) in &facts.places {
+                if count > own.map_or(0, |own| own.count(place)) {
+                    entry.from_modules.push(place.1);
+                }
+            }
         }
     }
 }
@@ -973,6 +1266,28 @@ fn restricted_kind(entry: &crate::graph::Item) -> bool {
         entry.kind,
         ItemKind::Use | ItemKind::Impl | ItemKind::Variant | ItemKind::Macro
     ) && !entry.flags.trait_impl
+        && !entry.flags.in_macro
+}
+
+/// True for an item that only a build with `cfg(doctest)` compiles, because of
+/// a condition on the item or on a module around it. rustdoc runs the code
+/// blocks of its documentation, and no code names the item.
+fn only_doc_tests(graph: &Graph, item: ItemId) -> bool {
+    let in_doc_tests = |item: ItemId| {
+        graph.items[item]
+            .cfg
+            .iter()
+            .any(|condition| crate::attrs::only_in_doc_tests(condition))
+    };
+    let mut around = Some(graph.items[item].module);
+    in_doc_tests(item)
+        || std::iter::from_fn(|| {
+            let module = &graph.modules[around?];
+            around = module.parent;
+            Some(module.item)
+        })
+        .flatten()
+        .any(in_doc_tests)
 }
 
 /// True when each use of the item is in the module of the item or below it.
@@ -1446,7 +1761,8 @@ fn item_root(graph: &Graph, surface: &Surface, item: ItemId) -> Option<Root> {
     let derived_variant = entry.kind == ItemKind::Variant
         && entry
             .parent
-            .is_some_and(|parent| graph.items[parent].flags.helper_derive);
+            .map(|parent| graph.items[parent].flags)
+            .is_some_and(|flags| flags.helper_derive || flags.cfg_helper_derive);
     let flags = &entry.flags;
     let held = flags.external
         || flags.trait_impl
@@ -1575,7 +1891,7 @@ fn keep_shared_files(graph: &Graph, findings: &mut Vec<Finding>) {
     type Place<'a> = (&'a str, u32, u32);
     let place = |item: ItemId| -> Place<'_> {
         let entry = &graph.items[item];
-        (entry.file.as_str(), entry.line, entry.column)
+        (graph.item_file(entry), entry.line, entry.column)
     };
     let mut instances: FxHashMap<Place<'_>, Vec<ItemId>> = FxHashMap::default();
     for (id, entry) in graph.items.iter().enumerate() {
